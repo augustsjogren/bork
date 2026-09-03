@@ -176,6 +176,9 @@ pub struct LiveState {
     /// Live run state of Cursor cloud agents, keyed by agent id. Never
     /// persisted; durable facts live on `Issue.cloud`.
     pub cloud_runs: HashMap<String, CloudRunInfo>,
+    /// Draft-skip count last surfaced to the user. The poll runs every minute,
+    /// so the notice repeats only when the number actually changes.
+    pub reported_draft_skips: Option<usize>,
 }
 
 /// Work produced by one tick of `Project::drive_session_cleanup`, applied by
@@ -1541,6 +1544,13 @@ impl Project {
             }
         }
 
+        // A PR whose head branch carries an existing card's id belongs to that
+        // card. The import dedup below skips such PRs to avoid a duplicate
+        // card, but skipping alone drops the association — a card with no
+        // worktree (nothing provisioned locally) would never show its PR.
+        // Adopt it instead, before the claimed sets are built.
+        let adopted = self.adopt_prs_by_branch_prefix();
+
         // Build sets of already-claimed PRs for dedup
         let claimed_branches: HashSet<String> = self
             .issues
@@ -1565,7 +1575,7 @@ impl Project {
                              new_pr_numbers: &HashSet<u32>,
                              issue_ids: &[String]|
          -> bool {
-            if pr.state != PrState::Open || pr.is_draft {
+            if pr.state != PrState::Open {
                 return false;
             }
             // Fork branches live in another repo's namespace, so skip the
@@ -1591,6 +1601,9 @@ impl Project {
         };
 
         let mut new_pr_numbers: HashSet<u32> = HashSet::new();
+        // Drafts that would have imported but for their draft status. Silence
+        // here reads as "bork is broken" to anyone who opens PRs as drafts.
+        let mut skipped_drafts = 0usize;
 
         // Import authored PRs
         let authored_prs: &[PrStatus] = if self.config.auto_import_authored_prs
@@ -1608,6 +1621,10 @@ impl Project {
                 &new_pr_numbers,
                 &issue_ids,
             ) {
+                continue;
+            }
+            if pr.is_draft && !self.config.auto_import_draft_prs {
+                skipped_drafts += 1;
                 continue;
             }
             new_pr_numbers.insert(pr.number);
@@ -1649,6 +1666,10 @@ impl Project {
             ) {
                 continue;
             }
+            if pr.is_draft && !self.config.auto_import_draft_prs {
+                skipped_drafts += 1;
+                continue;
+            }
             new_pr_numbers.insert(pr.number);
             let id = self.next_issue_id_after(new_issues.len() as u32);
             new_issues.push(self.imported_pr_issue(id, pr, PrImportSource::ReviewRequested));
@@ -1657,7 +1678,20 @@ impl Project {
         let added = new_issues.len();
         self.issues.append(&mut new_issues);
 
-        if added == 0 && removed == 0 && parked == 0 && completed == 0 && retagged == 0 {
+        // Repeat the draft notice only when the count moves; the poll is every
+        // minute and a standing "4 drafts skipped" toast would be noise.
+        let draft_notice_is_new = self.live.reported_draft_skips != Some(skipped_drafts);
+        self.live.reported_draft_skips = Some(skipped_drafts);
+        let report_drafts = skipped_drafts > 0 && draft_notice_is_new;
+
+        if adopted == 0
+            && added == 0
+            && removed == 0
+            && parked == 0
+            && completed == 0
+            && retagged == 0
+            && !report_drafts
+        {
             return (false, None);
         }
 
@@ -1690,14 +1724,65 @@ impl Project {
                 if completed == 1 { "" } else { "s" }
             ));
         }
-        if parts.is_empty() {
-            return (true, None);
+        if report_drafts {
+            parts.push(format!(
+                "Skipped {} draft PR{} (set auto_import_draft_prs to import them)",
+                skipped_drafts,
+                if skipped_drafts == 1 { "" } else { "s" }
+            ));
         }
-        (true, Some(parts.join(", ")))
+
+        let changed = adopted > 0 || added > 0 || removed > 0 || completed > 0 || retagged > 0;
+        if parts.is_empty() {
+            return (changed, None);
+        }
+        (changed, Some(parts.join(", ")))
     }
 
-    /// Issue skeleton for an auto-imported PR. Review-requested PRs get a
-    /// review prompt where authored ones get none.
+    /// Link every polled PR whose head branch starts with `<issue-id>-` or
+    /// `<issue-id>/` to that card, unless some card already claims the PR.
+    /// Returns how many links were added.
+    fn adopt_prs_by_branch_prefix(&mut self) -> usize {
+        let claimed: HashSet<u32> = self
+            .issues
+            .iter()
+            .flat_map(|issue| issue.pr_numbers())
+            .collect();
+
+        let candidates: Vec<(u32, String)> = self
+            .live
+            .user_prs
+            .iter()
+            .chain(self.live.review_requested_prs.iter())
+            .filter(|pr| pr.state == PrState::Open && !pr.is_cross_repository)
+            .filter(|pr| !claimed.contains(&pr.number))
+            .map(|pr| (pr.number, pr.head_branch.to_lowercase()))
+            .collect();
+
+        let mut adopted = 0;
+        for (number, branch) in candidates {
+            let Some(issue) = self.issues.iter_mut().find(|issue| {
+                let id = issue.id.to_lowercase();
+                branch.starts_with(&format!("{id}-")) || branch.starts_with(&format!("{id}/"))
+            }) else {
+                continue;
+            };
+            if issue.pr_numbers().contains(&number) {
+                continue;
+            }
+            issue.github_pr_links.push(LinkedGithubPr {
+                number,
+                imported: false,
+                import_source: None,
+            });
+            adopted += 1;
+        }
+        adopted
+    }
+
+    /// Issue skeleton for an auto-imported PR. A draft lands in In Progress —
+    /// it is work in flight, not something to review — and review-requested
+    /// PRs get a review prompt where authored ones get none.
     fn imported_pr_issue(&self, id: String, pr: &PrStatus, source: PrImportSource) -> Issue {
         let prompt = match source {
             PrImportSource::Authored => None,
@@ -1713,7 +1798,12 @@ impl Project {
                 ))
             }
         };
-        let base = self.new_issue(id, pr.title.clone(), Column::CodeReview);
+        let column = if pr.is_draft {
+            Column::InProgress
+        } else {
+            Column::CodeReview
+        };
+        let base = self.new_issue(id, pr.title.clone(), column);
         Issue {
             pr_import_baseline: Some(PrImportBaseline {
                 title: pr.title.clone(),
@@ -3676,6 +3766,7 @@ mod tests {
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             debug: false,
             auto_import_reviews: true,
+            auto_import_draft_prs: false,
             auto_import_authored_prs: true,
             agents_allowlist: None,
             prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
@@ -5809,6 +5900,109 @@ mod tests {
         assert_eq!(memory.pr_import_baseline, original.pr_import_baseline);
     }
 
+    fn draft_pr(number: u32, branch: &str) -> PrStatus {
+        PrStatus {
+            is_draft: true,
+            ..test_pr(number, branch)
+        }
+    }
+
+    #[test]
+    fn sync_prs_skips_drafts_but_says_so() {
+        // Silence here is indistinguishable from a broken board for anyone who
+        // opens pull requests as drafts.
+        let mut app = test_app(vec![]);
+        app.project_mut().live.user_prs = vec![draft_pr(1, "feature/wip")];
+        app.project_mut().live.pr_poll_done = true;
+
+        let (changed, message) = app.project_mut().sync_prs_as_issues();
+
+        assert!(app.project().issues.is_empty());
+        assert!(!changed, "nothing was imported, so nothing to persist");
+        let message = message.expect("the skip must be reported");
+        assert!(message.contains("Skipped 1 draft PR"), "got: {message}");
+        assert!(message.contains("auto_import_draft_prs"), "got: {message}");
+    }
+
+    #[test]
+    fn sync_prs_reports_a_draft_skip_once() {
+        // The poll runs every minute; a standing toast would be noise.
+        let mut app = test_app(vec![]);
+        app.project_mut().live.user_prs = vec![draft_pr(1, "feature/wip")];
+        app.project_mut().live.pr_poll_done = true;
+
+        app.project_mut().sync_prs_as_issues();
+        let (_, repeat) = app.project_mut().sync_prs_as_issues();
+
+        assert_eq!(repeat, None);
+    }
+
+    #[test]
+    fn sync_prs_reports_again_when_the_draft_count_changes() {
+        let mut app = test_app(vec![]);
+        app.project_mut().live.user_prs = vec![draft_pr(1, "feature/wip")];
+        app.project_mut().live.pr_poll_done = true;
+        app.project_mut().sync_prs_as_issues();
+
+        app.project_mut()
+            .live
+            .user_prs
+            .push(draft_pr(2, "feature/other"));
+        let (_, message) = app.project_mut().sync_prs_as_issues();
+
+        assert!(message
+            .expect("a new draft is worth saying")
+            .contains("Skipped 2 draft PRs"),);
+    }
+
+    #[test]
+    fn sync_prs_imports_drafts_into_in_progress_when_enabled() {
+        // A draft is work in flight, so Code Review would be the wrong column.
+        let mut app = test_app(vec![]);
+        app.project_mut().config.auto_import_draft_prs = true;
+        app.project_mut().live.user_prs = vec![draft_pr(1, "feature/wip")];
+        app.project_mut().live.pr_poll_done = true;
+
+        assert!(app.project_mut().sync_prs_as_issues().0);
+        assert_eq!(app.project().issues.len(), 1);
+        assert_eq!(app.project().issues[0].column, Column::InProgress);
+    }
+
+    #[test]
+    fn a_pr_on_a_cards_branch_is_adopted_not_skipped() {
+        // The card has no worktree, so branch matching can never find the PR;
+        // the id prefix in the head branch is the only tie, and dropping it
+        // would leave the card blank forever.
+        let mut app = test_app(vec![test_issue("eng-3391", Column::InProgress)]);
+        let mut pr = test_pr(42424, "eng-3391-parse-errors");
+        pr.is_draft = true;
+        app.project_mut().live.user_prs = vec![pr];
+        app.project_mut().live.pr_poll_done = true;
+
+        let (changed, _) = app.project_mut().sync_prs_as_issues();
+
+        assert!(changed);
+        assert_eq!(app.project().issues.len(), 1, "adopt, never duplicate");
+        assert!(app.project().issues[0].has_pr_number(42424));
+    }
+
+    #[test]
+    fn adoption_never_steals_a_claimed_pr() {
+        let mut claimed = test_issue("bork-9", Column::InProgress);
+        claimed.github_pr_links.push(LinkedGithubPr {
+            number: 42424,
+            imported: false,
+            import_source: None,
+        });
+        let mut app = test_app(vec![claimed, test_issue("eng-3391", Column::InProgress)]);
+        app.project_mut().live.user_prs = vec![test_pr(42424, "eng-3391-parse-errors")];
+        app.project_mut().live.pr_poll_done = true;
+
+        app.project_mut().sync_prs_as_issues();
+
+        assert!(!app.project().issues[1].has_pr_number(42424));
+    }
+
     #[test]
     fn plan_mode_import_saved_before_baselines_had_a_mode_is_still_untouched() {
         let app = stack_import_fixture(PrImportSource::ReviewRequested);
@@ -6214,8 +6408,10 @@ mod tests {
         app.project_mut().live.user_prs = vec![test_pr(1, "bork-5/follow-up")];
         app.project_mut().live.pr_poll_done = true;
 
-        assert!(!app.project_mut().sync_prs_as_issues().0);
+        // Adopted onto the matching card, never imported as a duplicate.
+        assert!(app.project_mut().sync_prs_as_issues().0);
         assert_eq!(app.project().issues.len(), 1);
+        assert!(app.project().issues[0].has_pr_number(1));
     }
 
     #[test]
@@ -6293,8 +6489,9 @@ mod tests {
         app.project_mut().live.user_prs = vec![test_pr(1, "DOC-1917-attachment-selection-search")];
         app.project_mut().live.pr_poll_done = true;
 
-        assert!(!app.project_mut().sync_prs_as_issues().0);
+        assert!(app.project_mut().sync_prs_as_issues().0);
         assert_eq!(app.project().issues.len(), 1);
+        assert!(app.project().issues[0].has_pr_number(1));
     }
 
     #[test]
@@ -6316,8 +6513,9 @@ mod tests {
         app.project_mut().live.user_prs = vec![test_pr(1, "bork-5/fix")];
         app.project_mut().live.pr_poll_done = true;
 
-        assert!(!app.project_mut().sync_prs_as_issues().0);
+        assert!(app.project_mut().sync_prs_as_issues().0);
         assert_eq!(app.project().issues.len(), 1);
+        assert!(app.project().issues[0].has_pr_number(1));
     }
 
     // ================================================================
@@ -6945,6 +7143,9 @@ mod tests {
                 additions: 0,
                 deletions: 0,
                 head_branch: head_branch.to_string(),
+                merge_blocker: None,
+                in_merge_queue: false,
+                unresolved_threads: 0,
             },
         );
         app
@@ -8837,6 +9038,7 @@ mod tests {
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             debug: false,
             auto_import_reviews: true,
+            auto_import_draft_prs: false,
             auto_import_authored_prs: true,
             agents_allowlist: None,
             prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
