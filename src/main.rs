@@ -25,6 +25,7 @@ mod ui;
 mod undo;
 mod update;
 mod worktree;
+mod worktrees;
 
 /// Serializes tests that point the process-global
 /// config dir somewhere, either through `with_test_config_home` or by setting
@@ -57,6 +58,7 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 
 use app::{App, InputMode, Project, ProjectId};
+use config::AppConfig;
 use global_config::ReloadResult;
 use handler::{ActionResult, PostAction};
 use input::map_key_to_action;
@@ -306,7 +308,7 @@ impl AgentStatusCache {
 }
 
 fn spawn_git_status_worker(
-    project_root: PathBuf,
+    config: AppConfig,
     classes: Arc<Mutex<HashMap<String, PollClass>>>,
     pool: GitStatusPool,
     suspended: Arc<AtomicBool>,
@@ -315,7 +317,7 @@ fn spawn_git_status_worker(
     let (tx, rx) = mpsc::channel();
 
     thread::spawn(move || {
-        let mut poller = GitPoller::new(project_root, pool);
+        let mut poller = GitPoller::new(config, pool);
         // The first cycle refreshes everything; later cycles honor the adaptive
         // cadence unless a wake forces a full refresh.
         let mut force_all = true;
@@ -612,6 +614,9 @@ Start here (for AI agents):
   Agentic issues each run one coding agent. Pick which and how with:
     --agent   {agents}     # must be on your PATH
     --mode    plan (read-only), build, yolo          # yolo: claude/codex only
+    --model   agent's default unless set             # e.g. sonnet, opus, haiku
+                                                     # (Claude); passed through
+                                                     # as --model <value>
     --kind    agentic (default), todo, orchestrator  # todo: no agent;
                                                      # orchestrator: plans,
                                                      # spawns + monitors issues
@@ -626,7 +631,7 @@ Start here (for AI agents):
 /// One-line pointer shown before Options on every subcommand `--help`, so the
 /// quickstart is discoverable at any level without repeating the full block.
 const AGENTS_POINTER: &str =
-    "Agents: run 'bork --help' for the AI-agent quickstart (--agent / --mode).";
+    "Agents: run 'bork --help' for the AI-agent quickstart (--agent / --mode / --model).";
 
 /// Build a help template that injects `agents_block` between the usage line and
 /// the auto-generated argument/command listing. clap only substitutes its own
@@ -903,13 +908,15 @@ enum IssueCommand {
         #[arg(long, value_parser = parse_agent_mode)]
         mode: Option<AgentMode>,
 
+        /// Model override passed to the agent as --model <value> (e.g. sonnet,
+        /// opus, haiku). Provider-specific; only Claude's aliases are checked
+        /// by bork itself.
+        #[arg(long)]
+        model: Option<String>,
+
         /// Prompt text for the agent
         #[arg(long)]
         prompt: Option<String>,
-
-        /// Model passed to the agent's --model flag (e.g. sonnet). Not supported by opencode.
-        #[arg(long)]
-        model: Option<String>,
 
         /// Issue kind (agentic, todo, orchestrator)
         #[arg(long, value_parser = parse_issue_kind)]
@@ -934,7 +941,9 @@ enum IssueCommand {
         #[arg(long, value_parser = parse_agent_mode)]
         mode: Option<AgentMode>,
 
-        /// Model passed to the agent's --model flag (e.g. sonnet). Not supported by opencode.
+        /// Model override passed to the agent as --model <value> (e.g. sonnet,
+        /// opus, haiku). Provider-specific; only Claude's aliases are checked
+        /// by bork itself.
         #[arg(long)]
         model: Option<String>,
 
@@ -985,13 +994,14 @@ enum IssueCommand {
         #[arg(long, value_parser = parse_agent_mode)]
         mode: Option<AgentMode>,
 
+        /// Change model override (empty string clears it back to the agent's
+        /// default)
+        #[arg(long)]
+        model: Option<String>,
+
         /// Update prompt text (empty string clears it)
         #[arg(long)]
         prompt: Option<String>,
-
-        /// Change the model for the next launch (empty string clears it)
-        #[arg(long)]
-        model: Option<String>,
 
         /// Change issue kind (agentic, todo, orchestrator)
         #[arg(long, value_parser = parse_issue_kind)]
@@ -1052,6 +1062,16 @@ enum IssueCommand {
         /// Agent whose session to forget (defaults to the issue's agent)
         #[arg(long, value_parser = parse_agent_kind)]
         agent: Option<AgentKind>,
+    },
+
+    /// Set or clear where an issue's worktree comes from. The value is passed
+    /// to worktree_create_cmd as BORK_TARGET; its meaning is the provider's.
+    Target {
+        /// Issue ID (e.g. bork-1)
+        id: String,
+
+        /// Target to set. Omit to clear.
+        target: Option<String>,
     },
 
     /// Show issue details
@@ -1293,7 +1313,7 @@ fn run_prune_command(
     let config = config::load_config();
     let mut state = config::load_state(&config.project_root);
 
-    let poll = external::git::poll_all_worktrees(&config.project_root, &HashSet::new());
+    let poll = external::git::poll_all_worktrees(&config, &HashSet::new());
 
     let mut candidates: Vec<PruneCandidate> = poll
         .branches
@@ -1655,6 +1675,12 @@ const CONFIG_KEYS: &[(&str, ConfigKeyKind)] = &[
     ("stack_review_prompt", ConfigKeyKind::Str),
     ("orchestrator_prompt", ConfigKeyKind::Str),
     ("multiplexer", ConfigKeyKind::Multiplexer),
+    ("worktree_create_cmd", ConfigKeyKind::Str),
+    ("worktree_remove_cmd", ConfigKeyKind::Str),
+    ("worktree_list_cmd", ConfigKeyKind::Str),
+    ("worktree_targets_cmd", ConfigKeyKind::Str),
+    ("worktree_target_label", ConfigKeyKind::Str),
+    ("worktree_pool_size", ConfigKeyKind::U64),
 ];
 
 fn config_key_kind(key: &str) -> Option<ConfigKeyKind> {
@@ -1724,6 +1750,18 @@ fn resolved_config_value(config: &config::AppConfig, key: &str) -> Option<String
         "stack_review_prompt" => Some(config.stack_review_prompt.clone().unwrap_or_default()),
         "orchestrator_prompt" => Some(config.orchestrator_prompt.clone().unwrap_or_default()),
         "multiplexer" => Some(config::multiplexer_setting().unwrap_or_else(|| "tmux".to_string())),
+        "worktree_create_cmd" => Some(config.worktree_create_cmd.clone().unwrap_or_default()),
+        "worktree_remove_cmd" => Some(config.worktree_remove_cmd.clone().unwrap_or_default()),
+        "worktree_list_cmd" => Some(config.worktree_list_cmd.clone().unwrap_or_default()),
+        "worktree_targets_cmd" => Some(config.worktree_targets_cmd.clone().unwrap_or_default()),
+        "worktree_target_label" => Some(config.worktree_target_label.clone().unwrap_or_default()),
+        // Empty rather than 0: an unset pool is unbounded, not a pool of none.
+        "worktree_pool_size" => Some(
+            config
+                .worktree_pool_size
+                .map(|size| size.to_string())
+                .unwrap_or_default(),
+        ),
         _ => None,
     }
 }
@@ -1830,8 +1868,8 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             column,
             agent,
             mode,
-            prompt,
             model,
+            prompt,
             kind,
         } => {
             let issue = ops::create_issue(
@@ -1841,8 +1879,8 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     column,
                     agent_kind: agent,
                     agent_mode: mode,
-                    prompt,
                     model,
+                    prompt,
                     kind,
                 },
             )?;
@@ -1895,8 +1933,8 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             column,
             agent,
             mode,
-            prompt,
             model,
+            prompt,
             kind,
             session,
         } => {
@@ -1909,8 +1947,8 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     column,
                     agent_kind: agent,
                     agent_mode: mode,
-                    prompt,
                     model,
+                    prompt,
                     kind,
                     session,
                 },
@@ -1982,6 +2020,17 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                 );
             } else {
                 println!("{} has no stored {} session", reset.issue_id, reset.agent);
+            }
+            Ok(())
+        }
+        IssueCommand::Target { id, target } => {
+            let issue = ops::set_worktree_target(&project_root, &id, target.as_deref())?;
+            match issue.worktree_target.as_deref() {
+                Some(target) => println!("{} targets '{}'", issue.id, target),
+                None => println!("{} has no worktree target", issue.id),
+            }
+            if issue.worktree.is_some() {
+                println!("Its current worktree is unchanged; detach to move it.");
             }
             Ok(())
         }
@@ -2121,8 +2170,8 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
             column: None,
             agent_kind: opts.agent_kind,
             agent_mode: opts.agent_mode,
-            prompt: opts.prompt,
             model: opts.model,
+            prompt: opts.prompt,
             kind: Some(IssueKind::Agentic),
         },
     )?;
@@ -2144,7 +2193,7 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
             None,
             opts.base_branch.as_deref(),
         )?;
-        issue.attach_worktree(result.worktree_dir.clone());
+        issue.attach_worktree_at(result.worktree_dir.clone(), result.worktree_path);
         Some(result.worktree_dir)
     };
 
@@ -2456,7 +2505,7 @@ fn spawn_project_workers(
     let git_classes = Arc::new(Mutex::new(project.worktree_poll_classes()));
     let (git_wake_tx, git_wake_rx) = mpsc::channel::<()>();
     let git_rx = spawn_git_status_worker(
-        project_root.clone(),
+        project.config.clone(),
         git_classes.clone(),
         git_pool.clone(),
         suspended.clone(),
@@ -2631,16 +2680,7 @@ fn drain_project_workers(
     // --- Git status ---
     let mut git_data_changed = false;
     while let Ok(git_result) = workers.git_rx.try_recv() {
-        let live = &mut project.live;
-        // The first poll must always register (sets git_poll_done) even
-        // when the data matches the empty default.
-        if !live.git_poll_done
-            || live.worktree_statuses != git_result.statuses
-            || live.worktree_branches != git_result.branches
-        {
-            live.worktree_statuses = git_result.statuses;
-            live.worktree_branches = git_result.branches;
-            live.git_poll_done = true;
+        if app::apply_git_poll(&mut project.live, git_result) {
             git_data_changed = true;
             needs_redraw = true;
         }
@@ -2698,7 +2738,8 @@ fn drain_project_workers(
     // a freshly created issue whose worktree already exists must be
     // assigned even if the git poll data is identical. Gated on
     // git_poll_done so an empty pre-poll branch map can't wipe worktrees.
-    if git_data_changed || (project.state_dirty && project.live.git_poll_done) {
+    if git_data_changed || ((pr_data_changed || project.state_dirty) && project.live.git_poll_done)
+    {
         let mut worktree_changed = project.auto_assign_worktrees();
         worktree_changed = project.clear_stale_worktrees() || worktree_changed;
         if worktree_changed {
@@ -3195,12 +3236,46 @@ fn run_tui() -> anyhow::Result<()> {
                 handler::queue_force_prune(&mut app, project_id, outcome.plan_not_saved());
             }
 
+            if let Some((project_id, issue_id, worktree_dir, worktree_path)) =
+                result.worktree_attached
+            {
+                if let Some(project) = app.find_project_mut(&project_id) {
+                    // Mirrors worktree::link_worktree: any other card already
+                    // holding this worktree loses it first, since one
+                    // worktree belongs to at most one card.
+                    for other in project
+                        .issues
+                        .iter_mut()
+                        .filter(|i| !i.id.eq_ignore_ascii_case(&issue_id))
+                        .filter(|i| i.worktree.as_deref() == Some(worktree_dir.as_str()))
+                    {
+                        other.detach_worktree();
+                    }
+                    if let Some(issue) = project
+                        .issues
+                        .iter_mut()
+                        .find(|i| i.id.eq_ignore_ascii_case(&issue_id))
+                    {
+                        issue.attach_worktree_at(worktree_dir, worktree_path);
+                    }
+                    project.mark_dirty();
+                }
+                // Wake the git poller so the fresh worktree's branch, status
+                // and label land now instead of on the next poll tick.
+                let lane = swimlane_workers.get(&project_id).unwrap_or(&workers);
+                let _ = lane.git_wake_tx.send(());
+            }
+
             handler::delete_issues_from_app(&mut app, result.issues_to_delete, result.message_kind);
 
             for (project_id, issue_id) in result.issues_to_archive {
                 handler::archive_issue_in_app(&mut app, &project_id, &issue_id);
             }
             handler::queue_force_archive(&mut app, result.force_archive_offers);
+
+            if let Some((project_id, issue_id, targets)) = result.targets_for_picker {
+                app.open_target_picker(&project_id, &issue_id, targets);
+            }
 
             if let Some(launch_id) = result.launched_issue_id {
                 // A kill during the detection window (x kill, done-TTL)
@@ -3745,7 +3820,7 @@ fn maybe_auto_prune_message(app: &mut app::App) -> Option<String> {
             }
         }
         project.last_auto_prune_check = Some(now_inst);
-        let count = prune::discover_worktree_names(&project.config.project_root).len();
+        let count = prune::discover_worktree_names(&project.config).len();
         if (count as u64) < project.config.prune_threshold {
             continue;
         }

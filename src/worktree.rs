@@ -5,6 +5,7 @@ use anyhow::{bail, Context};
 
 use crate::agent_config;
 use crate::config;
+use crate::external::worktree_provider::{ProviderCommands, WorktreeBackend};
 use crate::types::{Column, Issue, IssueKind};
 
 /// Create a git worktree and register it with bork's state.json.
@@ -28,6 +29,9 @@ pub fn run_worktree(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeResult {
     pub worktree_dir: String,
+    /// Absolute path, when an external provider chose it. `None` means the
+    /// worktree sits at `project_root/<worktree_dir>`.
+    pub worktree_path: Option<PathBuf>,
     pub branch_name: String,
 }
 
@@ -126,6 +130,19 @@ pub fn create_worktree_in(
     title: Option<&str>,
     base_branch: Option<&str>,
 ) -> anyhow::Result<WorktreeResult> {
+    create_worktree_with_branch(config, issue_id, slug, title, base_branch, None)
+}
+
+/// As [`create_worktree_in`], with an explicit branch to check out instead of
+/// one composed from the issue id and slug.
+pub fn create_worktree_with_branch(
+    config: &config::AppConfig,
+    issue_id: &str,
+    slug: Option<&str>,
+    title: Option<&str>,
+    base_branch: Option<&str>,
+    branch_override: Option<&str>,
+) -> anyhow::Result<WorktreeResult> {
     let mut state = config::load_state(&config.project_root);
 
     if state
@@ -140,6 +157,18 @@ pub fn create_worktree_in(
     }
 
     let main_dir = require_main_repo(&config.project_root)?;
+
+    if let WorktreeBackend::Provider(provider) = WorktreeBackend::resolve(config) {
+        return create_via_provider(
+            &provider,
+            &mut state,
+            issue_id,
+            slug,
+            title,
+            base_branch,
+            branch_override,
+        );
+    }
 
     let worktree_dir = match slug {
         Some(s) => format!("{}-{}", issue_id, s),
@@ -191,6 +220,124 @@ pub fn create_worktree_in(
         bail!("git worktree add failed");
     }
 
+    link_worktree(config, &mut state, issue_id, title, &worktree_dir, None)?;
+
+    Ok(WorktreeResult {
+        worktree_dir,
+        worktree_path: None,
+        branch_name,
+    })
+}
+
+/// Create a worktree through the configured external provider, which owns
+/// naming, layout and any per-worktree provisioning.
+fn create_via_provider(
+    provider: &ProviderCommands,
+    state: &mut config::AppState,
+    issue_id: &str,
+    slug: Option<&str>,
+    title: Option<&str>,
+    base_branch: Option<&str>,
+    branch_override: Option<&str>,
+) -> anyhow::Result<WorktreeResult> {
+    let config = provider.config();
+
+    let target = state
+        .issues
+        .iter()
+        .find(|issue| issue.id.eq_ignore_ascii_case(issue_id))
+        .and_then(|issue| issue.worktree_target.clone());
+
+    if let Some(target) = target.as_deref() {
+        // A target names a worktree that already exists and can hold one card
+        // at a time. Catching the clash here beats surfacing the provider's
+        // own error from several layers down.
+        let occupant = state.issues.iter().find(|issue| {
+            !issue.id.eq_ignore_ascii_case(issue_id)
+                && issue.worktree.is_some()
+                && issue.worktree_target.as_deref() == Some(target)
+        });
+        if let Some(occupant) = occupant {
+            bail!(
+                "Target '{}' is already held by {}. Detach that card first.",
+                target,
+                occupant.id
+            );
+        }
+    }
+
+    // The pool ceiling counts worktrees the provider allocates. A targeted
+    // create reuses one that already exists and already holds its slot, so
+    // counting it against the ceiling would refuse a create that costs
+    // nothing.
+    if let (None, Some(limit)) = (target.as_deref(), config.worktree_pool_size) {
+        // Fails closed: a list command that errors must not read as an empty
+        // pool and wave the create through the ceiling it exists to enforce.
+        let in_use = provider
+            .list_checked()
+            .context("Cannot check the worktree pool before creating")?
+            .len() as u64;
+        if in_use >= limit {
+            bail!(
+                "All {} worktrees in the pool are in use. \
+                 Detach one from its card (or prune it) to free a slot.",
+                limit
+            );
+        }
+    }
+
+    let created = provider.create(
+        issue_id,
+        slug,
+        base_branch,
+        target.as_deref(),
+        branch_override,
+    )?;
+    let branch_name = git_stdout(&created.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .filter(|branch| !branch.is_empty() && branch != "HEAD")
+        .unwrap_or_else(|| created.name.clone());
+
+    link_worktree(
+        config,
+        state,
+        issue_id,
+        title,
+        &created.name,
+        Some(created.path.clone()),
+    )?;
+
+    Ok(WorktreeResult {
+        worktree_dir: created.name,
+        worktree_path: Some(created.path),
+        branch_name,
+    })
+}
+
+/// Attach the new worktree to its issue, creating the issue when a title is
+/// given, then persist. Shared by both creation paths so an externally
+/// provided worktree lands on the board identically.
+fn link_worktree(
+    config: &config::AppConfig,
+    state: &mut config::AppState,
+    issue_id: &str,
+    title: Option<&str>,
+    name: &str,
+    path: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    // One worktree, one card. A provider hands back a worktree it already owns
+    // — a slot swapping branches — and the card that had it may have been
+    // matched by branch rather than by target, so the target check upstream of
+    // here cannot see it. Its branch has just moved, so it no longer has a
+    // worktree either way.
+    for issue in state
+        .issues
+        .iter_mut()
+        .filter(|i| !i.id.eq_ignore_ascii_case(issue_id))
+        .filter(|i| i.worktree.as_deref() == Some(name))
+    {
+        issue.detach_worktree();
+    }
+
     // Match case-insensitively: stored ids are lowercase but users may type
     // e.g. `bork worktree BORK-1` or a Linear identifier like `VIL-123`.
     if let Some(issue) = state
@@ -198,14 +345,14 @@ pub fn create_worktree_in(
         .iter_mut()
         .find(|i| i.id.eq_ignore_ascii_case(issue_id))
     {
-        issue.attach_worktree(worktree_dir.to_string());
+        issue.attach_worktree_at(name.to_string(), path);
     } else if let Some(title) = title {
         let agent_kind = agent_config::default_agent_for(config);
-        let issue = Issue {
-            worktree: Some(worktree_dir.to_string()),
+        let mut issue = Issue {
             agent_mode: crate::ops::default_agent_mode(config, agent_kind),
             ..Issue::new(issue_id, title, Column::Todo, agent_kind)
         };
+        issue.attach_worktree_at(name.to_string(), path);
         state.issues.push(issue);
     } else {
         println!(
@@ -216,12 +363,7 @@ pub fn create_worktree_in(
         );
     }
 
-    config::save_state(&state, &config.project_root)?;
-
-    Ok(WorktreeResult {
-        worktree_dir,
-        branch_name,
-    })
+    config::save_state(state, &config.project_root)
 }
 
 /// A removal that `--force` would push through: the issue's plan couldn't be
@@ -266,6 +408,41 @@ pub enum Removal {
     ForceSkipTeardown,
 }
 
+/// Run the configured `session_kill_script` inside a worktree after its
+/// session is killed with `x`. Unlike `remove_worktree_in`'s teardown, the
+/// worktree stays — this is for reclaiming background processes (an Nx
+/// daemon, a dev server) that outlive the agent session but would otherwise
+/// sit idle until the worktree is archived or the machine reboots.
+///
+/// Best-effort: a missing worktree or a nonzero exit is logged, never
+/// returned as an error, so a broken hook can never block the session kill
+/// it is attached to.
+pub fn run_session_kill_script(config: &config::AppConfig, worktree_path: &Path) {
+    let Some(script) = config.session_kill_script.as_deref() else {
+        return;
+    };
+    if !worktree_path.exists() {
+        return;
+    }
+    match Command::new("sh")
+        .args(["-c", script])
+        .current_dir(worktree_path)
+        .status()
+    {
+        Ok(status) if !status.success() => {
+            eprintln!(
+                "bork: warning: session_kill_script exited {} in {}",
+                status.code().unwrap_or(-1),
+                worktree_path.display()
+            );
+        }
+        Err(e) => {
+            eprintln!("bork: warning: failed to run session_kill_script: {e}");
+        }
+        Ok(_) => {}
+    }
+}
+
 /// Remove `issue_id`'s worktree: save its plan, run the configured teardown
 /// script inside it, then `git worktree remove` it from main/.
 ///
@@ -280,10 +457,24 @@ pub fn remove_worktree_in(
     worktree_dir: &str,
     removal: Removal,
 ) -> anyhow::Result<Removed> {
+    remove_worktree_at(config, worktree_dir, None, removal)
+}
+
+/// Remove a worktree whose path is known, for providers that place worktrees
+/// outside the project root.
+pub fn remove_worktree_at(
+    config: &config::AppConfig,
+    worktree_dir: &str,
+    worktree_path: Option<&Path>,
+    removal: Removal,
+) -> anyhow::Result<Removed> {
     let force = removal != Removal::Safe;
     let main_dir = require_main_repo(&config.project_root)?;
 
-    let worktree_path = config.project_root.join(worktree_dir);
+    let worktree_path = match worktree_path {
+        Some(path) => path.to_path_buf(),
+        None => config.project_root.join(worktree_dir),
+    };
     if !worktree_path.exists() {
         // Directory already gone; clean up any stale worktree metadata.
         let _ = crate::external::git_command()
@@ -334,6 +525,14 @@ pub fn remove_worktree_in(
             dirty: has_uncommitted_changes(&worktree_path),
         }
         .into());
+    }
+
+    // An external provider's removal has to release whatever it allocated
+    // alongside the checkout, so it replaces `git worktree remove` outright
+    // rather than running before it.
+    if let WorktreeBackend::Provider(provider) = WorktreeBackend::resolve(config) {
+        provider.remove(worktree_dir, &worktree_path, force)?;
+        return Ok(Removed::default());
     }
 
     let worktree_arg = format!("../{}", worktree_dir);
@@ -482,6 +681,13 @@ mod tests {
             orchestrator_prompt: None,
             setup_script: None,
             teardown_script: None,
+            session_kill_script: None,
+            worktree_create_cmd: None,
+            worktree_remove_cmd: None,
+            worktree_list_cmd: None,
+            worktree_targets_cmd: None,
+            worktree_target_label: None,
+            worktree_pool_size: None,
             done_session_ttl: 300,
             debug: false,
             auto_import_reviews: true,
@@ -493,6 +699,113 @@ mod tests {
             cloud_agents: false,
             agent_launch: std::collections::HashMap::new(),
         }
+    }
+
+    /// Config whose provider echoes BORK_TARGET into a directory it creates,
+    /// so a test can prove the target reached the command.
+    fn targeting_config(project: &Path) -> config::AppConfig {
+        let script = format!(
+            r#"d={}/target-$BORK_TARGET; mkdir -p "$d"; printf '{{"path":"%s"}}\n' "$d""#,
+            project.display()
+        );
+        config::AppConfig {
+            worktree_create_cmd: Some(script),
+            worktree_list_cmd: Some("true".into()),
+            ..test_config(project)
+        }
+    }
+
+    #[test]
+    fn targeted_create_passes_the_target_to_the_provider() {
+        let (tmp, project, _cfg) = setup_test_project();
+        let cfg = targeting_config(&project);
+
+        let mut state = config::load_state(&project);
+        state.issues[0].worktree_target = Some("slot-a".into());
+        config::save_state(&state, &project).unwrap();
+
+        let result = create_worktree_in(&cfg, "bork-1", None, None, None).unwrap();
+
+        assert_eq!(result.worktree_dir, "target-slot-a");
+        assert_eq!(result.worktree_path, Some(project.join("target-slot-a")));
+
+        let state = config::load_state(&project);
+        let issue = state.issues.iter().find(|i| i.id == "bork-1").unwrap();
+        assert_eq!(issue.worktree.as_deref(), Some("target-slot-a"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn targeted_create_is_refused_when_another_card_holds_the_target() {
+        let (tmp, project, _cfg) = setup_test_project();
+        let cfg = targeting_config(&project);
+
+        let mut state = config::load_state(&project);
+        state.issues[0].worktree_target = Some("slot-a".into());
+        let mut holder = Issue::new("bork-9", "Holder", Column::InProgress, cfg.agent_kind);
+        holder.worktree_target = Some("slot-a".into());
+        holder.attach_worktree("target-slot-a".into());
+        state.issues.push(holder);
+        config::save_state(&state, &project).unwrap();
+
+        let err = create_worktree_in(&cfg, "bork-1", None, None, None)
+            .expect_err("a target held by another card must be refused");
+
+        assert!(err.to_string().contains("bork-9"), "got: {err}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_create_takes_the_worktree_off_the_card_that_held_it() {
+        let (tmp, project, _cfg) = setup_test_project();
+        let cfg = targeting_config(&project);
+
+        // The holder was matched to the slot by its branch, so it carries no
+        // target and the occupancy check above cannot see it. Its branch is
+        // gone once the provider swaps in this card's, so it must not be left
+        // claiming the worktree too.
+        let mut state = config::load_state(&project);
+        state.issues[0].worktree_target = Some("slot-a".into());
+        let mut holder = Issue::new("bork-9", "Holder", Column::InProgress, cfg.agent_kind);
+        holder.attach_worktree("target-slot-a".into());
+        state.issues.push(holder);
+        config::save_state(&state, &project).unwrap();
+
+        create_worktree_in(&cfg, "bork-1", None, None, None).unwrap();
+
+        let state = config::load_state(&project);
+        let holder = state.issues.iter().find(|i| i.id == "bork-9").unwrap();
+        assert_eq!(holder.worktree, None);
+        assert_eq!(holder.worktree_path, None);
+
+        let taker = state.issues.iter().find(|i| i.id == "bork-1").unwrap();
+        assert_eq!(taker.worktree.as_deref(), Some("target-slot-a"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn targeted_create_ignores_a_full_pool() {
+        let (tmp, project, _cfg) = setup_test_project();
+        // Pool reported full: an untargeted create would be refused, but a
+        // targeted one reuses an existing worktree and costs no slot.
+        let cfg = config::AppConfig {
+            worktree_list_cmd: Some(r#"printf '{"path":"/tmp/a"}\n'"#.into()),
+            worktree_pool_size: Some(1),
+            ..targeting_config(&project)
+        };
+
+        let mut state = config::load_state(&project);
+        state.issues[0].worktree_target = Some("slot-a".into());
+        config::save_state(&state, &project).unwrap();
+
+        let result = create_worktree_in(&cfg, "bork-1", None, None, None);
+
+        assert!(result.is_ok(), "targeted create failed: {:?}", result.err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -511,6 +824,26 @@ mod tests {
         fs::create_dir_all(project.join("main")).unwrap();
         let err = create_worktree_in(&cfg, "bork-1", Some("x"), None, None).unwrap_err();
         assert!(format!("{err:#}").contains("is not a git repo"));
+    }
+
+    #[test]
+    fn untargeted_create_is_refused_when_the_pool_is_full() {
+        let (tmp, project, _cfg) = setup_test_project();
+        let cfg = config::AppConfig {
+            worktree_list_cmd: Some(r#"printf '{"path":"/tmp/a"}\n'"#.into()),
+            worktree_pool_size: Some(1),
+            ..targeting_config(&project)
+        };
+
+        let err = create_worktree_in(&cfg, "bork-1", None, None, None)
+            .expect_err("a full pool must refuse an untargeted create");
+
+        assert!(
+            err.to_string().contains("in the pool are in use"),
+            "got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -729,6 +1062,52 @@ mod tests {
 
         assert!(marker.exists(), "teardown_script should have run");
         assert!(!project.join("bork-1-fix-bug").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_session_kill_script_runs_inside_worktree_and_leaves_it() {
+        let (tmp, project, mut cfg) = setup_test_project();
+        let marker = tmp.join("session-kill-ran");
+        cfg.session_kill_script = Some(format!("touch '{}'", marker.display()));
+
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+        run_session_kill_script(&cfg, &project.join("bork-1-fix-bug"));
+
+        assert!(marker.exists(), "session_kill_script should have run");
+        assert!(
+            project.join("bork-1-fix-bug").exists(),
+            "session kill must never remove the worktree"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_session_kill_script_ignores_a_failing_script() {
+        let (tmp, project, mut cfg) = setup_test_project();
+        cfg.session_kill_script = Some("exit 1".to_string());
+
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+        run_session_kill_script(&cfg, &project.join("bork-1-fix-bug"));
+
+        assert!(
+            project.join("bork-1-fix-bug").exists(),
+            "a failing session_kill_script must never remove the worktree"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_session_kill_script_is_a_noop_when_unset() {
+        let (tmp, project, cfg) = setup_test_project();
+
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+        run_session_kill_script(&cfg, &project.join("bork-1-fix-bug"));
+
+        assert!(project.join("bork-1-fix-bug").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }
