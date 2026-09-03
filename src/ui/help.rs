@@ -54,6 +54,7 @@ const SECTIONS: &[Section] = &[
             ("e", "Edit issue"),
             ("d", "Delete issue"),
             ("A", "Archive issue"),
+            ("Ctrl+d", "Clear Done column"),
         ],
     },
     Section {
@@ -96,6 +97,8 @@ const SECTIONS: &[Section] = &[
             ("i", "Open in Linear"),
             ("I", "Import from Linear"),
             ("w", "Assign worktree"),
+            ("X", "Detach worktree (keep card)"),
+            ("v", "Attach worktree (pick a target or its own)"),
             ("q", "Quit"),
             ("Ctrl+q", "Close window or modal"),
         ],

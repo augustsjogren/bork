@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +93,18 @@ impl AgentKind {
     /// the provider registry.
     pub fn has_modes(self) -> bool {
         crate::external::agent::has_modes(self)
+    }
+
+    /// Quick-pick model aliases for the dialog's Model field, cheapest first.
+    /// Empty means the field is hidden and `--model` is only reachable via
+    /// `bork issue start/update --model <value>` with a provider-specific
+    /// string. Only Claude's aliases are stable enough across agent releases
+    /// to hardcode; the others vary too much by provider/version.
+    pub fn known_models(self) -> &'static [&'static str] {
+        match self {
+            AgentKind::Claude => &["haiku", "sonnet", "opus", "fable"],
+            AgentKind::OpenCode | AgentKind::Codex | AgentKind::Pi | AgentKind::Cursor => &[],
+        }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -483,13 +496,26 @@ pub struct Issue {
     pub column: Column,
     pub agent_kind: AgentKind,
     pub agent_mode: AgentMode,
-    pub prompt: Option<String>,
-    /// Model passed to the agent's `--model` flag. Cleared on agent switch,
-    /// since model names are agent-specific.
+    /// Model override passed to the agent CLI as `--model <value>`. `None`
+    /// means the agent's own default. Free-form since model names/aliases
+    /// vary per agent and change independently of bork releases. Cleared on
+    /// agent switch, since model names are agent-specific.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    pub prompt: Option<String>,
     #[serde(default)]
     pub worktree: Option<String>,
+    /// Absolute path of the attached worktree, when it does not live under the
+    /// project root. Set by an external worktree provider, which owns its own
+    /// directory layout; `None` means the worktree is `project_root/<worktree>`.
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    /// Where this card's worktree should come from, passed to an external
+    /// provider as `BORK_TARGET`. Its meaning belongs to the provider — bork
+    /// only carries it. Persisted so a card parked and later resumed lands
+    /// back on the same target without being re-pointed by hand.
+    #[serde(default)]
+    pub worktree_target: Option<String>,
     #[serde(default)]
     pub done_at: Option<u64>,
     /// Agent session IDs keyed by the agent that created them. Switching
@@ -568,8 +594,8 @@ pub struct IssueDraft {
     pub agent_kind: AgentKind,
     pub kind: IssueKind,
     pub agent_mode: AgentMode,
-    pub prompt: Option<String>,
     pub model: Option<String>,
+    pub prompt: Option<String>,
 }
 
 /// An issue removed from the board but kept restorable until it is purged.
@@ -579,6 +605,15 @@ pub struct IssueDraft {
 pub struct DeletedIssue {
     pub issue: Issue,
     pub deleted_at: u64,
+}
+
+/// Resolve a worktree's absolute path. An external provider supplies `path`;
+/// otherwise the worktree is a direct child of the project root.
+pub fn resolve_worktree_path(project_root: &Path, name: &str, path: Option<&str>) -> PathBuf {
+    match path {
+        Some(path) => PathBuf::from(path),
+        None => project_root.join(name),
+    }
 }
 
 impl Issue {
@@ -598,9 +633,11 @@ impl Issue {
             column,
             agent_kind,
             agent_mode: AgentMode::Plan,
-            prompt: None,
             model: None,
+            prompt: None,
             worktree: None,
+            worktree_path: None,
+            worktree_target: None,
             done_at: None,
             sessions: BTreeMap::new(),
             pruned_at: None,
@@ -661,14 +698,14 @@ impl Issue {
             agent_kind,
             kind,
             agent_mode,
-            prompt,
             model,
+            prompt,
         } = draft;
         Issue {
             kind,
             agent_mode,
-            prompt,
             model,
+            prompt,
             done_at: (column == Column::Done).then_some(now),
             ..Issue::new(id, title, column, agent_kind)
         }
@@ -768,9 +805,34 @@ impl Issue {
     /// attach path must keep these fields in sync, so the invariant lives
     /// here.
     pub fn attach_worktree(&mut self, worktree: String) {
+        self.attach_worktree_at(worktree, None);
+    }
+
+    /// Attach a worktree that lives at `path` instead of under the project
+    /// root. `None` keeps the default `project_root/<worktree>` layout.
+    pub fn attach_worktree_at(&mut self, worktree: String, path: Option<PathBuf>) {
         self.worktree = Some(worktree);
+        self.worktree_path = path.map(|p| p.to_string_lossy().into_owned());
         self.pruned_at = None;
         self.setup_ran = false;
+    }
+
+    /// Release the attached worktree. Both the name and the external path are
+    /// dropped together, so a later re-attach can never inherit a stale path
+    /// from a worktree that has since been removed.
+    pub fn detach_worktree(&mut self) {
+        self.worktree = None;
+        self.worktree_path = None;
+    }
+
+    /// Absolute path of the attached worktree, if one is attached.
+    pub fn worktree_path_in(&self, project_root: &Path) -> Option<PathBuf> {
+        let name = self.worktree.as_ref()?;
+        Some(resolve_worktree_path(
+            project_root,
+            name,
+            self.worktree_path.as_deref(),
+        ))
     }
 
     /// Migrate legacy singular fields into the new Vec fields.
@@ -928,6 +990,12 @@ impl Issue {
             return Some(PrImportSource::ReviewRequested);
         }
         self.github_pr_links.first().and_then(|l| l.import_source)
+    }
+
+    /// Whether this card exists because someone asked for a review, as opposed
+    /// to the owner's own work. Review cards group after own work in a column.
+    pub fn is_review_import(&self) -> bool {
+        self.primary_pr_import_source() == Some(PrImportSource::ReviewRequested)
     }
 
     pub fn has_pr_number(&self, number: u32) -> bool {
@@ -1334,6 +1402,71 @@ mod tests {
     }
 
     #[test]
+    fn worktree_path_defaults_to_project_root_child() {
+        let mut issue = Issue::new("bork-1", "Test", Column::Todo, AgentKind::OpenCode);
+        issue.attach_worktree("bork-1-fix".into());
+
+        assert_eq!(
+            issue.worktree_path_in(Path::new("/projects/demo")),
+            Some(PathBuf::from("/projects/demo/bork-1-fix"))
+        );
+    }
+
+    #[test]
+    fn worktree_path_uses_external_path_when_attached_at() {
+        let mut issue = Issue::new("bork-1", "Test", Column::Todo, AgentKind::OpenCode);
+        issue.attach_worktree_at(
+            "wt--pool-bork-1".into(),
+            Some(PathBuf::from("/elsewhere/wt--pool-bork-1")),
+        );
+
+        assert_eq!(
+            issue.worktree_path_in(Path::new("/projects/demo")),
+            Some(PathBuf::from("/elsewhere/wt--pool-bork-1"))
+        );
+    }
+
+    #[test]
+    fn worktree_path_is_none_without_a_worktree() {
+        let issue = Issue::new("bork-1", "Test", Column::Todo, AgentKind::OpenCode);
+
+        assert_eq!(issue.worktree_path_in(Path::new("/projects/demo")), None);
+    }
+
+    #[test]
+    fn detach_worktree_drops_the_external_path_too() {
+        let mut issue = Issue::new("bork-1", "Test", Column::Todo, AgentKind::OpenCode);
+        issue.attach_worktree_at(
+            "wt--pool-bork-1".into(),
+            Some(PathBuf::from("/elsewhere/wt--pool-bork-1")),
+        );
+
+        issue.detach_worktree();
+
+        // A stale path surviving a detach would make the next default-layout
+        // attach resolve to the removed directory.
+        assert_eq!(issue.worktree, None);
+        assert_eq!(issue.worktree_path, None);
+        assert_eq!(issue.worktree_path_in(Path::new("/projects/demo")), None);
+    }
+
+    #[test]
+    fn attach_worktree_clears_a_previous_external_path() {
+        let mut issue = Issue::new("bork-1", "Test", Column::Todo, AgentKind::OpenCode);
+        issue.attach_worktree_at(
+            "wt--pool-bork-1".into(),
+            Some(PathBuf::from("/elsewhere/wt--pool-bork-1")),
+        );
+
+        issue.attach_worktree("bork-1-fix".into());
+
+        assert_eq!(
+            issue.worktree_path_in(Path::new("/projects/demo")),
+            Some(PathBuf::from("/projects/demo/bork-1-fix"))
+        );
+    }
+
+    #[test]
     fn set_kind_same_kind_is_noop() {
         let mut issue = issue_with_session_state(IssueKind::Orchestrator);
         assert!(!issue.set_kind(IssueKind::Orchestrator));
@@ -1393,8 +1526,8 @@ mod tests {
             agent_kind: AgentKind::OpenCode,
             kind: IssueKind::Agentic,
             agent_mode: AgentMode::Plan,
-            prompt: prompt.map(str::to_string),
             model: None,
+            prompt: prompt.map(str::to_string),
         }
     }
 
@@ -1477,6 +1610,9 @@ mod tests {
         }"#;
         let issue: Issue = serde_json::from_str(json).unwrap();
         assert_eq!(issue.pruned_at, None);
+        // A state.json written before these fields existed must still load.
+        assert_eq!(issue.worktree_target, None);
+        assert_eq!(issue.worktree_path, None);
     }
 
     #[test]

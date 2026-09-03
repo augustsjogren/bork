@@ -226,8 +226,8 @@ pub struct CreateOptions {
     pub column: Option<Column>,
     pub agent_kind: Option<AgentKind>,
     pub agent_mode: Option<AgentMode>,
-    pub prompt: Option<String>,
     pub model: Option<String>,
+    pub prompt: Option<String>,
     pub kind: Option<IssueKind>,
 }
 
@@ -287,8 +287,8 @@ pub fn create_issue(project_root: &Path, opts: CreateOptions) -> anyhow::Result<
             agent_kind,
             kind,
             agent_mode,
-            prompt: opts.prompt,
             model: opts.model,
+            prompt: opts.prompt,
         },
         now_epoch(),
     );
@@ -305,9 +305,10 @@ pub struct UpdateOptions {
     pub column: Option<Column>,
     pub agent_kind: Option<AgentKind>,
     pub agent_mode: Option<AgentMode>,
-    pub prompt: Option<String>,
-    /// New model; an empty string clears it.
+    /// `Some("")` clears the override back to the agent's default, mirroring
+    /// how an empty `prompt` clears the prompt below.
     pub model: Option<String>,
+    pub prompt: Option<String>,
     pub kind: Option<IssueKind>,
     /// Existing session id to attach under the issue's (new) agent.
     pub session: Option<String>,
@@ -647,6 +648,103 @@ pub fn remove_purged_plans(
         anyhow::bail!("Couldn't remove saved plans ({})", failed.join("; "));
     }
     Ok(())
+}
+
+/// Result of attaching a worktree to a card.
+#[derive(Debug)]
+pub struct AttachOutcome {
+    pub worktree_dir: String,
+    /// Absolute path, when an external provider chose it. The caller applies
+    /// this to the board's issues; nothing else does, since this call only
+    /// wrote it to disk, not to the in-memory board.
+    pub worktree_path: Option<std::path::PathBuf>,
+    /// Removal result of the worktree released first, when moving a card. The
+    /// caller applies it to the board's issues.
+    pub released: Option<crate::prune::PruneOutcome>,
+}
+
+/// Release a card's current worktree if asked, then create its new one.
+///
+/// The order cannot be reversed. Moving a card moves its branch, and git allows
+/// one worktree per branch, so the new worktree cannot check it out while the
+/// old one still holds it — the old one must go first. That makes the
+/// sequence non-atomic: a create that fails after a successful release leaves
+/// the card with no worktree. The card keeps its target, so retrying lands in
+/// the same place; the error names both halves so it is clear which happened.
+pub fn attach_worktree(
+    config: &config::AppConfig,
+    issue_id: &str,
+    slug: &str,
+    branch: Option<&str>,
+    release: Option<&str>,
+) -> anyhow::Result<AttachOutcome> {
+    let released = match release {
+        Some(name) => {
+            let outcome =
+                crate::prune::execute_removals(config, std::slice::from_ref(&name.to_string()));
+            if outcome.failed_count() > 0 {
+                let reasons: Vec<String> = outcome
+                    .results
+                    .iter()
+                    .filter_map(|result| match &result.outcome {
+                        crate::prune::RemoveOutcome::Failed(message) => Some(message.clone()),
+                        crate::prune::RemoveOutcome::Removed => None,
+                    })
+                    .collect();
+                anyhow::bail!("could not release '{}': {}", name, reasons.join("; "));
+            }
+            Some(outcome)
+        }
+        None => None,
+    };
+
+    let created = crate::worktree::create_worktree_with_branch(
+        config,
+        issue_id,
+        Some(slug),
+        None,
+        None,
+        branch,
+    )
+    .map_err(|err| match release {
+        // Naming the release makes the half-done state legible: the
+        // card has no worktree now, and retrying is safe.
+        Some(name) => err.context(format!(
+            "released '{name}' but could not attach a new worktree"
+        )),
+        None => err,
+    })?;
+
+    Ok(AttachOutcome {
+        worktree_dir: created.worktree_dir,
+        worktree_path: created.worktree_path,
+        released,
+    })
+}
+
+/// Set or clear an issue's worktree target. `None` clears it.
+///
+/// Takes effect on the next worktree creation; an already-attached worktree is
+/// left alone, since moving one is a detach and a re-create.
+pub fn set_worktree_target(
+    project_root: &Path,
+    issue_id: &str,
+    target: Option<&str>,
+) -> anyhow::Result<Issue> {
+    let mut state = config::load_state(project_root);
+
+    let idx = find_issue_index(&state.issues, issue_id)
+        .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
+
+    state.issues[idx].worktree_target = target
+        .map(str::trim)
+        .filter(|target| !target.is_empty())
+        .map(str::to_string);
+
+    let updated = state.issues[idx].clone();
+    config::save_state(&state, project_root)?;
+
+    Ok(updated)
 }
 
 /// Drop `removed_id` from every issue's `linked_issues`, keeping links symmetric
@@ -1054,7 +1152,7 @@ pub fn archive_issue(
     // teardown script and git removal were running.
     let mut state = config::load_state(project_root);
     if let Some(saved) = state.issues.iter_mut().find(|i| i.id == issue.id) {
-        saved.worktree = None;
+        saved.detach_worktree();
         saved.move_to_column(Column::Done, now_epoch());
     }
     config::save_state(&state, project_root)?;
@@ -1154,6 +1252,90 @@ mod tests {
     }
 
     #[test]
+    /// Provider config whose create command writes a directory and reports it,
+    /// and whose remove command succeeds.
+    fn attach_config(root: &Path, create_ok: bool) -> config::AppConfig {
+        let create = if create_ok {
+            format!(
+                r#"d={}/made; mkdir -p "$d"; printf '{{"path":"%s"}}\n' "$d""#,
+                root.display()
+            )
+        } else {
+            "echo nope >&2; exit 7".to_string()
+        };
+        config::AppConfig {
+            project_root: root.to_path_buf(),
+            worktree_create_cmd: Some(create),
+            worktree_remove_cmd: Some("true".into()),
+            worktree_list_cmd: Some(format!(
+                r#"printf '{{"name":"old","path":"{}/old"}}\n'"#,
+                root.display()
+            )),
+            ..config::AppConfig::for_tests()
+        }
+    }
+
+    #[test]
+    fn attach_creates_without_releasing_when_nothing_to_release() {
+        let dir = setup_project();
+        let root = dir.path();
+        fs::create_dir_all(root.join("main")).unwrap();
+        fs::write(root.join("main/.git"), "gitdir: elsewhere").unwrap();
+
+        let outcome = attach_worktree(&attach_config(root, true), "test-1", "slug", None, None)
+            .expect("attach should succeed");
+
+        assert_eq!(outcome.worktree_dir, "made");
+        assert!(outcome.released.is_none());
+    }
+
+    #[test]
+    fn attach_reports_the_released_worktree_when_moving() {
+        let dir = setup_project();
+        let root = dir.path();
+        fs::create_dir_all(root.join("main")).unwrap();
+        fs::write(root.join("main/.git"), "gitdir: elsewhere").unwrap();
+        fs::create_dir_all(root.join("old")).unwrap();
+
+        let outcome = attach_worktree(
+            &attach_config(root, true),
+            "test-1",
+            "slug",
+            None,
+            Some("old"),
+        )
+        .expect("attach should succeed");
+
+        // The caller needs this to detach the card from the old worktree.
+        assert_eq!(outcome.released.map(|o| o.removed_count()), Some(1));
+    }
+
+    #[test]
+    fn attach_failure_after_a_release_names_both_halves() {
+        let dir = setup_project();
+        let root = dir.path();
+        fs::create_dir_all(root.join("main")).unwrap();
+        fs::write(root.join("main/.git"), "gitdir: elsewhere").unwrap();
+        fs::create_dir_all(root.join("old")).unwrap();
+
+        // The sequence is not atomic: the release cannot be deferred, because a
+        // provider refuses to check a branch out while another worktree holds
+        // it. So the error has to make the half-done state legible.
+        let err = attach_worktree(
+            &attach_config(root, false),
+            "test-1",
+            "slug",
+            None,
+            Some("old"),
+        )
+        .expect_err("create should fail");
+
+        let chain = format!("{err:#}");
+        assert!(chain.contains("released 'old'"), "got: {chain}");
+        assert!(chain.contains("could not attach"), "got: {chain}");
+    }
+
+    #[test]
     fn next_id_empty() {
         assert_eq!(next_issue_id(&[], &[], "bork"), "bork-1");
     }
@@ -1193,8 +1375,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -1224,8 +1406,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: Some("Do the thing".into()),
                 model: None,
+                prompt: Some("Do the thing".into()),
                 kind: None,
             },
         )
@@ -1260,8 +1442,8 @@ mod tests {
                 column: Some(Column::Done),
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -1282,8 +1464,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -1298,8 +1480,8 @@ mod tests {
                 column: Some(Column::InProgress),
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -1321,8 +1503,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -1337,8 +1519,8 @@ mod tests {
                 column: Some(Column::Done),
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -1359,8 +1541,8 @@ mod tests {
                 column: Some(Column::Done),
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -1375,8 +1557,8 @@ mod tests {
                 column: Some(Column::Todo),
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -1397,8 +1579,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -1426,8 +1608,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: Some(IssueKind::Orchestrator),
                 session: None,
             },
@@ -2019,8 +2201,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: Some(IssueKind::Orchestrator),
             },
         )
@@ -2046,8 +2228,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -2307,8 +2489,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: Some("A prompt".into()),
                 model: None,
+                prompt: Some("A prompt".into()),
                 kind: None,
             },
         )
@@ -2332,8 +2514,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -2357,8 +2539,8 @@ mod tests {
                 column: Some(Column::Todo),
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -2370,8 +2552,8 @@ mod tests {
                 column: Some(Column::InProgress),
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -2402,8 +2584,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -2435,8 +2617,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -2476,8 +2658,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -2500,8 +2682,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         );
@@ -2520,8 +2702,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -2542,8 +2724,8 @@ mod tests {
                 column: Some(Column::InProgress),
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -2573,8 +2755,8 @@ mod tests {
                 column: Some(Column::InProgress),
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: Some(IssueKind::Orchestrator),
             },
         )
@@ -2607,8 +2789,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
@@ -2629,8 +2811,8 @@ mod tests {
                 column: None,
                 agent_kind: None,
                 agent_mode: None,
-                prompt: None,
                 model: None,
+                prompt: None,
                 kind: None,
             },
         )
