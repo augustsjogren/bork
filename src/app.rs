@@ -158,6 +158,8 @@ pub struct LiveState {
     /// lists above keep the last good data, so this explains why they're
     /// empty or stale.
     pub linear_error: Option<String>,
+    /// Open, unassigned issues in your teams — pickable, not yet claimed.
+    pub linear_unassigned_issues: Vec<LinearIssue>,
     pub user_prs: Vec<PrStatus>,
     pub review_requested_prs: Vec<PrStatus>,
     pub review_stacks: Option<HashMap<u32, Option<u32>>>,
@@ -233,6 +235,10 @@ impl LiveState {
             || !self.user_prs.is_empty()
             || !self.review_requested_prs.is_empty()
     }
+
+    pub fn has_linear_issues(&self) -> bool {
+        !self.linear_issues.is_empty() || !self.linear_unassigned_issues.is_empty()
+    }
 }
 
 /// The prompt an agent reviewing `pr` starts with: the configured review
@@ -290,6 +296,15 @@ pub struct Project {
     /// Most recent time we ran the auto-prune threshold check for this
     /// project. Ephemeral; throttles both the check and its toast.
     pub last_auto_prune_check: Option<Instant>,
+    /// (linear issue id, team key) pairs queued by `move_issue_to_column`
+    /// when a linked card enters `InProgress`. Drained by the handler, which
+    /// owns the action channel `move_issue_to_column` doesn't have access to,
+    /// to fire the "move to started" mutation in the background.
+    pending_linear_starts: Vec<(String, String)>,
+    /// Linear issue ids queued alongside `pending_linear_starts` when the
+    /// linked ticket isn't already assigned to you — starting a card claims
+    /// it too, the same as picking up an unassigned one from the picker.
+    pending_linear_assigns: Vec<String>,
     pub last_config_mtime: Option<SystemTime>,
     /// Per-frame render caches keyed on cheap fingerprints of their inputs.
     /// Populated lazily by read-only query methods and invalidated implicitly
@@ -357,6 +372,8 @@ impl Project {
             base_deleted_issues: deleted_issues.clone(),
             deleted_issues,
             last_auto_prune_check: None,
+            pending_linear_starts: Vec::new(),
+            pending_linear_assigns: Vec::new(),
             last_config_mtime,
             render_cache: RefCell::new(RenderCache::default()),
         };
@@ -940,6 +957,107 @@ impl Project {
                 self.unfreeze_worktree_status(&w);
             }
         }
+
+        if target == Column::InProgress {
+            self.queue_linear_start(idx);
+        }
+    }
+
+    /// Identifiers of Linear links known only by identifier (attached from a
+    /// title or by hand), for the Linear worker to look up.
+    pub fn unresolved_linear_identifiers(&self) -> Vec<String> {
+        self.issues
+            .iter()
+            .flat_map(|issue| &issue.linear_links)
+            .filter(|link| link.id.is_empty())
+            .map(|link| link.identifier.clone())
+            .collect()
+    }
+
+    /// Fill the Linear id and url of identifier-only links from tickets the
+    /// worker looked up. Returns whether any link changed.
+    pub fn fill_linear_links(&mut self, found: &[crate::external::linear::LinearIssue]) -> bool {
+        let mut changed = false;
+        for link in self
+            .issues
+            .iter_mut()
+            .flat_map(|issue| &mut issue.linear_links)
+        {
+            if !link.id.is_empty() {
+                continue;
+            }
+            let Some(ticket) = found
+                .iter()
+                .find(|ticket| ticket.identifier.eq_ignore_ascii_case(&link.identifier))
+            else {
+                continue;
+            };
+            link.id = ticket.id.clone();
+            link.url = ticket.url.clone();
+            changed = true;
+        }
+        changed
+    }
+
+    /// Queue a Linear "move to started" request for `self.issues[idx]`'s
+    /// linked ticket, if it has one — however it got linked (auto-imported,
+    /// or attached by hand through the edit dialog; both matter equally
+    /// here, unlike the PR-lifecycle checks that only care about imports).
+    /// Also queues a self-assign when the ticket isn't already yours —
+    /// starting a card claims it, same as picking one up from the picker.
+    ///
+    /// A ticket still sitting in `Triage` is skipped for the status move: work
+    /// starting on it is investigative, not a commitment to the ticket's
+    /// workflow, so its state is left for the user to change by hand.
+    ///
+    /// Cards imported from a PR are skipped: the PR means the work already
+    /// started, so its ticket may be In Review or Done, and its PR title can
+    /// name a teammate's ticket. So is a link known only by identifier, which
+    /// has no Linear id to act on.
+    pub fn queue_linear_start(&mut self, idx: usize) {
+        let issue = &self.issues[idx];
+        if issue.is_any_pr_imported() {
+            return;
+        }
+        let Some(link) = issue
+            .linear_links
+            .first()
+            .filter(|link| !link.id.is_empty())
+        else {
+            return;
+        };
+        let Some(team_key) = link.identifier.split('-').next() else {
+            return;
+        };
+        let current_state = self
+            .live
+            .linear_issues
+            .iter()
+            .chain(self.live.linear_unassigned_issues.iter())
+            .find(|i| i.id == link.id)
+            .map(|i| i.state_name.as_str());
+        let already_mine = self.live.linear_issues.iter().any(|i| i.id == link.id);
+        if !already_mine {
+            self.pending_linear_assigns.push(link.id.clone());
+        }
+        if current_state.is_some_and(|s| s.eq_ignore_ascii_case("triage")) {
+            return;
+        }
+        self.pending_linear_starts
+            .push((link.id.clone(), team_key.to_string()));
+    }
+
+    /// Drain Linear "move to started" requests queued this tick — by a
+    /// column move into `InProgress`, or by starting a session. The handler
+    /// owns the action channel needed to fire these in the background, so it
+    /// calls this after dispatching.
+    pub fn take_pending_linear_starts(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_linear_starts)
+    }
+
+    /// Drain Linear self-assign requests queued alongside `queue_linear_start`.
+    pub fn take_pending_linear_assigns(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_linear_assigns)
     }
 
     pub fn is_session_alive(&self, session_name: &str) -> bool {
@@ -1870,6 +1988,13 @@ impl Project {
             Column::CodeReview
         };
         let base = self.new_issue(id, pr.title.clone(), column);
+        let linear_identifier =
+            crate::types::linear_identifier_in_title(&pr.title, &self.config.project_name);
+        let linear_links = linear_identifier
+            .clone()
+            .map(LinkedLinear::from_identifier)
+            .into_iter()
+            .collect();
         Issue {
             pr_import_baseline: Some(PrImportBaseline {
                 title: pr.title.clone(),
@@ -1878,8 +2003,10 @@ impl Project {
                 agent_mode: base.agent_mode,
                 number: pr.number,
                 source,
+                linear_identifier,
             }),
             prompt,
+            linear_links,
             github_pr_links: vec![LinkedGithubPr {
                 number: pr.number,
                 imported: true,
@@ -2042,9 +2169,18 @@ impl Project {
         picker: &LinearPickerState,
     ) -> Vec<&'a LinearIssue> {
         let query = picker.search.to_lowercase();
-        self.live
-            .linear_issues
-            .iter()
+        let source: Vec<&'a LinearIssue> = match picker.linear_filter {
+            LinearIssueFilter::All => self
+                .live
+                .linear_issues
+                .iter()
+                .chain(self.live.linear_unassigned_issues.iter())
+                .collect(),
+            LinearIssueFilter::Mine => self.live.linear_issues.iter().collect(),
+            LinearIssueFilter::Unassigned => self.live.linear_unassigned_issues.iter().collect(),
+        };
+        source
+            .into_iter()
             .filter(|i| {
                 query.is_empty()
                     || i.title.to_lowercase().contains(&query)
@@ -2257,6 +2393,36 @@ impl GithubPickerEntry<'_> {
 pub struct LinearPickerState {
     pub search: String,
     pub selected: usize,
+    pub linear_filter: LinearIssueFilter,
+}
+
+/// Which Linear issues the picker's Linear tab shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LinearIssueFilter {
+    #[default]
+    All,
+    /// Assigned to you.
+    Mine,
+    /// Open, unclaimed issues in your teams.
+    Unassigned,
+}
+
+impl LinearIssueFilter {
+    pub fn cycle(self) -> Self {
+        match self {
+            LinearIssueFilter::All => LinearIssueFilter::Mine,
+            LinearIssueFilter::Mine => LinearIssueFilter::Unassigned,
+            LinearIssueFilter::Unassigned => LinearIssueFilter::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LinearIssueFilter::All => "All",
+            LinearIssueFilter::Mine => "Mine",
+            LinearIssueFilter::Unassigned => "Unassigned",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -3392,6 +3558,7 @@ impl App {
         self.linear_picker = Some(LinearPickerState {
             search: String::new(),
             selected: 0,
+            linear_filter: LinearIssueFilter::default(),
         });
         self.input_mode = InputMode::LinearPicker;
     }
@@ -3974,6 +4141,138 @@ mod tests {
             import_source: source,
         });
         issue
+    }
+
+    #[test]
+    fn identifier_only_links_and_pr_imports_queue_no_linear_start() {
+        let resolved_link = |identifier: &str| crate::types::LinkedLinear {
+            id: "linear-uuid".to_string(),
+            identifier: identifier.to_string(),
+            url: "https://linear.app/x".to_string(),
+            imported: false,
+        };
+        let mut identifier_only = test_issue("bork-1", Column::Todo);
+        identifier_only
+            .linear_links
+            .push(crate::types::LinkedLinear::from_identifier("ENG-1".into()));
+        let mut review = issue_linked_to_pr("bork-2", 7, Some(PrImportSource::ReviewRequested));
+        review.linear_links.push(resolved_link("ENG-2"));
+        let mut authored = issue_linked_to_pr("bork-3", 8, Some(PrImportSource::Authored));
+        authored.linear_links.push(resolved_link("ENG-3"));
+        let mut app = test_app(vec![identifier_only, review, authored]);
+
+        for idx in 0..3 {
+            app.project_mut().queue_linear_start(idx);
+        }
+
+        assert!(app.project_mut().take_pending_linear_starts().is_empty());
+        assert!(app.project().pending_linear_assigns.is_empty());
+    }
+
+    #[test]
+    fn moving_a_linked_card_to_in_progress_queues_a_linear_start() {
+        let mut issue = test_issue("bork-1", Column::Todo);
+        issue.linear_links.push(crate::types::LinkedLinear {
+            id: "linear-uuid".to_string(),
+            identifier: "ENG-42".to_string(),
+            url: "https://linear.app/x".to_string(),
+            imported: true,
+        });
+        let mut app = test_app(vec![issue]);
+
+        app.project_mut().move_issue_right("");
+
+        assert_eq!(
+            app.project_mut().take_pending_linear_starts(),
+            vec![("linear-uuid".to_string(), "ENG".to_string())]
+        );
+    }
+
+    #[test]
+    fn moving_a_manually_attached_linear_card_also_queues_a_start() {
+        // Attached via the edit dialog's Linear tab, not the picker's
+        // "import" flow, so `imported` is false — the start mutation must
+        // still fire, since the ticket is just as much yours either way.
+        let mut issue = test_issue("bork-1", Column::Todo);
+        issue.linear_links.push(crate::types::LinkedLinear {
+            id: "linear-uuid".to_string(),
+            identifier: "ENG-42".to_string(),
+            url: "https://linear.app/x".to_string(),
+            imported: false,
+        });
+        let mut app = test_app(vec![issue]);
+
+        app.project_mut().move_issue_right("");
+
+        assert_eq!(
+            app.project_mut().take_pending_linear_starts(),
+            vec![("linear-uuid".to_string(), "ENG".to_string())]
+        );
+    }
+
+    #[test]
+    fn moving_a_card_with_no_linear_link_queues_nothing() {
+        let mut app = test_app(vec![test_issue("bork-1", Column::Todo)]);
+
+        app.project_mut().move_issue_right("");
+
+        assert!(app.project_mut().take_pending_linear_starts().is_empty());
+    }
+
+    #[test]
+    fn moving_past_in_progress_does_not_re_queue() {
+        let mut issue = test_issue("bork-1", Column::Todo);
+        issue.linear_links.push(crate::types::LinkedLinear {
+            id: "linear-uuid".to_string(),
+            identifier: "ENG-42".to_string(),
+            url: "https://linear.app/x".to_string(),
+            imported: true,
+        });
+        let mut app = test_app(vec![issue]);
+
+        app.project_mut().move_issue_right(""); // Todo -> InProgress
+        app.project_mut().take_pending_linear_starts();
+        app.project_mut().move_issue_right(""); // InProgress -> CodeReview
+
+        assert!(app.project_mut().take_pending_linear_starts().is_empty());
+    }
+
+    #[test]
+    fn starting_an_unassigned_linked_card_also_queues_a_self_assign() {
+        let mut issue = test_issue("bork-1", Column::Todo);
+        issue.linear_links.push(crate::types::LinkedLinear {
+            id: "linear-uuid".to_string(),
+            identifier: "ENG-42".to_string(),
+            url: "https://linear.app/x".to_string(),
+            imported: false,
+        });
+        let mut app = test_app(vec![issue]);
+        // Not in live.linear_issues: not yours yet.
+
+        app.project_mut().move_issue_right("");
+
+        assert_eq!(
+            app.project_mut().take_pending_linear_assigns(),
+            vec!["linear-uuid".to_string()]
+        );
+    }
+
+    #[test]
+    fn starting_an_already_assigned_linked_card_does_not_requeue_assign() {
+        let mut issue = test_issue("bork-1", Column::Todo);
+        issue.linear_links.push(crate::types::LinkedLinear {
+            id: "linear-uuid".to_string(),
+            identifier: "ENG-42".to_string(),
+            url: "https://linear.app/x".to_string(),
+            imported: false,
+        });
+        let mut app = test_app(vec![issue]);
+        app.project_mut().live.linear_issues =
+            vec![test_linear_issue("linear-uuid", "ENG-42", "Already mine")];
+
+        app.project_mut().move_issue_right("");
+
+        assert!(app.project_mut().take_pending_linear_assigns().is_empty());
     }
 
     fn attention_of(app: &App) -> Option<Attention> {
@@ -6212,6 +6511,83 @@ mod tests {
         assert_eq!(app.project().issues[0].title, "PR #1");
         assert_eq!(app.project().issues[0].column, Column::CodeReview);
         assert!(app.project().issues[0].has_pr_number(1));
+    }
+
+    #[test]
+    fn linear_identifier_in_title_reads_the_title_prefix() {
+        let cases = [
+            ("[ENG-4140] feat: x", Some("ENG-4140")),
+            ("  [eng-6416] feat: z", Some("ENG-6416")),
+            ("[BORK-501] feat: card id", None),
+            ("perf: index tags", None),
+            ("[WIP] draft", None),
+            ("[UTF-8x] encoding", None),
+            ("fix: mention [ENG-1] later", None),
+        ];
+
+        for (title, expected) in cases {
+            assert_eq!(
+                crate::types::linear_identifier_in_title(title, "bork").as_deref(),
+                expected,
+                "{title}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_imported_pr_carries_the_ticket_its_title_names() {
+        let mut app = test_app(vec![]);
+        let mut pr = test_pr(1, "cursor/tokenize-6493");
+        pr.title = "[ENG-4140] feat(parser): tokenize".into();
+        app.project_mut().live.user_prs = vec![pr];
+        app.project_mut().live.pr_poll_done = true;
+
+        app.project_mut().sync_prs_as_issues();
+
+        assert_eq!(
+            app.project().issues[0].linear_identifiers(),
+            vec!["ENG-4140"]
+        );
+        assert!(!app.project().issues[0].is_any_linear_imported());
+        assert!(app.project().issues[0].is_untouched_pr_import());
+    }
+
+    #[test]
+    fn looked_up_tickets_fill_identifier_only_links_and_keep_imports_untouched() {
+        let mut app = test_app(vec![]);
+        let mut pr = test_pr(1, "cursor/tokenize-6493");
+        pr.title = "[ENG-4140] feat(parser): tokenize".into();
+        app.project_mut().live.user_prs = vec![pr];
+        app.project_mut().live.pr_poll_done = true;
+        app.project_mut().sync_prs_as_issues();
+        assert_eq!(
+            app.project().unresolved_linear_identifiers(),
+            vec!["ENG-4140"]
+        );
+        let ticket = crate::external::linear::LinearIssue {
+            id: "linear-uuid".into(),
+            identifier: "ENG-4140".into(),
+            title: "Pagination".into(),
+            url: "https://linear.app/acme/issue/ENG-4140".into(),
+            branch_name: String::new(),
+            priority: 0,
+            state_name: "In Review".into(),
+            team_key: "DOCS".into(),
+        };
+
+        assert!(app
+            .project_mut()
+            .fill_linear_links(std::slice::from_ref(&ticket)));
+        assert!(!app.project_mut().fill_linear_links(&[ticket]));
+
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.linear_links[0].id, "linear-uuid");
+        assert_eq!(
+            issue.linear_links[0].url,
+            "https://linear.app/acme/issue/ENG-4140"
+        );
+        assert!(issue.is_untouched_pr_import());
+        assert!(app.project().unresolved_linear_identifiers().is_empty());
     }
 
     #[test]
@@ -9002,6 +9378,41 @@ mod tests {
     }
 
     #[test]
+    fn linear_filter_cycles_all_mine_unassigned() {
+        assert_eq!(LinearIssueFilter::All.cycle(), LinearIssueFilter::Mine);
+        assert_eq!(
+            LinearIssueFilter::Mine.cycle(),
+            LinearIssueFilter::Unassigned
+        );
+        assert_eq!(
+            LinearIssueFilter::Unassigned.cycle(),
+            LinearIssueFilter::All
+        );
+    }
+
+    #[test]
+    fn filtered_linear_issues_respects_the_picker_filter() {
+        let mut app = test_app(vec![]);
+        app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "ENG-1", "Mine")];
+        app.project_mut().live.linear_unassigned_issues =
+            vec![test_linear_issue("uuid-2", "ENG-2", "Up for grabs")];
+        let ctx = app.action_context();
+        app.open_linear_picker(&ctx);
+
+        assert_eq!(app.filtered_linear_issues().len(), 2);
+
+        app.linear_picker.as_mut().unwrap().linear_filter = LinearIssueFilter::Mine;
+        let mine = app.filtered_linear_issues();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].identifier, "ENG-1");
+
+        app.linear_picker.as_mut().unwrap().linear_filter = LinearIssueFilter::Unassigned;
+        let unassigned = app.filtered_linear_issues();
+        assert_eq!(unassigned.len(), 1);
+        assert_eq!(unassigned[0].identifier, "ENG-2");
+    }
+
+    #[test]
     fn filtered_linear_issues_filters_by_search() {
         let mut app = test_app(vec![]);
         app.project_mut().live.linear_issues = vec![
@@ -9761,6 +10172,7 @@ mod tests {
             agent_mode: crate::types::AgentMode::Plan,
             number: 42,
             source: PrImportSource::Authored,
+            linear_identifier: None,
         });
         issue.stack_review_import = Some(crate::types::StackReviewImport {
             stack_number: 10,
