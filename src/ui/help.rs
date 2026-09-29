@@ -100,6 +100,7 @@ const SECTIONS: &[Section] = &[
             ("w", "Assign worktree"),
             ("X", "Detach worktree (keep card)"),
             ("v", "Attach worktree (pick a target or its own)"),
+            ("Ctrl+w", "Toggle popup width (auto / capped / full)"),
             ("q", "Quit"),
             ("Ctrl+q", "Close window or modal"),
         ],
