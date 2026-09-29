@@ -3881,12 +3881,14 @@ fn show_agent_session(
     }
 
     let display_name = app.project().display_name().to_string();
+    let popup_width_mode = app.popup_width_mode;
+    let popup_max_width_cols = app.project().config.popup_max_width_cols;
     let _guard = SuspendGuard::new(suspended);
     pop_kitty_flags(terminal.backend_mut());
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
 
-    let _ = external::tmux::open_popup(session_name, title);
+    let _ = external::tmux::open_popup(session_name, title, popup_width_mode, popup_max_width_cols);
 
     enable_raw_mode()?;
     execute!(
