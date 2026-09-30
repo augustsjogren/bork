@@ -505,17 +505,6 @@ pub struct Issue {
     pub prompt: Option<String>,
     #[serde(default)]
     pub worktree: Option<String>,
-    /// Absolute path of the attached worktree, when it does not live under the
-    /// project root. Set by an external worktree provider, which owns its own
-    /// directory layout; `None` means the worktree is `project_root/<worktree>`.
-    #[serde(default)]
-    pub worktree_path: Option<String>,
-    /// Where this card's worktree should come from, passed to an external
-    /// provider as `BORK_TARGET`. Its meaning belongs to the provider — bork
-    /// only carries it. Persisted so a card parked and later resumed lands
-    /// back on the same target without being re-pointed by hand.
-    #[serde(default)]
-    pub worktree_target: Option<String>,
     #[serde(default)]
     pub done_at: Option<u64>,
     /// Agent session IDs keyed by the agent that created them. Switching
@@ -523,6 +512,12 @@ pub struct Issue {
     /// current `agent_kind` is ever used to resume.
     #[serde(default)]
     pub sessions: BTreeMap<AgentKind, String>,
+    /// Directory, relative to the project root, each agent's recorded session
+    /// started in. Agents scope resumable conversations to their launch
+    /// directory, so a resume has to start there again. A session with no
+    /// entry started in the project root itself.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_dirs: BTreeMap<AgentKind, String>,
     /// Timestamp of the last time this issue's worktree was pruned.
     /// Cleared when a new worktree is assigned.
     #[serde(default)]
@@ -607,15 +602,6 @@ pub struct DeletedIssue {
     pub deleted_at: u64,
 }
 
-/// Resolve a worktree's absolute path. An external provider supplies `path`;
-/// otherwise the worktree is a direct child of the project root.
-pub fn resolve_worktree_path(project_root: &Path, name: &str, path: Option<&str>) -> PathBuf {
-    match path {
-        Some(path) => PathBuf::from(path),
-        None => project_root.join(name),
-    }
-}
-
 impl Issue {
     /// Baseline issue with all optional/legacy fields empty. Combine with
     /// struct update syntax for variations:
@@ -636,10 +622,9 @@ impl Issue {
             model: None,
             prompt: None,
             worktree: None,
-            worktree_path: None,
-            worktree_target: None,
             done_at: None,
             sessions: BTreeMap::new(),
+            session_dirs: BTreeMap::new(),
             pruned_at: None,
             setup_ran: false,
             linear_links: Vec::new(),
@@ -752,6 +737,17 @@ impl Issue {
     /// check `forgetting_kills_session()` first and kill before forgetting.
     pub fn forget_session(&mut self, agent: AgentKind) {
         self.sessions.remove(&agent);
+        self.session_dirs.remove(&agent);
+    }
+
+    /// Record `agent`'s session together with the directory it started in
+    /// (`None` for the project root), so a later resume starts there too.
+    pub fn record_session(&mut self, agent: AgentKind, session_id: String, dir: Option<String>) {
+        self.sessions.insert(agent, session_id);
+        match dir {
+            Some(dir) => self.session_dirs.insert(agent, dir),
+            None => self.session_dirs.remove(&agent),
+        };
     }
 
     /// Store `session_id` as the current agent's session so its next launch
@@ -786,6 +782,7 @@ impl Issue {
         launched_kind: IssueKind,
         launched_agent: AgentKind,
         session_id: Option<String>,
+        session_dir: Option<String>,
         setup_ran: bool,
     ) {
         if setup_ran && self.kind == launched_kind {
@@ -794,7 +791,7 @@ impl Issue {
         if let Some(sid) =
             session_id.filter(|_| self.accepts_launch_result(launched_kind, launched_agent))
         {
-            self.sessions.insert(launched_agent, sid);
+            self.record_session(launched_agent, sid, session_dir);
         }
     }
 
@@ -805,34 +802,18 @@ impl Issue {
     /// attach path must keep these fields in sync, so the invariant lives
     /// here.
     pub fn attach_worktree(&mut self, worktree: String) {
-        self.attach_worktree_at(worktree, None);
-    }
-
-    /// Attach a worktree that lives at `path` instead of under the project
-    /// root. `None` keeps the default `project_root/<worktree>` layout.
-    pub fn attach_worktree_at(&mut self, worktree: String, path: Option<PathBuf>) {
         self.worktree = Some(worktree);
-        self.worktree_path = path.map(|p| p.to_string_lossy().into_owned());
         self.pruned_at = None;
         self.setup_ran = false;
     }
 
-    /// Release the attached worktree. Both the name and the external path are
-    /// dropped together, so a later re-attach can never inherit a stale path
-    /// from a worktree that has since been removed.
     pub fn detach_worktree(&mut self) {
         self.worktree = None;
-        self.worktree_path = None;
     }
 
     /// Absolute path of the attached worktree, if one is attached.
     pub fn worktree_path_in(&self, project_root: &Path) -> Option<PathBuf> {
-        let name = self.worktree.as_ref()?;
-        Some(resolve_worktree_path(
-            project_root,
-            name,
-            self.worktree_path.as_deref(),
-        ))
+        Some(project_root.join(self.worktree.as_ref()?))
     }
 
     /// Migrate legacy singular fields into the new Vec fields.
@@ -908,6 +889,7 @@ impl Issue {
             return false;
         }
         self.sessions.clear();
+        self.session_dirs.clear();
         if kind == IssueKind::Orchestrator {
             self.worktree = None;
             self.github_pr_links.clear();
@@ -1111,6 +1093,11 @@ pub struct PrStatus {
     /// GitHub's `updatedAt`, which moves on every new comment.
     #[serde(default)]
     pub updated_at: String,
+    /// Logins currently asked for review. GitHub clears a login on review and
+    /// re-adds it on a re-request, so presence here is a live ask, unlike the
+    /// `involves:` search feeding `review_requested_prs`, which keeps a PR
+    /// once reviewed.
+    pub requested_reviewers: Vec<String>,
 }
 
 impl PrStatus {
@@ -1202,6 +1189,7 @@ mod tests {
             unresolved_threads: 0,
             unresolved_threads_by_you: 0,
             updated_at: String::new(),
+            requested_reviewers: Vec::new(),
         };
         let cloned = pr.clone();
         assert_eq!(cloned.number, 1);
@@ -1413,57 +1401,10 @@ mod tests {
     }
 
     #[test]
-    fn worktree_path_uses_external_path_when_attached_at() {
-        let mut issue = Issue::new("bork-1", "Test", Column::Todo, AgentKind::OpenCode);
-        issue.attach_worktree_at(
-            "wt--pool-bork-1".into(),
-            Some(PathBuf::from("/elsewhere/wt--pool-bork-1")),
-        );
-
-        assert_eq!(
-            issue.worktree_path_in(Path::new("/projects/demo")),
-            Some(PathBuf::from("/elsewhere/wt--pool-bork-1"))
-        );
-    }
-
-    #[test]
     fn worktree_path_is_none_without_a_worktree() {
         let issue = Issue::new("bork-1", "Test", Column::Todo, AgentKind::OpenCode);
 
         assert_eq!(issue.worktree_path_in(Path::new("/projects/demo")), None);
-    }
-
-    #[test]
-    fn detach_worktree_drops_the_external_path_too() {
-        let mut issue = Issue::new("bork-1", "Test", Column::Todo, AgentKind::OpenCode);
-        issue.attach_worktree_at(
-            "wt--pool-bork-1".into(),
-            Some(PathBuf::from("/elsewhere/wt--pool-bork-1")),
-        );
-
-        issue.detach_worktree();
-
-        // A stale path surviving a detach would make the next default-layout
-        // attach resolve to the removed directory.
-        assert_eq!(issue.worktree, None);
-        assert_eq!(issue.worktree_path, None);
-        assert_eq!(issue.worktree_path_in(Path::new("/projects/demo")), None);
-    }
-
-    #[test]
-    fn attach_worktree_clears_a_previous_external_path() {
-        let mut issue = Issue::new("bork-1", "Test", Column::Todo, AgentKind::OpenCode);
-        issue.attach_worktree_at(
-            "wt--pool-bork-1".into(),
-            Some(PathBuf::from("/elsewhere/wt--pool-bork-1")),
-        );
-
-        issue.attach_worktree("bork-1-fix".into());
-
-        assert_eq!(
-            issue.worktree_path_in(Path::new("/projects/demo")),
-            Some(PathBuf::from("/projects/demo/bork-1-fix"))
-        );
     }
 
     #[test]
@@ -1610,9 +1551,6 @@ mod tests {
         }"#;
         let issue: Issue = serde_json::from_str(json).unwrap();
         assert_eq!(issue.pruned_at, None);
-        // A state.json written before these fields existed must still load.
-        assert_eq!(issue.worktree_target, None);
-        assert_eq!(issue.worktree_path, None);
     }
 
     #[test]
