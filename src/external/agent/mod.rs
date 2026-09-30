@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{self, AppConfig};
 use crate::error::AppError;
 use crate::external::process::{self, BORK_ISSUE_ID_VAR, BORK_SESSION_VAR, BORK_STATUS_DIR_VAR};
@@ -59,7 +61,7 @@ pub trait AgentProvider {
     fn build_cmd(&self, ctx: &LaunchContext) -> (String, Option<String>, Option<String>);
 
     /// Capture existing IDs before sending a fresh launch to tmux.
-    fn snapshot_session_ids(&self, _project_root: &Path) -> HashSet<String> {
+    fn snapshot_session_ids(&self, _launch_dir: &Path) -> HashSet<String> {
         HashSet::new()
     }
 
@@ -93,7 +95,7 @@ pub trait AgentProvider {
 pub struct LaunchContext<'a> {
     pub issue: &'a Issue,
     /// The tmux launch cwd, also used when minting workspace-scoped chat ids.
-    pub project_root: &'a Path,
+    pub launch_dir: &'a Path,
     /// `export BORK_SESSION=... BORK_STATUS_DIR=... BORK_ISSUE_ID=...`
     pub env_prefix: &'a str,
     /// Trailing args (leading space when non-empty).
@@ -116,7 +118,7 @@ impl LaunchContext<'_> {
 
 /// Context for post-launch session-id detection.
 pub struct DetectContext<'a> {
-    pub project_root: &'a Path,
+    pub launch_dir: &'a Path,
     /// Session ids visible before launch, excluded from post-launch detection.
     pub before: &'a HashSet<String>,
 }
@@ -212,12 +214,25 @@ pub struct LaunchOutcome {
     pub setup_ran: bool,
     /// The stored session was gone, so this launch started a new one.
     pub replaced_lost_session: bool,
+    /// Where the agent started, relative to the project root; `None` for the
+    /// project root itself. Recorded with the session id via
+    /// `Issue::record_session`.
+    pub session_dir: Option<String>,
 }
 
 /// Launch an agent session for an issue.
-/// Creates a tmux session with one window: the agent, launched at the project
-/// root with issue context.
+/// Creates a tmux session with one window: the agent, launched with issue
+/// context in the launch directory (see `launch_dir`).
 ///
+/// Per-launch tweaks to [`launch_session`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct LaunchOptions {
+    /// Start the agent without the worktree's `setup_script`, and without
+    /// recording it as run, so the next ordinary launch still runs it. For
+    /// sessions that only read code, like reviews.
+    pub skip_setup: bool,
+}
+
 /// The pane only gets a short `bork issue launch <id>` line; that command
 /// (`exec_launch`) runs setup, builds the agent command and execs it. The
 /// issue is staged for it in a handoff dir because this copy may hold edits
@@ -225,9 +240,20 @@ pub struct LaunchOutcome {
 /// so bulk launches, which run one after another, can't pick up each
 /// other's ids.
 pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome, AppError> {
+    launch_session_with(issue, config, LaunchOptions::default())
+}
+
+pub fn launch_session_with(
+    issue: &Issue,
+    config: &AppConfig,
+    options: LaunchOptions,
+) -> Result<LaunchOutcome, AppError> {
     let session_name = issue.session_name(&config.project_name);
-    let cwd = session_cwd(issue, config);
-    let cwd = &cwd;
+    let session_dir = launch_dir(issue, config);
+    let cwd = match &session_dir {
+        Some(dir) => config.project_root.join(dir),
+        None => config.project_root.clone(),
+    };
 
     if tmux::session_exists(&session_name) {
         return Ok(LaunchOutcome {
@@ -235,17 +261,18 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
             agent_session_id: issue.current_session_id().map(str::to_string),
             setup_ran: false,
             replaced_lost_session: false,
+            session_dir,
         });
     }
 
     let status_dir = config::agent_status_dir(&config.project_root);
-    let handoff = handoff::Handoff::prepare(&status_dir, issue)?;
+    let handoff = handoff::Handoff::prepare(&status_dir, issue, options)?;
     let launch_cmd = launch_command(&issue.id)?;
 
     // Snapshot resumes too: the launch command starts fresh when the stored
     // session turns out to be gone.
     let provider = provider(issue.agent_kind);
-    let before = provider.snapshot_session_ids(&config.project_root);
+    let before = provider.snapshot_session_ids(&cwd);
 
     // The launch command exports these for the agent too; setting them on
     // the session keeps status hooks working when the agent is restarted
@@ -253,7 +280,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
     let status_dir_str = status_dir.to_str().unwrap_or("");
     tmux::create_session_with_env(
         &session_name,
-        cwd,
+        &cwd,
         &[
             (BORK_SESSION_VAR, &session_name),
             (BORK_STATUS_DIR_VAR, status_dir_str),
@@ -278,7 +305,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
     // For OpenCode/Codex/Pi, detect session IDs after launch.
     let agent_session_id = session_id.or_else(|| {
         provider.detect_session_id(&DetectContext {
-            project_root: &config.project_root,
+            launch_dir: &cwd,
             before: &before,
         })
     });
@@ -288,6 +315,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
         agent_session_id,
         setup_ran,
         replaced_lost_session,
+        session_dir,
     })
 }
 
@@ -364,6 +392,12 @@ fn launch_command(issue_id: &str) -> Result<String, AppError> {
 #[derive(Debug)]
 struct Prepared {
     agent_cmd: String,
+    /// Where the agent execs, matching the tmux pane's own cwd (see
+    /// `launch_dir`).
+    cwd: PathBuf,
+    /// `cwd`, relative to the project root (`None` for the root itself), for
+    /// recording on the issue via `Issue::record_session`.
+    session_dir: Option<String>,
     session_id: Option<String>,
     setup_ran: bool,
     replaced_lost_session: bool,
@@ -377,8 +411,8 @@ pub fn exec_launch(project_root: &Path, issue_id: &str) -> anyhow::Result<()> {
     let config = config::load_config_from(project_root);
     let status_dir = config::agent_status_dir(project_root);
 
-    let (claim, issue) = match handoff::Claim::take(&status_dir, issue_id) {
-        Some((claim, issue)) => (Some(claim), issue),
+    let (claim, issue, options) = match handoff::Claim::take(&status_dir, issue_id) {
+        Some((claim, issue, options)) => (Some(claim), issue, options),
         None => {
             let state = config::load_state(project_root);
             let issue = state
@@ -386,14 +420,14 @@ pub fn exec_launch(project_root: &Path, issue_id: &str) -> anyhow::Result<()> {
                 .into_iter()
                 .find(|i| i.id.eq_ignore_ascii_case(issue_id))
                 .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
-            (None, issue)
+            (None, issue, LaunchOptions::default())
         }
     };
 
     // The agent runs through `/bin/sh -c`, so a missing binary would only
     // surface as the shell's "command not found" after reporting success.
     let prepared = match ensure_agent_installed(&issue, crate::agent_config::command_exists)
-        .and_then(|()| prepare_launch(&issue, &config, &status_dir))
+        .and_then(|()| prepare_launch(&issue, &config, &status_dir, options))
     {
         Ok(prepared) => prepared,
         Err(e) => {
@@ -416,6 +450,7 @@ pub fn exec_launch(project_root: &Path, issue_id: &str) -> anyhow::Result<()> {
             project_root,
             &issue,
             prepared.session_id,
+            prepared.session_dir.clone(),
             prepared.setup_ran,
             prepared.replaced_lost_session,
         )?,
@@ -424,7 +459,7 @@ pub fn exec_launch(project_root: &Path, issue_id: &str) -> anyhow::Result<()> {
     let err = Command::new("/bin/sh")
         .arg("-c")
         .arg(&prepared.agent_cmd)
-        .current_dir(project_root)
+        .current_dir(&prepared.cwd)
         .exec();
     Err(anyhow::anyhow!(
         "failed to start {}: {err}",
@@ -436,12 +471,18 @@ fn prepare_launch(
     issue: &Issue,
     config: &AppConfig,
     status_dir: &Path,
+    options: LaunchOptions,
 ) -> Result<Prepared, AppError> {
     let session_name = issue.session_name(&config.project_name);
+    let session_dir = launch_dir(issue, config);
+    let cwd = match &session_dir {
+        Some(dir) => config.project_root.join(dir),
+        None => config.project_root.clone(),
+    };
 
-    let setup = setup_prefix(issue, config);
+    let setup = setup_prefix(issue, config).filter(|_| !options.skip_setup);
     if let Some(prefix) = &setup {
-        run_setup(prefix, &config.project_root)?;
+        run_setup(prefix, &cwd)?;
     }
 
     // A stored session the agent no longer has (e.g. Claude cleaned up the
@@ -460,6 +501,7 @@ fn prepare_launch(
         issue,
         resume_session,
         config,
+        &cwd,
         &session_name,
         status_dir_str,
         prompt_path_str,
@@ -473,6 +515,8 @@ fn prepare_launch(
 
     Ok(Prepared {
         agent_cmd,
+        cwd,
+        session_dir,
         session_id,
         setup_ran: setup.is_some(),
         replaced_lost_session,
@@ -495,7 +539,7 @@ fn ensure_agent_installed(
 
 /// Run the setup script in the user's shell with the pane's stdio, so its
 /// output shows above the agent. A non-zero exit blocks the launch.
-fn run_setup(prefix: &str, project_root: &Path) -> Result<(), AppError> {
+fn run_setup(prefix: &str, cwd: &Path) -> Result<(), AppError> {
     let shell = std::env::var("SHELL")
         .ok()
         .filter(|shell| !shell.is_empty())
@@ -503,7 +547,7 @@ fn run_setup(prefix: &str, project_root: &Path) -> Result<(), AppError> {
     let status = Command::new(shell)
         .arg("-c")
         .arg(prefix)
-        .current_dir(project_root)
+        .current_dir(cwd)
         .status()?;
     setup_result(status)
 }
@@ -517,6 +561,25 @@ fn setup_result(status: std::process::ExitStatus) -> Result<(), AppError> {
         None => "script was interrupted".to_string(),
     };
     Err(AppError::Setup(reason))
+}
+
+/// Where a launch starts the agent, relative to the project root (`None` for
+/// the root itself). A resume goes back to the directory its session started
+/// in. A fresh session starts in the card's worktree, or the main checkout
+/// without one: the project root is a bare container, so an agent started
+/// there misses the repo's own agent config (`.mcp.json`, `.claude/`).
+fn launch_dir(issue: &Issue, config: &AppConfig) -> Option<String> {
+    if issue.current_session_id().is_some() {
+        return issue.session_dirs.get(&issue.agent_kind).cloned();
+    }
+    if let Some(worktree) = &issue.worktree {
+        return Some(worktree.clone());
+    }
+    config
+        .main_dir()
+        .strip_prefix(&config.project_root)
+        .ok()
+        .map(|dir| dir.to_string_lossy().into_owned())
 }
 
 /// Kill an issue's tmux session and remove its transient hook/prompt files.
@@ -561,51 +624,19 @@ fn kill_tmux_session(_session_name: &str) -> Result<bool, AppError> {
 }
 
 /// Build the setup-script prefix for a launch command, if applicable.
-/// Where a session opens.
-///
-/// The project root by default, which is what bork's own layout expects: the
-/// worktree is a child of it and the prompt tells the agent to `cd` in. An
-/// external provider places worktrees elsewhere, so the session opens directly
-/// in the worktree — otherwise the agent lands in a directory holding none of
-/// the issue's code. Orchestrators have no worktree either way.
-fn session_cwd(issue: &Issue, config: &AppConfig) -> PathBuf {
-    if !config.uses_external_worktrees() {
-        return config.project_root.clone();
-    }
-    issue
-        .worktree_path_in(&config.project_root)
-        .unwrap_or_else(|| config.project_root.clone())
-}
-
-/// How a worktree is named to the agent: bare, resolved against the session's
-/// cwd, or absolute when an external provider owns the layout.
-fn worktree_for_prompt(issue: &Issue, config: &AppConfig) -> Option<String> {
-    if !config.uses_external_worktrees() {
-        return issue.worktree.clone();
-    }
-    Some(
-        issue
-            .worktree_path_in(&config.project_root)?
-            .to_string_lossy()
-            .into_owned(),
-    )
-}
-
 /// Skipped once `setup_ran` is set — see `Issue::attach_worktree` for the
 /// once-per-worktree rule. The script itself is user-authored shell and is
-/// inserted verbatim; the worktree is escaped.
-///
-/// The `cd` target matches the session's cwd: relative under bork's own layout,
-/// absolute when a provider places worktrees outside the project root.
+/// inserted verbatim; the worktree path is escaped and absolute, since the
+/// launch cwd varies (see `launch_dir`).
 fn setup_prefix(issue: &Issue, config: &AppConfig) -> Option<String> {
     if issue.setup_ran {
         return None;
     }
-    let worktree = worktree_for_prompt(issue, config)?;
+    let worktree = issue.worktree_path_in(&config.project_root)?;
     let script = config.setup_script.as_deref()?;
     Some(format!(
         "(cd '{}' && {})",
-        shell_escape_single_quotes(&worktree),
+        shell_escape_single_quotes(&worktree.to_string_lossy()),
         script
     ))
 }
@@ -634,6 +665,7 @@ fn build_agent_cmd(
     issue: &Issue,
     resume_session: Option<&str>,
     config: &AppConfig,
+    launch_dir: &Path,
     session_name: &str,
     status_dir_str: &str,
     prompt_path_str: &str,
@@ -672,9 +704,9 @@ fn build_agent_cmd(
         );
         prompt.push_str("\n\nBork project: ");
         prompt.push_str(&config.project_name);
-        if let Some(worktree) = worktree_for_prompt(issue, config) {
+        if let Some(worktree) = issue.worktree_path_in(&config.project_root) {
             prompt.push_str("\n\nAssigned worktree: ");
-            prompt.push_str(&worktree);
+            prompt.push_str(&worktree.to_string_lossy());
             prompt.push_str(". Do all work for this issue inside that directory.");
         }
         let is_review = issue.primary_pr_import_source() == Some(PrImportSource::ReviewRequested);
@@ -730,7 +762,7 @@ fn build_agent_cmd(
 
     let ctx = LaunchContext {
         issue,
-        project_root: &config.project_root,
+        launch_dir,
         env_prefix: &env_prefix,
         trailing: &trailing,
         prompt_subst: &prompt_subst,
@@ -1564,12 +1596,6 @@ mod tests {
             setup_script: None,
             teardown_script: None,
             session_kill_script: None,
-            worktree_create_cmd: None,
-            worktree_remove_cmd: None,
-            worktree_list_cmd: None,
-            worktree_targets_cmd: None,
-            worktree_target_label: None,
-            worktree_pool_size: None,
             base_branch: "main".to_string(),
             base_fetch_interval_secs: 900,
             done_session_ttl: 300,
@@ -1602,6 +1628,7 @@ mod tests {
             issue,
             issue.current_session_id(),
             config,
+            &config.project_root,
             session,
             status_dir,
             TEST_PROMPT_PATH,
@@ -1640,65 +1667,6 @@ mod tests {
         assert!(prompt.unwrap().contains("Bork project: bork"));
     }
 
-    /// Config with an external worktree provider configured.
-    fn provider_test_config() -> AppConfig {
-        AppConfig {
-            worktree_create_cmd: Some("true".into()),
-            ..test_config()
-        }
-    }
-
-    fn issue_on_external_worktree() -> Issue {
-        let mut issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
-        issue.attach_worktree_at(
-            "wt--pool-thing".into(),
-            Some(std::path::PathBuf::from("/elsewhere/wt--pool-thing")),
-        );
-        issue
-    }
-
-    #[test]
-    fn session_opens_at_the_project_root_by_default() {
-        // Bork's own layout: the worktree is a child of the project root and
-        // the prompt tells the agent to cd in.
-        let mut issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
-        issue.worktree = Some("bork-1-fix-bug".into());
-        let config = test_config();
-
-        assert_eq!(session_cwd(&issue, &config), config.project_root);
-    }
-
-    #[test]
-    fn session_opens_in_the_worktree_for_a_provider() {
-        // The reported symptom: a provider's worktree lives outside the
-        // project root, so opening there gives the agent none of the code.
-        assert_eq!(
-            session_cwd(&issue_on_external_worktree(), &provider_test_config()),
-            std::path::PathBuf::from("/elsewhere/wt--pool-thing")
-        );
-    }
-
-    #[test]
-    fn session_falls_back_to_the_project_root_without_a_worktree() {
-        // Orchestrators have no worktree and run at the project root.
-        let mut issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
-        issue.worktree = None;
-        let config = provider_test_config();
-
-        assert_eq!(session_cwd(&issue, &config), config.project_root);
-    }
-
-    #[test]
-    fn setup_prefix_uses_an_absolute_path_for_a_provider() {
-        let mut config = provider_test_config();
-        config.setup_script = Some("npm install".to_string());
-
-        assert_eq!(
-            setup_prefix(&issue_on_external_worktree(), &config),
-            Some("(cd '/elsewhere/wt--pool-thing' && npm install)".to_string())
-        );
-    }
-
     #[test]
     fn fresh_prompt_includes_assigned_worktree() {
         let mut issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
@@ -1706,7 +1674,7 @@ mod tests {
         let config = test_config();
         let (_, _, prompt) = agent_cmd(&issue, &config, "bork-bork-1", "/tmp/status");
         let prompt = prompt.unwrap();
-        assert!(prompt.contains("Assigned worktree: bork-1-fix-bug"));
+        assert!(prompt.contains("Assigned worktree: /tmp/test/bork-1-fix-bug"));
         assert!(prompt.contains("inside that directory"));
     }
 
@@ -2134,6 +2102,7 @@ mod tests {
             &issue,
             None,
             &config,
+            &config.project_root,
             "bork-bork-1",
             "/tmp/status",
             TEST_PROMPT_PATH,
@@ -2172,6 +2141,35 @@ mod tests {
         assert!(prompt.is_none());
     }
 
+    // --- launch_dir ---
+
+    #[test]
+    fn a_fresh_session_starts_in_the_cards_checkout() {
+        let config = test_config();
+        let mut issue = test_issue(AgentKind::Claude, AgentMode::Build);
+        assert_eq!(launch_dir(&issue, &config).as_deref(), Some("main"));
+
+        issue.worktree = Some("bork-1-fix-bug".to_string());
+        assert_eq!(
+            launch_dir(&issue, &config).as_deref(),
+            Some("bork-1-fix-bug")
+        );
+    }
+
+    #[test]
+    fn a_resume_starts_where_its_session_started() {
+        let config = test_config();
+        let mut issue = test_issue(AgentKind::Claude, AgentMode::Build);
+        issue.worktree = Some("bork-1-fix-bug".to_string());
+
+        issue.record_session(AgentKind::Claude, "sid".into(), Some("main".into()));
+        assert_eq!(launch_dir(&issue, &config).as_deref(), Some("main"));
+
+        // Sessions recorded without a directory started in the project root.
+        issue.record_session(AgentKind::Claude, "sid".into(), None);
+        assert_eq!(launch_dir(&issue, &config), None);
+    }
+
     // --- setup_prefix ---
 
     #[test]
@@ -2182,7 +2180,7 @@ mod tests {
         config.setup_script = Some("npm install".to_string());
         assert_eq!(
             setup_prefix(&issue, &config),
-            Some("(cd 'bork-1-fix-bug' && npm install)".to_string())
+            Some("(cd '/tmp/test/bork-1-fix-bug' && npm install)".to_string())
         );
     }
 
@@ -2209,7 +2207,7 @@ mod tests {
         config.setup_script = Some("npm install".to_string());
         assert_eq!(
             setup_prefix(&issue, &config),
-            Some("(cd 'bork-1-fix-bug' && npm install)".to_string())
+            Some("(cd '/tmp/test/bork-1-fix-bug' && npm install)".to_string())
         );
     }
 
@@ -2252,7 +2250,7 @@ mod tests {
         config.setup_script = Some("bin/setup".to_string());
         assert_eq!(
             setup_prefix(&issue, &config),
-            Some("(cd 'it'\\''s-a-dir' && bin/setup)".to_string())
+            Some("(cd '/tmp/test/it'\\''s-a-dir' && bin/setup)".to_string())
         );
     }
 
@@ -2478,7 +2476,7 @@ mod tests {
         let config = setup_config(root.path(), "touch setup-done");
         let issue = issue_in_worktree(root.path());
 
-        let prepared = prepare_launch(&issue, &config, &status).unwrap();
+        let prepared = prepare_launch(&issue, &config, &status, LaunchOptions::default()).unwrap();
         assert!(prepared.setup_ran);
         assert!(root.path().join("bork-1/setup-done").exists());
         assert!(prepared.agent_cmd.contains("claude --name"));
@@ -2561,7 +2559,7 @@ mod tests {
 
         let status = root.path().join("status");
 
-        let err = prepare_launch(&issue, &config, &status).unwrap_err();
+        let err = prepare_launch(&issue, &config, &status, LaunchOptions::default()).unwrap_err();
         assert!(err.to_string().contains("status 7"), "{err}");
         assert!(!prompt_file_path(&status, "bork-bork-1").exists());
     }
@@ -2584,7 +2582,13 @@ mod tests {
             ..issue_in_worktree(root.path())
         };
 
-        let prepared = prepare_launch(&issue, &config, &root.path().join("status")).unwrap();
+        let prepared = prepare_launch(
+            &issue,
+            &config,
+            &root.path().join("status"),
+            LaunchOptions::default(),
+        )
+        .unwrap();
         assert!(!prepared.setup_ran);
     }
 
@@ -2599,7 +2603,13 @@ mod tests {
         // always resumed; other agents would check this machine's storage.
         let issue = resumable_issue(AgentKind::OpenCode, AgentMode::Build, "ses_1");
 
-        let prepared = prepare_launch(&issue, &config, &root.path().join("status")).unwrap();
+        let prepared = prepare_launch(
+            &issue,
+            &config,
+            &root.path().join("status"),
+            LaunchOptions::default(),
+        )
+        .unwrap();
         assert_eq!(prepared.session_id.as_deref(), Some("ses_1"));
         assert!(prepared.agent_cmd.contains("opencode --session 'ses_1'"));
         assert!(!prepared.replaced_lost_session);

@@ -13,7 +13,7 @@ use crate::global_config::ReloadResult;
 use crate::input::Action;
 use crate::types::{
     AgentKind, Column, DeletedIssue, Issue, IssueDraft, IssueKind, LinkedGithubPr, LinkedLinear,
-    PrImportSource,
+    PrImportSource, PrState,
 };
 use crate::undo::{self, Change, ColumnSnapshot, UndoEntry, UNDO_WINDOW};
 use crate::worktree::{ForceRequired, Removal};
@@ -35,6 +35,7 @@ pub struct LaunchedSession {
     pub agent: AgentKind,
     pub kind: IssueKind,
     pub session_id: String,
+    pub session_dir: Option<String>,
 }
 
 #[derive(Default)]
@@ -66,17 +67,17 @@ pub struct ActionResult {
     /// Archives that stopped short of removing the worktree but would go
     /// through with `--force`. The main loop asks before forcing them.
     pub force_archive_offers: Vec<(ProjectId, String, ForceRequired)>,
-    /// Targets fetched from the provider, with the card they were fetched for.
-    pub targets_for_picker: Option<(
-        ProjectId,
-        String,
-        Vec<crate::external::worktree_provider::ProvidedTarget>,
-    )>,
     /// A worktree just attached to `issue_id`, already persisted to disk by
     /// the background thread. The caller applies it to the in-memory issue
     /// too — otherwise the next unrelated save flushes the stale in-memory
     /// copy (still showing no worktree) and clobbers that write.
-    pub worktree_attached: Option<(ProjectId, String, String, Option<std::path::PathBuf>)>,
+    pub worktree_attached: Option<(ProjectId, String, String)>,
+    /// Set (on success *and* failure) when this result ends a worktree
+    /// creation, so the main loop can clear the card from
+    /// `worktrees_in_flight`.
+    pub worktree_provisioned: Option<(ProjectId, String)>,
+    /// The same, for Done cards that Ctrl+d was clearing.
+    pub force_clear_offers: Vec<(ProjectId, String, ForceRequired)>,
 }
 
 pub enum PostAction {
@@ -122,10 +123,6 @@ pub fn handle_action(
         InputMode::StackDetails => handle_stack_details(app, action, ch),
         InputMode::LinkPicker => {
             handle_link_picker(app, action, ctx);
-            PostAction::None
-        }
-        InputMode::TargetPicker => {
-            handle_target_picker(app, action, ch.action_tx);
             PostAction::None
         }
         InputMode::Help => {
@@ -421,6 +418,9 @@ fn combine_results(results: Vec<ActionResult>, summary: String) -> ActionResult 
         combined
             .force_archive_offers
             .extend(result.force_archive_offers);
+        combined
+            .force_clear_offers
+            .extend(result.force_clear_offers);
     }
     match (failures.first(), warnings.first()) {
         (None, None) => combined.message = summary,
@@ -786,27 +786,27 @@ fn handle_normal(
 
         Action::ClearDoneColumn => {
             let project = app.context_project(ctx);
-            let project_name = project.config.project_name.clone();
 
-            let mut eligible: Vec<(String, String)> = Vec::new();
-            let mut holding_worktree = 0usize;
+            let mut issue_ids: Vec<String> = Vec::new();
+            let mut worktrees = 0usize;
             let mut pr_still_open = 0usize;
             for issue in project.issues.iter().filter(|i| i.column == Column::Done) {
-                if issue.worktree.is_some() {
-                    holding_worktree += 1;
-                    continue;
-                }
                 // Deleting a card whose PR is still open only lasts until the
                 // next poll, which imports the PR again as a fresh card.
                 if project.has_open_pr(issue) {
                     pr_still_open += 1;
                     continue;
                 }
-                eligible.push((issue.id.clone(), issue.session_name(&project_name)));
+                if issue.worktree.is_some() {
+                    worktrees += 1;
+                }
+                issue_ids.push(issue.id.clone());
             }
-            let skip_note = clear_done_skip_note(holding_worktree, pr_still_open);
+            let skip_note = (pr_still_open > 0).then(|| {
+                format!("{pr_still_open} with an open PR \u{2014} they would be re-imported")
+            });
 
-            if eligible.is_empty() {
+            if issue_ids.is_empty() {
                 let message = match skip_note {
                     Some(note) => format!("No Done cards to clear ({note})"),
                     None => "No Done cards to clear".to_string(),
@@ -815,19 +815,21 @@ fn handle_normal(
                 return PostAction::None;
             }
 
-            let message = match skip_note {
-                Some(note) => format!(
-                    "Clear {} Done card(s)? (skipped: {note}) (y/n)",
-                    eligible.len()
-                ),
-                None => format!("Clear {} Done card(s)? (y/n)", eligible.len()),
-            };
+            let mut message = format!("Clear {}?", count_of(issue_ids.len(), "Done card"));
+            if worktrees > 0 {
+                message.push_str(&format!(" (removes {})", count_of(worktrees, "worktree")));
+            }
+            if let Some(note) = skip_note {
+                message.push_str(&format!(" (skipped: {note})"));
+            }
+            message.push_str(" (y/n)");
 
             app.start_confirm(
                 message,
                 ConfirmAction::ClearDoneColumn {
-                    issues: eligible,
+                    issue_ids,
                     project_id: ctx.project_id.clone(),
+                    force: false,
                 },
             );
             PostAction::None
@@ -975,12 +977,6 @@ fn handle_normal(
             let session_name = issue.session_name(&app.context_project(ctx).config.project_name);
             let popup_title = format!("{}: {}", issue.id, issue.title);
 
-            // A live session always wins over the worktree checks below: the
-            // developer needs to reach a session that is actually running
-            // regardless of how its issue's worktree field went stale (GC,
-            // an external provider's list script not recognizing the dir,
-            // etc). The worktree guards only protect a fresh launch, which
-            // needs a real cwd to start in.
             if app.context_project(ctx).is_session_alive(&session_name) {
                 if open_popup {
                     return PostAction::OpenTmuxPopup {
@@ -992,29 +988,8 @@ fn handle_normal(
                 return PostAction::None;
             }
 
-            // A picked target that never landed must not silently launch
-            // into project_root: that's a different cwd than the developer
-            // chose, with no error to explain the mismatch.
-            if issue.worktree.is_none() && issue.worktree_target.is_some() {
-                app.set_warning(format!(
-                    "{} is targeted at '{}' but not attached yet — apply the target first",
-                    issue.id,
-                    issue.worktree_target.as_deref().unwrap_or_default()
-                ));
-                return PostAction::None;
-            }
-
-            // An external-worktree project has no usable cwd without an
-            // attached worktree: project_root is the board's glue directory,
-            // not a checkout, so falling back to it silently strands the
-            // session somewhere the developer never chose. Orchestrators are
-            // the one issue kind with no worktree by design.
-            if issue.kind != IssueKind::Orchestrator
-                && issue.worktree.is_none()
-                && app.context_project(ctx).config.uses_external_worktrees()
-            {
-                app.set_warning(format!("{} has no worktree attached yet", issue.id));
-                return PostAction::None;
+            if is_fresh_review(&issue) {
+                return start_review_session(app, ctx, ch, issue, open_popup);
             }
 
             let config = app.context_project(ctx).config.clone();
@@ -1057,14 +1032,6 @@ fn handle_normal(
             let popup_title = format!("{}: {}", issue.id, issue.title);
             let tx = ch.action_tx.clone();
 
-            // Reading a diff needs a checkout on disk but nothing else a
-            // real work session would (no setup_script, no target, no
-            // ports/DB) — so a card with none gets the same fast,
-            // untargeted worktree an unattached card would if left to
-            // auto-detect. It is a completely ordinary worktree afterwards:
-            // 's' still moves it onto a target the normal way (release,
-            // provision, confirm-gated), so starting from review and
-            // deciding to make changes costs nothing extra.
             let Some(worktree_path) =
                 issue.worktree_path_in(&app.context_project(ctx).config.project_root)
             else {
@@ -1077,29 +1044,29 @@ fn handle_normal(
                 let session_name =
                     issue.session_name(&app.context_project(ctx).config.project_name);
 
+                let in_flight = &mut app.context_project_mut(ctx).worktrees_in_flight;
+                if !in_flight.insert(issue_id.clone()) {
+                    app.set_message(format!("Still provisioning a worktree for {issue_id}..."));
+                    return PostAction::None;
+                }
                 app.begin_busy();
                 app.set_message(format!("Provisioning a worktree to review {issue_id}..."));
 
                 thread::spawn(move || {
-                    let attached = crate::ops::attach_worktree(
+                    let provisioned = Some((project_id.clone(), issue_id.clone()));
+                    let created = crate::worktree::create_worktree_with_branch(
                         &config,
                         &issue_id,
-                        &slug,
-                        branch.as_deref(),
+                        Some(&slug),
                         None,
+                        None,
+                        branch.as_deref(),
                     );
-                    let result = match attached {
-                        Ok(outcome) => {
-                            let path = outcome
-                                .worktree_path
-                                .clone()
-                                .unwrap_or_else(|| config.project_root.join(&outcome.worktree_dir));
-                            let worktree_attached = Some((
-                                project_id,
-                                issue_id,
-                                outcome.worktree_dir,
-                                outcome.worktree_path,
-                            ));
+                    let result = match created {
+                        Ok(created) => {
+                            let path = config.project_root.join(&created.worktree_dir);
+                            let worktree_attached =
+                                Some((project_id, issue_id, created.worktree_dir));
                             match tuicr::launch_review_session(&session_name, &path, pr) {
                                 Ok(()) => ActionResult {
                                     message: "Provisioned worktree, tuicr ready".to_string(),
@@ -1124,7 +1091,10 @@ fn handle_normal(
                             ..Default::default()
                         },
                     };
-                    let _ = tx.send(result);
+                    let _ = tx.send(ActionResult {
+                        worktree_provisioned: provisioned,
+                        ..result
+                    });
                 });
                 return PostAction::None;
             };
@@ -1348,9 +1318,6 @@ fn handle_normal(
             PostAction::None
         }
 
-        // Release a worktree while keeping its card. The board holds far more
-        // issues than a provider with a fixed worktree pool can serve, so
-        // parking a card is how a slot is freed without losing its history.
         Action::DetachWorktree => {
             let Some(issue) = app.context_project(ctx).selected_issue(&q) else {
                 return PostAction::None;
@@ -1366,79 +1333,13 @@ fn handle_normal(
                 return PostAction::None;
             }
 
-            // The provider tears down whatever it provisioned alongside the
-            // worktree, so this is confirmed rather than done on a keystroke.
             app.start_confirm(
-                format!("Detach '{name}'? Its worktree is removed and its slot freed. (y/n)"),
+                format!("Detach '{name}'? Its worktree is removed. (y/n)"),
                 ConfirmAction::DetachWorktree {
                     issue_id,
                     project_id: ctx.project_id.clone(),
                 },
             );
-            PostAction::None
-        }
-
-        // `s` picks a target and attaches in one motion; a second attach key
-        // only created ambiguity about which of the two had acted.
-        Action::AttachWorktree => {
-            app.set_warning("'C' is retired; 's' picks a target and attaches");
-            PostAction::None
-        }
-
-        // Enumerating targets shells out, so it cannot run on the UI thread.
-        // The picker opens when the result lands.
-        Action::OpenTargetPicker => {
-            let Some(issue) = app.context_project(ctx).selected_issue(&q) else {
-                return PostAction::None;
-            };
-            // Bound to this card, not to whatever is selected when the provider
-            // answers: the board stays interactive while it is being asked.
-            let issue_id = issue.id.clone();
-            let project_id = ctx.project_id.clone();
-            let config = app.context_project(ctx).config.clone();
-            if config.worktree_targets_cmd.is_none() {
-                app.set_warning("No worktree_targets_cmd configured");
-                return PostAction::None;
-            }
-
-            app.begin_busy();
-            app.set_message("Loading targets...");
-
-            let tx = ch.action_tx.clone();
-            thread::spawn(move || {
-                let backend = crate::external::worktree_provider::WorktreeBackend::resolve(&config);
-                let crate::external::worktree_provider::WorktreeBackend::Provider(provider) =
-                    backend
-                else {
-                    // A bare return would leave begin_busy's spinner running
-                    // forever: busy only clears when an ActionResult arrives.
-                    let _ = tx.send(ActionResult {
-                        message: "worktree_targets_cmd needs worktree_create_cmd set".to_string(),
-                        message_kind: MessageKind::Warning,
-                        ..Default::default()
-                    });
-                    return;
-                };
-                let result = match provider.targets() {
-                    Ok(targets) if targets.is_empty() => ActionResult {
-                        message: "The provider reported no targets".to_string(),
-                        message_kind: MessageKind::Warning,
-                        ..Default::default()
-                    },
-                    Ok(targets) => ActionResult {
-                        message: String::new(),
-                        targets_for_picker: Some((project_id, issue_id, targets)),
-                        ..Default::default()
-                    },
-                    Err(e) => ActionResult {
-                        message: format!("Failed to load targets: {e}"),
-                        message_kind: MessageKind::Error,
-                        ..Default::default()
-                    },
-                };
-                let _ = tx.send(result);
-            });
-
             PostAction::None
         }
 
@@ -1485,24 +1386,6 @@ fn handle_search(app: &mut App, action: Action, ctx: &ActionContext) {
         Action::SearchCancel => app.cancel_search(ctx),
         _ => {}
     }
-}
-
-fn clear_done_skip_note(holding_worktree: usize, pr_still_open: usize) -> Option<String> {
-    let mut reasons: Vec<String> = Vec::new();
-    if holding_worktree > 0 {
-        reasons.push(format!(
-            "{holding_worktree} still hold a worktree \u{2014} release with X first"
-        ));
-    }
-    if pr_still_open > 0 {
-        reasons.push(format!(
-            "{pr_still_open} with an open PR \u{2014} they would be re-imported"
-        ));
-    }
-    if reasons.is_empty() {
-        return None;
-    }
-    Some(reasons.join("; "))
 }
 
 fn handle_help(app: &mut App, action: Action) {
@@ -2500,195 +2383,11 @@ fn handle_prune_dialog(
     }
 }
 
-fn handle_target_picker(app: &mut App, action: Action, action_tx: &mpsc::Sender<ActionResult>) {
-    match action {
-        Action::TargetPickerClose => app.close_target_picker(),
-        Action::TargetPickerSelect => submit_target_picker(app, action_tx),
-        Action::TargetPickerUp => {
-            if let Some(picker) = app.target_picker.as_mut() {
-                picker.move_up();
-            }
-        }
-        Action::TargetPickerDown => {
-            if let Some(picker) = app.target_picker.as_mut() {
-                picker.move_down();
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Branch a card's worktree should hold: a linked pull request's head branch
 /// when there is one, since such a card is work on an existing branch rather
 /// than a new one.
 fn branch_for_issue(project: &Project, issue: &Issue) -> Option<String> {
     project.pr_for(issue).map(|pr| pr.head_branch.clone())
-}
-
-fn submit_target_picker(app: &mut App, action_tx: &mpsc::Sender<ActionResult>) {
-    let Some(picker) = app.target_picker.as_ref() else {
-        return;
-    };
-    let Some(candidate) = picker.current().cloned() else {
-        return;
-    };
-    let project_id = picker.project_id.clone();
-    let issue_id = picker.issue_id.clone();
-
-    // A target held by another card cannot serve this one, so refusing here
-    // beats letting the create fail.
-    if let Some(held_by) = candidate.held_by.as_deref() {
-        if let Some(picker) = app.target_picker.as_mut() {
-            picker.error = Some(format!("{held_by} already holds that target"));
-        }
-        return;
-    }
-
-    let Some(project) = app.find_project(&project_id) else {
-        app.close_target_picker();
-        return;
-    };
-    let Some(issue) = project
-        .issues
-        .iter()
-        .find(|issue| issue.id.eq_ignore_ascii_case(&issue_id))
-    else {
-        app.close_target_picker();
-        app.set_warning(format!("{issue_id} is no longer on the board"));
-        return;
-    };
-
-    let already_attached = issue.worktree.clone();
-
-    // Selecting the target a card already sits on is a no-op. Without this,
-    // the picker's pre-selected row turns Enter into a release-and-recreate of
-    // the same worktree.
-    if already_attached.is_some() && candidate.target == issue.worktree_target {
-        let current = issue.worktree_target.clone();
-        app.close_target_picker();
-        app.set_message(match current {
-            Some(target) => format!("{issue_id} is already on '{target}'"),
-            None => format!("{issue_id} is already on a worktree of its own"),
-        });
-        return;
-    }
-
-    let config = project.config.clone();
-    let branch = branch_for_issue(project, issue);
-    let slug = crate::worktree::slugify_title(&issue.title);
-
-    // Record the intent first: it persists whether or not the worktree lands,
-    // and a later create must pick up the same target.
-    if let Some(p) = app.find_project_mut(&project_id) {
-        if let Some(issue) = p
-            .issues
-            .iter_mut()
-            .find(|issue| issue.id.eq_ignore_ascii_case(&issue_id))
-        {
-            issue.worktree_target = candidate.target.clone();
-        }
-        p.mark_dirty();
-    }
-    app.close_target_picker();
-
-    // Moving an attached card means releasing its current worktree, which for
-    // a dedicated one drops databases. Never behind a single keystroke.
-    if let Some(current) = already_attached {
-        let destination = match candidate.target.as_deref() {
-            Some(target) => format!("'{target}'"),
-            None => "a worktree of its own".to_string(),
-        };
-        app.start_confirm(
-            format!("Move {issue_id} from '{current}' to {destination}? Its current worktree is released. (y/n)"),
-            ConfirmAction::MoveWorktree {
-                issue_id,
-                project_id,
-            },
-        );
-        return;
-    }
-
-    match candidate.target.as_deref() {
-        Some(_) => app.set_message(format!("Attaching {issue_id} to {}...", candidate.display)),
-        None => app.set_message(format!(
-            "Provisioning a worktree of its own for {issue_id}..."
-        )),
-    }
-
-    spawn_worktree_attach(
-        app,
-        action_tx,
-        AttachRequest {
-            config,
-            project_id,
-            issue_id,
-            slug,
-            branch,
-            release: None,
-        },
-    );
-}
-
-/// Everything the background attach needs, so the UI thread hands over once.
-struct AttachRequest {
-    config: AppConfig,
-    project_id: ProjectId,
-    issue_id: String,
-    slug: String,
-    branch: Option<String>,
-    /// Worktree to release before creating, when moving an attached card.
-    release: Option<String>,
-}
-
-/// Run `ops::attach_worktree` off the UI thread: it shells out to the provider,
-/// twice when moving a card.
-fn spawn_worktree_attach(
-    app: &mut App,
-    action_tx: &mpsc::Sender<ActionResult>,
-    request: AttachRequest,
-) {
-    // The caller sets the message: it knows whether this is a slot reuse or a
-    // fresh provision, which differ by minutes.
-    app.begin_busy();
-
-    let tx = action_tx.clone();
-    thread::spawn(move || {
-        let AttachRequest {
-            config,
-            project_id,
-            issue_id,
-            slug,
-            branch,
-            release,
-        } = request;
-
-        let result = crate::ops::attach_worktree(
-            &config,
-            &issue_id,
-            &slug,
-            branch.as_deref(),
-            release.as_deref(),
-        );
-
-        let _ = tx.send(match result {
-            Ok(outcome) => ActionResult {
-                message: format!("{issue_id} is on {}", outcome.worktree_dir),
-                worktree_attached: Some((
-                    project_id.clone(),
-                    issue_id.clone(),
-                    outcome.worktree_dir,
-                    outcome.worktree_path,
-                )),
-                prune_outcome: outcome.released.map(|released| (project_id, released)),
-                ..Default::default()
-            },
-            Err(e) => ActionResult {
-                message: format!("Failed to attach a worktree: {e:#}"),
-                message_kind: MessageKind::Error,
-                ..Default::default()
-            },
-        });
-    });
 }
 
 fn submit_prune_dialog(app: &mut App, action_tx: &mpsc::Sender<ActionResult>) {
@@ -3132,103 +2831,21 @@ fn handle_confirm(
                             archive_issue_off_thread(config, project_id, issue, removal)
                         },
                     ),
-                    ConfirmAction::ClearDoneColumn { issues, project_id } => {
-                        let Some(p) = app.find_project(&project_id) else {
-                            app.set_warning("Project no longer available");
-                            return;
-                        };
-                        let project_root = p.config.project_root.clone();
-
-                        app.begin_busy();
-                        let tx = action_tx.clone();
-                        thread::spawn(move || {
-                            let mut deletable: Vec<(ProjectId, String)> = Vec::new();
-                            let mut killed = 0usize;
-                            let mut failed: Vec<String> = Vec::new();
-                            for (issue_id, session_name) in &issues {
-                                match agent::terminate_session(&project_root, session_name) {
-                                    Ok(true) => {
-                                        killed += 1;
-                                        deletable.push((project_id.clone(), issue_id.clone()));
-                                    }
-                                    Ok(false) => {
-                                        deletable.push((project_id.clone(), issue_id.clone()));
-                                    }
-                                    Err(e) => failed.push(format!("{issue_id}: {e}")),
-                                }
-                            }
-                            let message = if failed.is_empty() {
-                                format!(
-                                    "Cleared {} Done card(s) ({killed} session(s) killed)",
-                                    deletable.len()
-                                )
-                            } else {
-                                format!(
-                                    "Cleared {} Done card(s), {} kill failure(s): {}",
-                                    deletable.len(),
-                                    failed.len(),
-                                    failed.join(", ")
-                                )
-                            };
-                            let message_kind = if failed.is_empty() {
-                                MessageKind::Info
-                            } else {
-                                MessageKind::Error
-                            };
-                            let _ = tx.send(ActionResult {
-                                message,
-                                message_kind,
-                                issues_to_delete: deletable,
-                                ..Default::default()
-                            });
-                        });
-                    }
-                    ConfirmAction::MoveWorktree {
-                        issue_id,
+                    ConfirmAction::ClearDoneColumn {
+                        issue_ids,
                         project_id,
-                    } => {
-                        let Some(project) = app.find_project(&project_id) else {
-                            app.set_warning("Project no longer available");
-                            return;
-                        };
-                        let Some(issue) = project
-                            .issues
-                            .iter()
-                            .find(|issue| issue.id.eq_ignore_ascii_case(&issue_id))
-                        else {
-                            app.set_warning(format!("{issue_id} is no longer on the board"));
-                            return;
-                        };
-                        let Some(current) = issue.worktree.clone() else {
-                            app.set_warning("No worktree attached to this issue");
-                            return;
-                        };
-
-                        // Re-checked at confirm time: the tree may have gone
-                        // dirty or a session started while the prompt was up.
-                        if let Some(refusal) = detach_refusal(project, &current) {
-                            app.set_warning(refusal);
-                            return;
-                        }
-
-                        let config = project.config.clone();
-                        let branch = branch_for_issue(project, issue);
-                        let slug = crate::worktree::slugify_title(&issue.title);
-
-                        app.set_message(format!("Moving {issue_id} off '{current}'..."));
-                        spawn_worktree_attach(
-                            app,
-                            action_tx,
-                            AttachRequest {
-                                config,
-                                project_id,
-                                issue_id,
-                                slug,
-                                branch,
-                                release: Some(current),
-                            },
-                        );
-                    }
+                        force,
+                    } => run_confirmed(
+                        app,
+                        action_tx,
+                        project_id,
+                        &issue_ids,
+                        "Cleared",
+                        "Done card",
+                        move |config, project_id, issue| {
+                            clear_done_card(config, project_id, issue, force)
+                        },
+                    ),
                     ConfirmAction::DetachWorktree {
                         issue_id,
                         project_id,
@@ -3261,7 +2878,15 @@ fn handle_confirm(
 
                         let tx = action_tx.clone();
                         thread::spawn(move || {
-                            let outcome = crate::prune::execute_removals(&config, &[name]);
+                            let outcome = crate::prune::execute_removals(
+                                &config.project_root,
+                                &[crate::prune::PruneTarget {
+                                    worktree: name,
+                                    issue_id: Some(issue_id),
+                                }],
+                                &[],
+                                false,
+                            );
                             let (message, message_kind) = format_prune_result(&outcome, "Detached");
                             let _ = tx.send(ActionResult {
                                 message,
@@ -3378,66 +3003,101 @@ fn archive_to_result(
 /// Hold archives that stopped short until `show_queued_force_archive` can
 /// offer them. A later offer for the same card replaces the earlier one.
 pub fn queue_force_archive(app: &mut App, offers: Vec<(ProjectId, String, ForceRequired)>) {
+    queue_force_offers(&mut app.queued_force_archives, offers);
+}
+
+/// Hold the Done cards Ctrl+d could not clear, the same way.
+pub fn queue_force_clear(app: &mut App, offers: Vec<(ProjectId, String, ForceRequired)>) {
+    queue_force_offers(&mut app.queued_force_clears, offers);
+}
+
+fn queue_force_offers(
+    queue: &mut Vec<(ProjectId, String, ForceRequired)>,
+    offers: Vec<(ProjectId, String, ForceRequired)>,
+) {
     for offer in offers {
-        app.queued_force_archives
-            .retain(|(project_id, issue_id, _)| (project_id, issue_id) != (&offer.0, &offer.1));
-        app.queued_force_archives.push(offer);
+        queue.retain(|(project_id, issue_id, _)| (project_id, issue_id) != (&offer.0, &offer.1));
+        queue.push(offer);
     }
 }
 
-/// Ask whether to force one project's queued archives. Waits while the user
-/// is in a dialog, search or another prompt, so a `y` meant for something
-/// else never forces an archive. Returns whether a prompt opened.
+/// Ask whether to force one project's queued archives, then its queued
+/// clears. Waits while the user is in a dialog, search or another prompt, so
+/// a `y` meant for something else never forces anything. Returns whether a
+/// prompt opened.
 pub fn show_queued_force_archive(app: &mut App) -> bool {
     if app.input_mode != InputMode::Normal || app.pending_confirm.is_some() {
         return false;
     }
-    let Some((project_id, _, _)) = app.queued_force_archives.first() else {
-        return false;
-    };
+
+    if let Some((project_id, offers)) = take_first_project(&mut app.queued_force_archives) {
+        let message = force_prompt(&offers, "Archive");
+        // An unsaved plan stops the archive before its teardown runs.
+        let teardown_due = offers
+            .iter()
+            .filter(|(_, reason)| matches!(reason, ForceRequired::PlanNotSaved { .. }))
+            .map(|(issue_id, _)| issue_id.clone())
+            .collect();
+        app.start_confirm(
+            message,
+            ConfirmAction::ArchiveIssue {
+                issue_ids: offers.into_iter().map(|(issue_id, _)| issue_id).collect(),
+                project_id,
+                force: true,
+                teardown_due,
+            },
+        );
+        return true;
+    }
+
+    if let Some((project_id, offers)) = take_first_project(&mut app.queued_force_clears) {
+        let message = force_prompt(&offers, "Clear");
+        app.start_confirm(
+            message,
+            ConfirmAction::ClearDoneColumn {
+                issue_ids: offers.into_iter().map(|(issue_id, _)| issue_id).collect(),
+                project_id,
+                force: true,
+            },
+        );
+        return true;
+    }
+
+    false
+}
+
+/// Take every queued offer for the first queued project.
+fn take_first_project(
+    queue: &mut Vec<(ProjectId, String, ForceRequired)>,
+) -> Option<(ProjectId, Vec<(String, ForceRequired)>)> {
+    let (project_id, _, _) = queue.first()?;
     let project_id = project_id.clone();
 
-    let (offers, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut app.queued_force_archives)
+    let (offers, rest): (Vec<_>, Vec<_>) = std::mem::take(queue)
         .into_iter()
         .partition(|(offer_project, _, _)| *offer_project == project_id);
-    app.queued_force_archives = rest;
+    *queue = rest;
 
-    let offers: Vec<(String, ForceRequired)> = offers
+    let offers = offers
         .into_iter()
         .map(|(_, issue_id, reason)| (issue_id, reason))
         .collect();
-    let message = force_archive_prompt(&offers);
-    // An unsaved plan stops the archive before its teardown runs.
-    let teardown_due = offers
-        .iter()
-        .filter(|(_, reason)| matches!(reason, ForceRequired::PlanNotSaved { .. }))
-        .map(|(issue_id, _)| issue_id.clone())
-        .collect();
-    app.start_confirm(
-        message,
-        ConfirmAction::ArchiveIssue {
-            issue_ids: offers.into_iter().map(|(issue_id, _)| issue_id).collect(),
-            project_id,
-            force: true,
-            teardown_due,
-        },
-    );
-    true
+    Some((project_id, offers))
 }
 
 /// How many cards a combined force prompt names before summarising the rest.
 const FORCE_PROMPT_NAMED: usize = 3;
 
-fn force_archive_prompt(offers: &[(String, ForceRequired)]) -> String {
+fn force_prompt(offers: &[(String, ForceRequired)], verb: &str) -> String {
     match offers {
         [(issue_id, ForceRequired::Uncommitted(_))] => format!(
-            "{issue_id}'s worktree has uncommitted changes. Archive anyway and discard them? (y/n)"
+            "{issue_id}'s worktree has uncommitted changes. {verb} anyway and discard them? (y/n)"
         ),
         [(issue_id, ForceRequired::TeardownFailed { code, dirty: false })] => format!(
-            "{issue_id}'s teardown script failed (exit {code}). Archive anyway? (y/n)"
+            "{issue_id}'s teardown script failed (exit {code}). {verb} anyway? (y/n)"
         ),
         [(issue_id, ForceRequired::TeardownFailed { code, dirty: true })] => format!(
-            "{issue_id}'s teardown script failed (exit {code}) and its worktree has uncommitted changes. Archive anyway and discard them? (y/n)"
+            "{issue_id}'s teardown script failed (exit {code}) and its worktree has uncommitted changes. {verb} anyway and discard them? (y/n)"
         ),
         [(issue_id, ForceRequired::PlanNotSaved { error, dirty: false })] => format!(
             "{issue_id}'s plan couldn't be saved ({error}). Archive anyway and lose the plan? (y/n)"
@@ -3466,10 +3126,12 @@ fn force_archive_prompt(offers: &[(String, ForceRequired)]) -> String {
                 .iter()
                 .any(|(_, reason)| matches!(reason, ForceRequired::PlanNotSaved { .. }));
             let question = match (any_dirty, any_plan) {
-                (true, true) => "Archive anyway, losing unsaved plans and uncommitted changes?",
-                (true, false) => "Archive anyway and discard their uncommitted changes?",
-                (false, true) => "Archive anyway and lose the unsaved plans?",
-                (false, false) => "Archive anyway?",
+                (true, true) => {
+                    format!("{verb} anyway, losing unsaved plans and uncommitted changes?")
+                }
+                (true, false) => format!("{verb} anyway and discard their uncommitted changes?"),
+                (false, true) => format!("{verb} anyway and lose the unsaved plans?"),
+                (false, false) => format!("{verb} anyway?"),
             };
             format!(
                 "{} stopped short ({}). {question} (y/n)",
@@ -3492,6 +3154,25 @@ fn force_reason(reason: &ForceRequired) -> String {
             "plan not saved, uncommitted changes".to_string()
         }
     }
+}
+
+/// Archive a Done card (session, teardown, worktree) and report it for
+/// deletion rather than for the move to Done.
+fn clear_done_card(
+    config: &AppConfig,
+    project_id: &ProjectId,
+    issue: &Issue,
+    force: bool,
+) -> ActionResult {
+    let removal = if force { Removal::Force } else { Removal::Safe };
+    let mut result = archive_issue_off_thread(config, project_id, issue, removal);
+    result.force_clear_offers = std::mem::take(&mut result.force_archive_offers);
+    if result.issues_to_archive.is_empty() {
+        return result;
+    }
+    result.issues_to_delete = std::mem::take(&mut result.issues_to_archive);
+    result.message = format!("Cleared {}", issue.id);
+    result
 }
 
 /// Apply a completed archive to the in-memory board: drop the worktree and
@@ -3628,8 +3309,145 @@ pub fn delete_issue_from_app(
     Some(entry)
 }
 
+/// Whether a fresh launch of `issue` reviews someone else's code: an imported
+/// review request or stack review that has not run yet.
+fn is_fresh_review(issue: &Issue) -> bool {
+    issue.is_review_import() && issue.current_session_id().is_none()
+}
+
+/// The branch a review card's worktree checks out: its PR's head, or the top
+/// open member of its stack, which carries every member's changes.
+fn review_branch(project: &Project, issue: &Issue) -> Option<String> {
+    let Some(number) = issue
+        .github_stack
+        .filter(|_| issue.stack_review_import.is_some())
+    else {
+        return branch_for_issue(project, issue);
+    };
+    let stack = project
+        .live
+        .github_stacks
+        .iter()
+        .find(|stack| stack.number == number)?;
+    stack
+        .pull_requests
+        .iter()
+        .rev()
+        .find(|pr| pr.state == PrState::Open)
+        .map(|pr| pr.head_branch.clone())
+}
+
+/// Launch a review card's agent in a worktree on the reviewed branch, without
+/// the setup script. Pressing `R` afterwards opens tuicr in the same worktree,
+/// where the agent's draft comments land.
+fn start_review_session(
+    app: &mut App,
+    ctx: &ActionContext,
+    ch: &ActionChannels<'_>,
+    issue: Issue,
+    open_popup: bool,
+) -> PostAction {
+    let project = app.context_project(ctx);
+    let branch = review_branch(project, &issue);
+    if issue.worktree.is_none() && branch.is_none() {
+        app.set_warning("The PR's branch hasn't loaded yet, try again in a moment");
+        return PostAction::None;
+    }
+    let config = project.config.clone();
+    let project_id = ctx.project_id.clone();
+    let issue_id = issue.id.clone();
+    let popup_title = issue.popup_title();
+
+    if !app.launches_in_flight.insert(issue_id.clone()) {
+        app.set_message("Session launch already in progress");
+        return PostAction::None;
+    }
+    if issue.worktree.is_none() {
+        app.context_project_mut(ctx)
+            .worktrees_in_flight
+            .insert(issue_id.clone());
+    }
+    app.begin_busy();
+    app.set_message(format!("Starting a review of {issue_id}..."));
+
+    let tx = ch.action_tx.clone();
+    let panic_issue_id = issue_id.clone();
+    let provisioned = Some((project_id.clone(), issue_id.clone()));
+    thread::spawn(move || {
+        // A panic must still deliver a result, or the in-flight guard leaks.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            provision_and_launch_review(issue, config, branch, project_id)
+        }))
+        .unwrap_or_else(|_| ActionResult {
+            message: "Launch failed unexpectedly (internal panic)".to_string(),
+            message_kind: MessageKind::Error,
+            launched_issue_id: Some(panic_issue_id),
+            ..Default::default()
+        });
+        let _ = tx.send(ActionResult {
+            worktree_provisioned: provisioned,
+            ..result
+        });
+    });
+
+    PostAction::Launch {
+        launches: vec![(issue_id, popup_title)],
+        open_popup,
+    }
+}
+
+/// Background half of `start_review_session`: give the card the same cheap,
+/// untargeted worktree `R` would, then launch the agent there without the
+/// setup script.
+fn provision_and_launch_review(
+    mut issue: Issue,
+    config: AppConfig,
+    branch: Option<String>,
+    project_id: ProjectId,
+) -> ActionResult {
+    let mut worktree_attached = None;
+    if issue.worktree.is_none() {
+        let slug = crate::worktree::slugify_title(&issue.title);
+        let created = crate::worktree::create_worktree_with_branch(
+            &config,
+            &issue.id,
+            Some(&slug),
+            None,
+            None,
+            branch.as_deref(),
+        );
+        let created = match created {
+            Ok(created) => created,
+            Err(e) => {
+                return ActionResult {
+                    message: format!("Failed to provision a worktree for review: {e:#}"),
+                    message_kind: MessageKind::Error,
+                    launched_issue_id: Some(issue.id),
+                    ..Default::default()
+                };
+            }
+        };
+        issue.attach_worktree(created.worktree_dir.clone());
+        worktree_attached = Some((project_id, issue.id.clone(), created.worktree_dir));
+    }
+
+    let options = agent::LaunchOptions { skip_setup: true };
+    ActionResult {
+        worktree_attached,
+        ..launch_and_report_with(issue, config, options)
+    }
+}
+
 fn launch_and_report(issue: Issue, config: AppConfig) -> ActionResult {
-    match agent::launch_session(&issue, &config) {
+    launch_and_report_with(issue, config, agent::LaunchOptions::default())
+}
+
+fn launch_and_report_with(
+    issue: Issue,
+    config: AppConfig,
+    options: agent::LaunchOptions,
+) -> ActionResult {
+    match agent::launch_session_with(&issue, &config, options) {
         Ok(outcome) => launch_result(issue, outcome),
         Err(e) => ActionResult {
             message: format!("Failed to launch: {e}"),
@@ -3677,6 +3495,7 @@ fn launch_result(issue: Issue, outcome: agent::LaunchOutcome) -> ActionResult {
             agent: issue.agent_kind,
             kind: issue.kind,
             session_id: sid,
+            session_dir: outcome.session_dir,
         }),
         launched_issue_id: Some(issue.id),
         ..Default::default()
@@ -3731,12 +3550,6 @@ mod tests {
             setup_script: None,
             teardown_script: None,
             session_kill_script: None,
-            worktree_create_cmd: None,
-            worktree_remove_cmd: None,
-            worktree_list_cmd: None,
-            worktree_targets_cmd: None,
-            worktree_target_label: None,
-            worktree_pool_size: None,
             base_branch: "main".to_string(),
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
@@ -3798,6 +3611,7 @@ mod tests {
                 unresolved_threads: 0,
                 unresolved_threads_by_you: 0,
                 updated_at: String::new(),
+                requested_reviewers: Vec::new(),
             };
             members.push(GithubStackPullRequest {
                 number,
@@ -4384,7 +4198,6 @@ mod tests {
             project: app.project(),
             ports: None,
             search_query: "",
-            target_label: None,
         };
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
@@ -4558,7 +4371,6 @@ mod tests {
                 project: app.project(),
                 ports: None,
                 search_query: "",
-                target_label: None,
             };
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 7)).unwrap();
@@ -4645,7 +4457,6 @@ mod tests {
                     project,
                     ports: None,
                     search_query: "",
-                    target_label: None,
                 };
                 let mut terminal =
                     ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 7)).unwrap();
@@ -4694,163 +4505,6 @@ mod tests {
             .worktree_branches
             .insert("wt-1".into(), "branch-1".into());
         app
-    }
-
-    fn app_with_targeted_card(target: Option<&str>, worktree: Option<&str>) -> App {
-        let mut app = test_app();
-        let mut issue = test_issue("bork-1", Column::Todo);
-        issue.worktree_target = target.map(String::from);
-        if let Some(worktree) = worktree {
-            issue.attach_worktree(worktree.to_string());
-        }
-        app.project_mut().issues = vec![issue];
-        app
-    }
-
-    fn pick_target(app: &mut App, target: Option<&str>) -> mpsc::Receiver<ActionResult> {
-        let project_id = app.action_context().project_id;
-        app.open_target_picker(
-            &project_id,
-            "bork-1",
-            vec![crate::external::worktree_provider::ProvidedTarget {
-                target: "b".into(),
-                label: None,
-            }],
-        );
-        let picker = app.target_picker.as_mut().expect("picker open");
-        picker.selected = picker
-            .candidates
-            .iter()
-            .position(|c| c.target.as_deref() == target)
-            .expect("target row present");
-
-        let (tx, rx) = mpsc::channel();
-        submit_target_picker(app, &tx);
-        rx
-    }
-
-    #[test]
-    fn the_picker_opens_for_the_card_it_was_asked_for() {
-        // Targets are fetched off the UI thread, so the selection is free to
-        // move before they land. The picker must still be the one the user
-        // opened, not whatever the cursor drifted onto.
-        let mut app = app_with_targeted_card(Some("b"), None);
-        let mut selected = test_issue("bork-2", Column::Todo);
-        selected.worktree_target = Some("c".into());
-        // First row of the column, so it is what the selection points at.
-        app.project_mut().issues.insert(0, selected);
-
-        let project_id = app.action_context().project_id;
-        app.open_target_picker(&project_id, "bork-1", vec![]);
-
-        assert_eq!(
-            app.target_picker.as_ref().map(|p| p.issue_id.as_str()),
-            Some("bork-1")
-        );
-    }
-
-    #[test]
-    fn picking_the_current_target_does_nothing() {
-        // The picker pre-selects the card's target, so Enter must not turn into
-        // a release-and-recreate of the same worktree.
-        let mut app = app_with_targeted_card(Some("b"), Some("wt--pool-slot-b"));
-
-        let rx = pick_target(&mut app, Some("b"));
-
-        assert_eq!(app.input_mode, InputMode::Normal);
-        assert!(app.confirm_message.is_none(), "must not prompt a move");
-        assert!(rx.try_recv().is_err(), "must not dispatch any work");
-        assert_eq!(
-            app.project().issues[0].worktree.as_deref(),
-            Some("wt--pool-slot-b")
-        );
-    }
-
-    #[test]
-    fn picking_a_different_target_prompts_a_move() {
-        let mut app = app_with_targeted_card(Some("a"), Some("wt--pool-slot-a"));
-
-        let rx = pick_target(&mut app, Some("b"));
-
-        assert_eq!(app.input_mode, InputMode::Confirm);
-        assert!(
-            app.confirm_message
-                .as_deref()
-                .is_some_and(|m| m.contains("Move bork-1")),
-            "got: {:?}",
-            app.confirm_message
-        );
-        assert!(rx.try_recv().is_err(), "nothing runs before confirmation");
-    }
-
-    #[test]
-    fn picking_own_worktree_prompts_a_move_for_an_attached_card() {
-        let mut app = app_with_targeted_card(Some("b"), Some("wt--pool-slot-b"));
-
-        let rx = pick_target(&mut app, None);
-
-        assert_eq!(app.input_mode, InputMode::Confirm);
-        assert!(
-            app.confirm_message
-                .as_deref()
-                .is_some_and(|m| m.contains("a worktree of its own")),
-            "got: {:?}",
-            app.confirm_message
-        );
-        assert!(rx.try_recv().is_err(), "nothing runs before confirmation");
-        assert_eq!(
-            app.project().issues[0].worktree.as_deref(),
-            Some("wt--pool-slot-b"),
-            "the worktree is only released after confirmation"
-        );
-    }
-
-    fn press(app: &mut App, action: Action) -> mpsc::Receiver<ActionResult> {
-        let ctx = app.action_context();
-        let (tx, rx) = mpsc::channel();
-        let channels = ActionChannels {
-            action_tx: &tx,
-            ..test_channels()
-        };
-        handle_normal(app, action, &ctx, &channels);
-        rx
-    }
-
-    #[test]
-    fn the_attach_key_is_retired() {
-        let mut app = app_with_targeted_card(Some("b"), None);
-
-        let rx = press(&mut app, Action::AttachWorktree);
-
-        assert!(rx.try_recv().is_err(), "must not dispatch work");
-        assert!(app.project().issues[0].worktree.is_none());
-    }
-
-    #[test]
-    fn picking_a_target_attaches_an_unattached_card() {
-        let mut app = app_with_targeted_card(None, None);
-
-        let _rx = pick_target(&mut app, Some("b"));
-
-        let message = app.message.as_ref().map(|(text, _)| text.as_str());
-        assert!(
-            message.is_some_and(|m| m.contains('b')),
-            "message should name the target, got: {message:?}"
-        );
-    }
-
-    #[test]
-    fn picking_own_worktree_provisions_for_an_unattached_card() {
-        // Worth distinguishing: this path takes minutes, a slot takes seconds.
-        let mut app = app_with_targeted_card(None, None);
-
-        let _rx = pick_target(&mut app, None);
-
-        let message = app.message.as_ref().map(|(text, _)| text.as_str());
-        assert!(
-            message.is_some_and(|m| m.contains("its own")),
-            "got: {message:?}"
-        );
     }
 
     #[test]
@@ -5143,42 +4797,6 @@ mod tests {
                 MessageKind::Warning
             ))
         );
-    }
-
-    #[test]
-    fn open_session_on_live_session_wins_over_missing_worktree() {
-        let mut app = test_app();
-        app.project_mut().config.worktree_create_cmd = Some("true".to_string());
-        app.project_mut().issues.push(crate::types::Issue {
-            worktree: None,
-            ..test_issue_titled("bork-1", "Work", Column::Todo)
-        });
-
-        let session_name = app.project().issues[0].session_name(&app.project().config.project_name);
-        app.project_mut().live.active_sessions.insert(session_name);
-
-        let ctx = app.action_context();
-        let post = handle_action(&mut app, Action::OpenSession, &ctx, &test_channels());
-
-        assert!(matches!(post, PostAction::OpenTmuxPopup { .. }));
-    }
-
-    #[test]
-    fn start_session_without_worktree_and_no_live_session_warns() {
-        let mut app = test_app();
-        app.project_mut().config.worktree_create_cmd = Some("true".to_string());
-        app.project_mut().issues.push(crate::types::Issue {
-            worktree: None,
-            ..test_issue_titled("bork-1", "Work", Column::Todo)
-        });
-
-        let ctx = app.action_context();
-        let post = handle_action(&mut app, Action::StartSession, &ctx, &test_channels());
-
-        assert!(matches!(post, PostAction::None));
-        assert_eq!(app.busy_count, 0);
-        let (msg, _) = app.message.as_ref().expect("warning should be set");
-        assert!(msg.contains("no worktree attached"));
     }
 
     #[test]
@@ -5676,6 +5294,7 @@ mod tests {
             agent_session_id: agent_session_id.map(str::to_string),
             setup_ran: false,
             replaced_lost_session: lost,
+            session_dir: None,
         }
     }
 
@@ -6073,15 +5692,15 @@ mod tests {
 
     #[test]
     fn delete_confirm_names_a_worktree_that_will_be_stranded() {
-        // `d` leaves the worktree allocated with no card pointing at it, so the
+        // `d` leaves the worktree on disk with no card pointing at it, so the
         // prompt has to say which one and how to release it.
         let mut app = app_with_issues();
-        app.project_mut().issues[0].attach_worktree("wt--pool-slot-a".into());
+        app.project_mut().issues[0].attach_worktree("bork-1-fix".into());
 
         act(&mut app, Action::DeleteIssue);
 
         let message = app.confirm_message.as_deref().expect("confirm open");
-        assert!(message.contains("wt--pool-slot-a"), "got: {message}");
+        assert!(message.contains("bork-1-fix"), "got: {message}");
         assert!(message.contains("release it with X"), "got: {message}");
     }
 
@@ -6807,7 +6426,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_done_column_opens_confirm_with_only_clean_done_cards() {
+    fn clear_done_column_includes_cards_that_still_hold_a_worktree() {
         let mut app = app_with_issues();
         app.project_mut().issues[0].column = Column::Done;
         app.project_mut().issues[1].column = Column::Done;
@@ -6817,14 +6436,108 @@ mod tests {
 
         assert_eq!(app.input_mode, InputMode::Confirm);
         match app.pending_confirm.as_ref().unwrap() {
-            ConfirmAction::ClearDoneColumn { issues, .. } => {
-                assert_eq!(issues.len(), 1);
-                assert_eq!(issues[0].0, "bork-1");
+            ConfirmAction::ClearDoneColumn {
+                issue_ids, force, ..
+            } => {
+                assert_eq!(issue_ids, &["bork-1", "bork-2"]);
+                assert!(!force);
             }
             _ => panic!("expected ClearDoneColumn"),
         }
-        let message = app.confirm_message.as_deref().expect("confirm open");
-        assert!(message.contains("skipped"), "got: {message}");
+        assert_eq!(
+            app.confirm_message.as_deref(),
+            Some("Clear 2 Done cards? (removes 1 worktree) (y/n)")
+        );
+    }
+
+    #[test]
+    fn clearing_a_done_card_with_a_dirty_worktree_offers_to_force_it() {
+        let (root, config) = project_with_dirty_worktree();
+        let project_id = root.path().to_path_buf();
+        let mut issue = Issue::new("bork-1", "Dirty", Column::Done, config.agent_kind);
+        issue.worktree = Some("bork-1-slug".into());
+
+        let result = clear_done_card(&config, &project_id, &issue, false);
+
+        assert!(result.issues_to_delete.is_empty());
+        assert!(result.force_archive_offers.is_empty());
+        assert_eq!(result.force_clear_offers.len(), 1);
+        assert!(root.path().join("bork-1-slug").exists());
+    }
+
+    #[test]
+    fn a_forced_clear_removes_the_worktree_and_deletes_the_card() {
+        let (root, config) = project_with_dirty_worktree();
+        let project_id = root.path().to_path_buf();
+        let mut issue = Issue::new("bork-1", "Dirty", Column::Done, config.agent_kind);
+        issue.worktree = Some("bork-1-slug".into());
+
+        let result = clear_done_card(&config, &project_id, &issue, true);
+
+        assert_eq!(
+            result.issues_to_delete,
+            vec![(project_id, "bork-1".to_string())]
+        );
+        assert!(result.issues_to_archive.is_empty());
+        assert_eq!(result.message, "Cleared bork-1");
+        assert!(!root.path().join("bork-1-slug").exists());
+    }
+
+    #[test]
+    fn a_force_clear_offer_asks_before_discarding_anything() {
+        let mut app = app_with_issues();
+        let project_id = app.project().id();
+
+        queue_force_clear(
+            &mut app,
+            vec![(
+                project_id,
+                "bork-1".into(),
+                ForceRequired::Uncommitted("fatal: dirty".into()),
+            )],
+        );
+        assert!(show_queued_force_archive(&mut app));
+
+        assert_eq!(
+            app.confirm_message.as_deref(),
+            Some("bork-1's worktree has uncommitted changes. Clear anyway and discard them? (y/n)")
+        );
+        match &app.pending_confirm {
+            Some(ConfirmAction::ClearDoneColumn {
+                issue_ids,
+                force: true,
+                ..
+            }) => assert_eq!(issue_ids, &["bork-1"]),
+            _ => panic!("expected a forced ClearDoneColumn"),
+        }
+    }
+
+    #[test]
+    fn queued_archives_are_offered_before_queued_clears() {
+        let mut app = app_with_issues();
+        let project_id = app.project().id();
+        let dirty = |id: &str| {
+            (
+                project_id.clone(),
+                id.to_string(),
+                ForceRequired::Uncommitted("fatal: dirty".into()),
+            )
+        };
+        queue_force_clear(&mut app, vec![dirty("bork-2")]);
+        queue_force_archive(&mut app, vec![dirty("bork-1")]);
+
+        assert!(show_queued_force_archive(&mut app));
+        assert!(matches!(
+            &app.pending_confirm,
+            Some(ConfirmAction::ArchiveIssue { issue_ids, .. }) if issue_ids == &["bork-1"]
+        ));
+
+        app.cancel_confirm();
+        assert!(show_queued_force_archive(&mut app));
+        assert!(matches!(
+            &app.pending_confirm,
+            Some(ConfirmAction::ClearDoneColumn { issue_ids, .. }) if issue_ids == &["bork-2"]
+        ));
     }
 
     #[test]
@@ -6848,9 +6561,8 @@ mod tests {
 
         assert_eq!(app.input_mode, InputMode::Confirm);
         match app.pending_confirm.as_ref().unwrap() {
-            ConfirmAction::ClearDoneColumn { issues, .. } => {
-                let ids: Vec<&str> = issues.iter().map(|(id, _)| id.as_str()).collect();
-                assert_eq!(ids, vec!["bork-2"]);
+            ConfirmAction::ClearDoneColumn { issue_ids, .. } => {
+                assert_eq!(issue_ids, &["bork-2"]);
             }
             _ => panic!("expected ClearDoneColumn"),
         }
@@ -6875,6 +6587,7 @@ mod tests {
             merge_blocker: None,
             merge_queue: None,
             unresolved_threads: 0,
+            requested_reviewers: Vec::new(),
         }
     }
 
@@ -7176,6 +6889,109 @@ mod tests {
     }
 
     #[test]
+    fn a_second_review_while_its_worktree_is_provisioning_waits() {
+        let mut app = app_with_issues();
+        app.project_mut().tuicr_available = true;
+        act(&mut app, Action::OpenReview);
+        act(&mut app, Action::OpenReview);
+        let (msg, _) = app.message.as_ref().unwrap();
+        assert!(
+            msg.starts_with("Still provisioning"),
+            "expected a wait message, got: {msg}"
+        );
+        assert_eq!(app.busy_count, 1);
+    }
+
+    fn review_requested_card(app: &mut App) {
+        app.project_mut().issues.truncate(1);
+        let issue = &mut app.project_mut().issues[0];
+        issue.github_pr_links.push(LinkedGithubPr {
+            number: 7,
+            imported: true,
+            import_source: Some(PrImportSource::ReviewRequested),
+        });
+        issue.prompt = Some("Review this PR: #7".to_string());
+    }
+
+    #[test]
+    fn starting_a_review_before_its_pr_loads_warns_instead_of_launching_in_main() {
+        let mut app = app_with_issues();
+        review_requested_card(&mut app);
+
+        let post = act(&mut app, Action::OpenSession);
+
+        assert!(matches!(post, PostAction::None));
+        assert_eq!(
+            app.message,
+            Some((
+                "The PR's branch hasn't loaded yet, try again in a moment".to_string(),
+                MessageKind::Warning
+            ))
+        );
+        assert!(app.launches_in_flight.is_empty());
+    }
+
+    #[test]
+    fn starting_a_review_provisions_a_worktree_on_the_prs_branch() {
+        let mut app = app_with_issues();
+        review_requested_card(&mut app);
+        app.project_mut()
+            .live
+            .pr_statuses_by_number
+            .insert(7, test_pr_status(7, PrState::Open));
+
+        let post = act(&mut app, Action::OpenSession);
+
+        assert!(matches!(
+            post,
+            PostAction::Launch {
+                open_popup: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Starting a review of bork-1..."
+        );
+        assert_eq!(app.busy_count, 1);
+    }
+
+    #[test]
+    fn a_review_card_that_already_ran_resumes_where_it_was() {
+        let mut issue = test_issue("bork-1", Column::CodeReview);
+        issue.github_pr_links.push(LinkedGithubPr {
+            number: 7,
+            imported: true,
+            import_source: Some(PrImportSource::ReviewRequested),
+        });
+        assert!(is_fresh_review(&issue));
+
+        issue
+            .sessions
+            .insert(issue.agent_kind, "earlier".to_string());
+
+        assert!(!is_fresh_review(&issue));
+    }
+
+    #[test]
+    fn a_stack_review_checks_out_the_top_open_member() {
+        let mut app = stack_test_app(3);
+        app.project_mut().live.github_stacks[0].pull_requests[2].state = PrState::Merged;
+        let mut issue = test_issue("bork-1", Column::CodeReview);
+        issue.github_stack = Some(42);
+        issue.stack_review_import = Some(crate::types::StackReviewImport {
+            stack_number: 42,
+            requested_prs: vec![1],
+            generated_prompt: String::new(),
+        });
+
+        assert_eq!(
+            review_branch(app.project(), &issue),
+            Some("branch-2".to_string())
+        );
+    }
+
+    #[test]
     fn open_review_without_tuicr_does_nothing() {
         let mut app = app_with_issues();
         let post = act(&mut app, Action::OpenReview);
@@ -7264,12 +7080,6 @@ mod tests {
             setup_script: None,
             teardown_script: None,
             session_kill_script: None,
-            worktree_create_cmd: None,
-            worktree_remove_cmd: None,
-            worktree_list_cmd: None,
-            worktree_targets_cmd: None,
-            worktree_target_label: None,
-            worktree_pool_size: None,
             base_branch: "main".to_string(),
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
@@ -7848,6 +7658,7 @@ mod tests {
             unresolved_threads: 0,
             unresolved_threads_by_you: 0,
             updated_at: String::new(),
+            requested_reviewers: Vec::new(),
         };
         app.projects[0]
             .live
