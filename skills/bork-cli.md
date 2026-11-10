@@ -160,20 +160,21 @@ bork mission link bork-1 https://chat.example/t/123 --note "kickoff thread"
 bork mission show bork-1                # scope, members, saved links
 bork mission handoff bork-1             # ask mission control to write a handoff
 bork mission restart bork-1             # fresh session from the plan and links (run from outside its session)
+bork mission notes bork-1 off           # stop notes about member cards (plans/<id>/notes.md and [bork] nudges)
 ```
 
 `plans/<mission-id>/` at the project root holds the mission's durable context: `planning.md` (the mission's plan and status log) and `links.md` (written by `bork mission link`). Inside a mission's own session the mission id is optional for `link` and `show`.
 
 A mission card leads its mission. `bork issue start` run from its session adds the new issue to that mission; `--mission <id>` picks one explicitly.
 
-### Link a Linear project (missions only)
+### Link a Linear project (orchestrators and missions only)
 
 ```bash
 bork integration attach-linear-project bork-1 https://linear.app/acme/project/auth-1a2b3c4d5e6f
 bork integration detach-linear-project bork-1 1a2b3c4d5e6f
 ```
 
-Takes a project URL or slug. Fails on issues that aren't missions.
+Takes a project URL or slug. Fails on issues that aren't orchestrators or missions.
 
 ### Link a GitHub PR
 

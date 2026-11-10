@@ -21,6 +21,7 @@ use crate::attention::Attention;
 use crate::config::{AppConfig, AppState, DEFAULT_REVIEW_PROMPT};
 use crate::external::git::PollClass;
 use crate::external::linear::{LinearIssue, LinearProject};
+use crate::mission_notes::MissionNotes;
 use crate::prune::{PruneAction, PruneCandidate};
 use crate::types::{
     cloud_card_status, AgentKind, AgentStatus, AgentStatusInfo, ChecksStatus, CloudAgent,
@@ -77,11 +78,15 @@ pub enum InputMode {
 /// as unknown and default them all to Keep. `existing` says which worktrees the
 /// poll saw, so stale entries still drop; keying that on branches instead would
 /// evict a worktree on a detached HEAD, which has no branch.
-/// Stable partition: own work keeps its order at the top, review-imported
-/// cards keep theirs below. The board draws the group boundary.
-fn review_cards_last(mut items: Vec<(usize, &Issue)>) -> Vec<(usize, &Issue)> {
-    items.sort_by_key(|(_, issue)| issue.is_review_import());
+/// Stable partition: missions first, then own work, then review-imported
+/// cards, each group in board order. The board draws the review boundary.
+fn column_order(mut items: Vec<(usize, &Issue)>) -> Vec<(usize, &Issue)> {
+    items.sort_by_key(|(_, issue)| column_group(issue));
     items
+}
+
+fn column_group(issue: &Issue) -> (bool, bool) {
+    (issue.kind != IssueKind::Mission, issue.is_review_import())
 }
 
 /// The mission's own card or one of its members: what the board shows while
@@ -90,14 +95,8 @@ fn in_mission_view(issue: &Issue, mission_id: &str) -> bool {
     issue.id.eq_ignore_ascii_case(mission_id) || crate::ops::is_member_of(issue, mission_id)
 }
 
-/// A sidebar mission row's summary.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct MissionProgress {
-    pub members: usize,
-    pub done: usize,
-    /// The mission card or any member needs you.
-    pub needs_you: bool,
-}
+/// How many of a mission's newest notes the notes popup shows.
+const MISSION_NOTES_SHOWN: usize = 50;
 
 pub fn apply_git_poll(live: &mut LiveState, result: crate::external::git::GitPollResult) -> bool {
     let branches = result.branches;
@@ -281,6 +280,8 @@ pub struct Project {
     /// fresh restart only while that same session is still the current one,
     /// so a deleted, re-kinded or elsewhere-restarted mission asks again.
     pub handoffs_requested: HashMap<String, Option<String>>,
+    /// Notes for mission control about its members, see `collect_mission_notes`.
+    pub mission_notes: MissionNotes,
     pub linear_available: bool,
     pub tuicr_available: bool,
     pub github_available: bool,
@@ -335,6 +336,9 @@ impl Project {
             mut issues,
             last_prune_at,
             deleted_issues,
+            // Every state a Project holds came through a load, which ran the
+            // split; `to_state` writes it back as done.
+            missions_split: _,
         } = state;
         let now = unix_now();
         for issue in &mut issues {
@@ -361,6 +365,7 @@ impl Project {
             attention_filter: false,
             worktrees_in_flight: HashSet::new(),
             handoffs_requested: HashMap::new(),
+            mission_notes: MissionNotes::default(),
             linear_available: false,
             tuicr_available: false,
             github_available: false,
@@ -451,6 +456,7 @@ impl Project {
             issues: self.issues.clone(),
             last_prune_at: self.last_prune_at,
             deleted_issues: self.deleted_issues.clone(),
+            missions_split: true,
         };
         // Compile-time coverage guard: forces a build error when `AppState`
         // grows a field, so a new persisted field can't be silently dropped
@@ -459,6 +465,7 @@ impl Project {
             issues: _,
             last_prune_at: _,
             deleted_issues: _,
+            missions_split: _,
         } = &state;
         state
     }
@@ -596,11 +603,11 @@ impl Project {
             })
             .collect();
         let Some(anchor) = self.link_filter.as_deref() else {
-            return review_cards_last(matches);
+            return column_order(matches);
         };
         // Resolve the component once (cached) instead of per-issue, then filter.
         self.with_linked_component(anchor, |component| {
-            review_cards_last(
+            column_order(
                 matches
                     .into_iter()
                     .filter(|(_, issue)| component.contains(&issue.id.to_lowercase()))
@@ -904,6 +911,10 @@ impl Project {
         if target_row >= items.len() {
             return;
         }
+        // Cards move within their group; the column order keeps them there.
+        if column_group(items[row].1) != column_group(items[target_row].1) {
+            return;
+        }
         let (a, b) = (items[row].0, items[target_row].0);
         self.issues.swap(a, b);
         self.selected_row[self.selected_column] = target_row;
@@ -939,6 +950,9 @@ impl Project {
         if issue.column == target {
             return;
         }
+        // Only TUI keys move cards through here; mission control isn't told
+        // about moves the user made.
+        self.mission_notes.user_moved.insert(issue.id.clone());
         let was_done = issue.column == Column::Done;
         let wt = issue.worktree.clone();
 
@@ -1168,10 +1182,8 @@ impl Project {
         let assignments: Vec<(usize, String)> = (0..self.issues.len())
             .filter(|&i| {
                 self.issues[i].worktree.is_none()
-                    && !matches!(
-                        self.issues[i].kind,
-                        IssueKind::Orchestrator | IssueKind::Cloud
-                    )
+                    && !self.issues[i].kind.is_coordinator()
+                    && self.issues[i].kind != IssueKind::Cloud
                     && !self.worktrees_in_flight.contains(&self.issues[i].id)
             })
             .filter_map(|i| self.detect_worktree(&self.issues[i]).map(|wt| (i, wt)))
@@ -1239,7 +1251,7 @@ impl Project {
         if let Some(wt) = self.worktree_for(issue) {
             return Some(wt);
         }
-        if issue.kind == IssueKind::Orchestrator {
+        if issue.kind.is_coordinator() {
             return None;
         }
         let branches = self.live.background_branches.as_ref()?;
@@ -1340,23 +1352,7 @@ impl Project {
     pub fn open_missions(&self) -> impl Iterator<Item = &Issue> {
         self.issues
             .iter()
-            .filter(|issue| issue.kind == IssueKind::Orchestrator && issue.column != Column::Done)
-    }
-
-    pub fn mission_progress(&self, mission_id: &str) -> MissionProgress {
-        let mut progress = MissionProgress::default();
-        for issue in self
-            .issues
-            .iter()
-            .filter(|issue| in_mission_view(issue, mission_id))
-        {
-            progress.needs_you |= self.needs_you(issue);
-            if crate::ops::is_member_of(issue, mission_id) {
-                progress.members += 1;
-                progress.done += usize::from(issue.column == Column::Done);
-            }
-        }
-        progress
+            .filter(|issue| issue.kind == IssueKind::Mission && issue.column != Column::Done)
     }
 
     fn agent_attention(&self, issue: &Issue) -> Option<Attention> {
@@ -2284,6 +2280,23 @@ impl Project {
         result
     }
 
+    /// Move the cursor to the card with `id`, if the board shows it.
+    pub fn select_issue(&mut self, id: &str, query: &str) -> bool {
+        for column in Column::ALL {
+            let rows = self.issues_in_column(column, query);
+            let Some(row) = rows
+                .iter()
+                .position(|(_, issue)| issue.id.eq_ignore_ascii_case(id))
+            else {
+                continue;
+            };
+            self.selected_column = column.index();
+            self.selected_row[column.index()] = row;
+            return true;
+        }
+        false
+    }
+
     pub fn clamp_all_rows(&mut self, query: &str) {
         for col in 0..4 {
             let count = self.column_count(col, query);
@@ -2659,7 +2672,7 @@ fn merge_deleted_issues(
 /// 3-way field merge: for each field, if file diverged from base but memory didn't,
 /// take the file value. If both diverged, memory wins.
 fn crossed_orchestrator_boundary(issue: &Issue, base: &Issue) -> bool {
-    (issue.kind == IssueKind::Orchestrator) != (base.kind == IssueKind::Orchestrator)
+    base.kind_change_resets_session(issue.kind)
 }
 
 fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
@@ -2694,6 +2707,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         // Merged field-wise in merge_cloud_fields().
         cloud: _,
         mission_id: _,
+        mission_notes_off: _,
         // Merged entry-wise, interleaved with the kind/orchestrator logic below.
         sessions: _,
         session_dirs: _,
@@ -2743,6 +2757,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(linked_issues);
     merge_field!(parked_after_pr_close);
     merge_field!(mission_id);
+    merge_field!(mission_notes_off);
 
     merge_cloud_fields(memory, base, file);
 
@@ -2894,7 +2909,12 @@ pub struct App {
     pub picker_tab: ImportSource,
     pub link_picker: Option<LinkPickerState>,
     pub debug_inspector_json: Option<String>,
+    /// Popup title; the inspector also shows a mission's notes.
+    pub debug_inspector_title: String,
     pub debug_inspector_scroll: usize,
+    /// The selected line while the popup shows mission notes, which Enter
+    /// follows to its card.
+    pub debug_inspector_cursor: Option<usize>,
     pub update_available: bool,
     /// Latest backup worker status; only warnings render.
     pub backup: crate::backup::schedule::BackupIndicator,
@@ -2950,7 +2970,9 @@ impl App {
             picker_tab: ImportSource::Linear,
             link_picker: None,
             debug_inspector_json: None,
+            debug_inspector_title: String::new(),
             debug_inspector_scroll: 0,
+            debug_inspector_cursor: None,
             update_available: false,
             backup: Default::default(),
             backup_manual_pending: false,
@@ -3677,14 +3699,22 @@ impl App {
     }
 
     pub fn open_debug_inspector(&mut self, json: String) {
-        self.debug_inspector_json = Some(json);
+        self.open_text_popup("Debug: Issue".into(), json);
+    }
+
+    /// Show `text` in the scrollable inspector popup under `title`.
+    pub fn open_text_popup(&mut self, title: String, text: String) {
+        self.debug_inspector_title = title;
+        self.debug_inspector_json = Some(text);
         self.debug_inspector_scroll = 0;
+        self.debug_inspector_cursor = None;
         self.input_mode = InputMode::DebugInspector;
     }
 
     pub fn close_debug_inspector(&mut self) {
         self.debug_inspector_json = None;
         self.debug_inspector_scroll = 0;
+        self.debug_inspector_cursor = None;
         self.input_mode = InputMode::Normal;
     }
 
@@ -3800,6 +3830,84 @@ impl App {
             .keep_selected_issue(&query, |project| project.link_filter = Some(anchor));
     }
 
+    /// Toggle the board filter to the selected card's mission: the mission
+    /// itself when a mission card is selected, otherwise the one it belongs to.
+    pub fn toggle_mission_filter(&mut self, ctx: &ActionContext) {
+        let query = self.search_query.clone();
+        let mission_id = if self.context_project(ctx).mission_filter.is_some() {
+            None
+        } else {
+            let Some(mission) = self.selected_card_mission(ctx) else {
+                self.set_warning("Card isn't in a mission");
+                return;
+            };
+            Some(mission.id.clone())
+        };
+        let project = self.context_project_mut(ctx);
+        project.mission_filter = mission_id;
+        project.clamp_all_rows(&query);
+    }
+
+    /// Show the newest notes of the filtered mission, or else of the selected
+    /// card's mission, in the scrollable popup.
+    pub fn open_mission_notes(&mut self, ctx: &ActionContext) {
+        let project = self.context_project(ctx);
+        let filtered = project
+            .mission_filter
+            .as_deref()
+            .and_then(|id| project.issues.iter().find(|issue| issue.id == id));
+        let Some(mission) = filtered.or_else(|| self.selected_card_mission(ctx)) else {
+            self.set_warning("Card isn't in a mission");
+            return;
+        };
+        let title = format!("Notes: {}", mission.title);
+        let notes = crate::ops::recent_mission_notes(
+            &project.config.project_root,
+            &mission.id,
+            MISSION_NOTES_SHOWN,
+        );
+        match notes {
+            Ok(notes) if notes.is_empty() => self.open_text_popup(
+                title,
+                "No notes yet. bork adds one when a card in this mission changes.".into(),
+            ),
+            Ok(notes) => {
+                self.open_text_popup(title, notes.join("\n"));
+                self.debug_inspector_cursor = Some(0);
+            }
+            Err(e) => self.set_warning(format!("Couldn't read the mission's notes: {e:#}")),
+        }
+    }
+
+    /// Close the notes popup and move the board cursor to the card the
+    /// selected note is about.
+    pub fn open_card_from_note(&mut self, ctx: &ActionContext) {
+        let line = self.debug_inspector_cursor.and_then(|cursor| {
+            self.debug_inspector_json
+                .as_deref()
+                .and_then(|text| text.lines().nth(cursor))
+        });
+        let Some(card_id) = line.and_then(crate::mission_notes::note_card_id) else {
+            return;
+        };
+        let card_id = card_id.to_string();
+        self.close_debug_inspector();
+        let query = self.search_query.clone();
+        if !self.context_project_mut(ctx).select_issue(&card_id, &query) {
+            self.set_warning(format!("{card_id} isn't on the board"));
+        }
+    }
+
+    /// The selected card's mission: the card itself when it is a mission.
+    fn selected_card_mission(&self, ctx: &ActionContext) -> Option<&Issue> {
+        let project = self.context_project(ctx);
+        let issue = project.selected_issue(&self.search_query)?;
+        if issue.kind == IssueKind::Mission {
+            return Some(issue);
+        }
+        crate::ops::mission_of(&project.issues, issue)
+    }
+
     pub fn toggle_popup_width_mode(&mut self) {
         self.popup_width_mode = self.popup_width_mode.cycle();
         self.set_message(format!("Popup width: {}", self.popup_width_mode.label()));
@@ -3882,11 +3990,11 @@ impl App {
         let issue_ids: Vec<String> = project
             .target_issues(&query)
             .into_iter()
-            .filter(|issue| issue.kind != IssueKind::Orchestrator)
+            .filter(|issue| !issue.kind.is_coordinator())
             .map(|issue| issue.id.clone())
             .collect();
         if issue_ids.is_empty() {
-            self.set_warning("Missions can't join another mission");
+            self.set_warning("Orchestrators and missions can't join a mission");
             return;
         }
         self.link_picker = Some(LinkPickerState {
@@ -4001,6 +4109,7 @@ mod tests {
             review_prompt: None,
             stack_review_prompt: None,
             orchestrator_prompt: None,
+            mission_prompt: None,
             setup_script: None,
             teardown_script: None,
             session_kill_script: None,
@@ -4106,8 +4215,347 @@ mod tests {
             issues,
             last_prune_at: None,
             deleted_issues: Vec::new(),
+            ..Default::default()
         };
         App::new(test_config(), state)
+    }
+
+    /// Mission `bork-1` with member `bork-2` in To Do, mission control's
+    /// status hook reporting Idle, and PRs polled.
+    fn mission_notes_app() -> App {
+        let mission = Issue {
+            kind: IssueKind::Mission,
+            ..test_issue("bork-1", Column::InProgress)
+        };
+        let member = Issue {
+            mission_id: Some("bork-1".into()),
+            ..test_issue("bork-2", Column::Todo)
+        };
+        let mut app = test_app(vec![member, mission]);
+        set_status(&mut app, 1, AgentStatus::Idle);
+        app.project_mut().live.pr_poll_done = true;
+        app
+    }
+
+    fn set_status(app: &mut App, idx: usize, status: AgentStatus) {
+        let session = app.project().issues[idx].session_name("bork");
+        app.project_mut()
+            .live
+            .active_sessions
+            .insert(session.clone());
+        app.project_mut().live.agent_statuses.insert(
+            session,
+            AgentStatusInfo {
+                status,
+                activity: None,
+                updated_at: 0,
+            },
+        );
+    }
+
+    fn written(due: &crate::mission_notes::DueNotes) -> Vec<String> {
+        due.writes
+            .iter()
+            .flat_map(|(_, notes)| notes.iter().map(|note| note.text.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_member_moved_elsewhere_is_written_and_nudged_once() {
+        let mut app = mission_notes_app();
+        let now = std::time::Instant::now();
+        app.project_mut().collect_mission_notes();
+        assert_eq!(
+            app.project_mut().take_due_mission_notes(now),
+            crate::mission_notes::DueNotes::default()
+        );
+
+        app.project_mut().issues[0].column = Column::CodeReview;
+        app.project_mut().collect_mission_notes();
+        let due = app.project_mut().take_due_mission_notes(now);
+
+        assert_eq!(written(&due), vec!["bork-2 moved to Code Review"]);
+        assert_eq!(due.nudges.len(), 1);
+        assert_eq!(due.nudges[0].mission_id, "bork-1");
+        assert_eq!(
+            app.project_mut().take_due_mission_notes(now),
+            crate::mission_notes::DueNotes::default()
+        );
+    }
+
+    #[test]
+    fn moves_by_the_user_or_by_a_busy_mission_control_are_not_noted() {
+        let mut app = mission_notes_app();
+        app.project_mut().collect_mission_notes();
+
+        app.project_mut().move_issue_right("");
+        app.project_mut().collect_mission_notes();
+        set_status(&mut app, 1, AgentStatus::Busy);
+        app.project_mut().issues[0].column = Column::CodeReview;
+        app.project_mut().collect_mission_notes();
+
+        assert_eq!(
+            app.project_mut()
+                .take_due_mission_notes(std::time::Instant::now()),
+            crate::mission_notes::DueNotes::default()
+        );
+    }
+
+    #[test]
+    fn a_member_agent_waiting_on_an_approval_is_noted_once_while_it_flaps() {
+        let mut app = mission_notes_app();
+        app.project_mut().collect_mission_notes();
+
+        for status in [
+            AgentStatus::WaitingPermission,
+            AgentStatus::Busy,
+            AgentStatus::WaitingPermission,
+        ] {
+            set_status(&mut app, 0, status);
+            app.project_mut().collect_mission_notes();
+        }
+        let due = app
+            .project_mut()
+            .take_due_mission_notes(std::time::Instant::now());
+
+        assert_eq!(written(&due), vec!["bork-2: agent waiting on an approval"]);
+    }
+
+    #[test]
+    fn a_member_getting_its_first_pr_is_noted_once() {
+        let mut app = mission_notes_app();
+        app.project_mut().collect_mission_notes();
+
+        app.project_mut().issues[0]
+            .github_pr_links
+            .push(LinkedGithubPr {
+                number: 7,
+                imported: false,
+                import_source: None,
+            });
+        let mut pr = test_pr(7, "feature");
+        pr.review = Some(crate::types::ReviewDecision::ReviewRequired);
+        app.project_mut().live.user_prs = vec![pr.clone()];
+        app.project_mut().collect_mission_notes();
+        app.project_mut().live.user_prs.clear();
+        app.project_mut().collect_mission_notes();
+        app.project_mut().live.user_prs = vec![pr];
+        app.project_mut().collect_mission_notes();
+        let due = app
+            .project_mut()
+            .take_due_mission_notes(std::time::Instant::now());
+
+        assert_eq!(written(&due), vec!["bork-2 (#7): PR opened"]);
+    }
+
+    #[test]
+    fn a_member_agent_going_idle_after_a_long_run_is_noted() {
+        let mut app = mission_notes_app();
+        let long_run = crate::mission_notes::LONG_RUN.as_secs();
+        app.project_mut().collect_mission_notes_at(0);
+
+        set_status(&mut app, 0, AgentStatus::Busy);
+        app.project_mut().collect_mission_notes_at(100);
+        set_status(&mut app, 0, AgentStatus::Idle);
+        app.project_mut()
+            .collect_mission_notes_at(100 + long_run - 1);
+        set_status(&mut app, 0, AgentStatus::Busy);
+        app.project_mut().collect_mission_notes_at(10_000);
+        set_status(&mut app, 0, AgentStatus::WaitingPermission);
+        app.project_mut().collect_mission_notes_at(10_060);
+        set_status(&mut app, 0, AgentStatus::Busy);
+        app.project_mut().collect_mission_notes_at(10_120);
+        set_status(&mut app, 0, AgentStatus::WaitingInput);
+        app.project_mut().collect_mission_notes_at(10_000 + 25 * 60);
+        let due = app
+            .project_mut()
+            .take_due_mission_notes(std::time::Instant::now());
+
+        assert_eq!(
+            written(&due),
+            vec![
+                "bork-2: agent waiting on an approval",
+                "bork-2: agent finished after 25 min",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_member_with_a_pr_is_named_with_its_pr_number() {
+        let mut app = mission_notes_app();
+        app.project_mut().issues[0]
+            .github_pr_links
+            .push(LinkedGithubPr {
+                number: 7,
+                imported: false,
+                import_source: None,
+            });
+        app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
+        app.project_mut().collect_mission_notes();
+
+        app.project_mut().live.user_prs[0].merge_blocker = Some(MergeBlocker::Blocked);
+        app.project_mut().collect_mission_notes();
+        app.project_mut().live.user_prs[0].state = PrState::Merged;
+        app.project_mut().collect_mission_notes();
+        let due = app
+            .project_mut()
+            .take_due_mission_notes(std::time::Instant::now());
+
+        assert_eq!(
+            written(&due),
+            vec![
+                "bork-2 (#7): PR approved and green, but GitHub blocks the merge",
+                "bork-2 (#7): PR merged",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_member_taken_out_or_removed_from_the_board_is_noted() {
+        let mut app = mission_notes_app();
+        let mut second = test_issue("bork-3", Column::Todo);
+        second.mission_id = Some("bork-1".into());
+        app.project_mut().issues.push(second);
+        app.project_mut().collect_mission_notes();
+
+        app.project_mut().issues[0].mission_id = None;
+        app.project_mut()
+            .issues
+            .retain(|issue| issue.id != "bork-3");
+        app.project_mut().collect_mission_notes();
+        let due = app
+            .project_mut()
+            .take_due_mission_notes(std::time::Instant::now());
+
+        let mut notes = written(&due);
+        notes.sort();
+        assert_eq!(
+            notes,
+            vec![
+                "bork-2 left the mission",
+                "bork-3: card removed from the board",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_card_removed_with_an_unmerged_pr_asks_the_writer_how_the_pr_ended() {
+        let mut app = mission_notes_app();
+        app.project_mut().issues[0]
+            .github_pr_links
+            .push(LinkedGithubPr {
+                number: 7,
+                imported: true,
+                import_source: Some(PrImportSource::Authored),
+            });
+        app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
+        app.project_mut().collect_mission_notes();
+
+        app.project_mut().issues.remove(0);
+        app.project_mut().live.user_prs.clear();
+        app.project_mut().collect_mission_notes();
+        let due = app
+            .project_mut()
+            .take_due_mission_notes(std::time::Instant::now());
+
+        let note = &due.writes[0].1[0];
+        assert_eq!(note.pr_to_check, Some(7));
+        assert_eq!(
+            note.resolved(Some(PrState::Merged)),
+            "bork-2 (#7): card removed from the board, PR merged"
+        );
+        assert_eq!(
+            note.resolved(Some(PrState::Open)),
+            "bork-2 (#7): card removed from the board"
+        );
+        assert_eq!(
+            note.resolved(None),
+            "bork-2 (#7): card removed from the board"
+        );
+    }
+
+    #[test]
+    fn the_cards_file_lists_members_and_is_handed_out_only_when_it_changes() {
+        let mut app = mission_notes_app();
+        app.project_mut().issues[0]
+            .github_pr_links
+            .push(LinkedGithubPr {
+                number: 7,
+                imported: false,
+                import_source: None,
+            });
+        let mut pr = test_pr(7, "feature");
+        pr.is_draft = true;
+        app.project_mut().live.user_prs = vec![pr];
+
+        let first = app.project_mut().take_changed_mission_cards();
+        assert_eq!(
+            first,
+            vec![(
+                "bork-1".to_string(),
+                "# Cards in bork-1\n\nWritten by bork whenever a card changes; edits are overwritten.\n\n\
+| Card | Column | PR | Needs | Title |\n| --- | --- | --- | --- | --- |\n\
+| bork-2 | To Do | #7 draft |  | Test issue bork-2 |\n"
+                    .to_string()
+            )]
+        );
+        assert!(app.project_mut().take_changed_mission_cards().is_empty());
+
+        app.project_mut().issues[0].column = Column::CodeReview;
+        let changed = app.project_mut().take_changed_mission_cards();
+        assert!(
+            changed[0].1.contains("| bork-2 | Code Review |"),
+            "{changed:?}"
+        );
+    }
+
+    #[test]
+    fn muting_a_mission_drops_notes_already_queued() {
+        let mut app = mission_notes_app();
+        app.project_mut().collect_mission_notes();
+        app.project_mut().issues[0].column = Column::CodeReview;
+        app.project_mut().collect_mission_notes();
+
+        app.project_mut().issues[1].mission_notes_off = true;
+
+        assert_eq!(
+            app.project_mut()
+                .take_due_mission_notes(std::time::Instant::now()),
+            crate::mission_notes::DueNotes::default()
+        );
+    }
+
+    #[test]
+    fn nudges_wait_for_a_reported_idle_and_the_nudge_interval() {
+        let mut app = mission_notes_app();
+        let start = std::time::Instant::now();
+        app.project_mut().collect_mission_notes();
+        set_status(&mut app, 1, AgentStatus::WaitingInput);
+        app.project_mut().issues[0].column = Column::CodeReview;
+        app.project_mut().collect_mission_notes();
+
+        let due = app.project_mut().take_due_mission_notes(start);
+        assert_eq!(written(&due).len(), 1);
+        assert!(due.nudges.is_empty());
+
+        set_status(&mut app, 1, AgentStatus::Idle);
+        assert_eq!(
+            app.project_mut().take_due_mission_notes(start).nudges.len(),
+            1
+        );
+
+        app.project_mut().issues[0].column = Column::Done;
+        app.project_mut().collect_mission_notes();
+        assert!(app
+            .project_mut()
+            .take_due_mission_notes(start)
+            .nudges
+            .is_empty());
+        let later = start + crate::mission_notes::NUDGE_INTERVAL;
+        assert_eq!(
+            app.project_mut().take_due_mission_notes(later).nudges.len(),
+            1
+        );
     }
 
     fn test_pr(number: u32, branch: &str) -> PrStatus {
@@ -4756,6 +5204,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: vec![issue_linked_to_pr(&format!("{name}-1"), 7, None)],
+            ..Default::default()
         };
         let mut app = App::new(test_config_named(names[0]), state(names[0]));
         for name in &names[1..] {
@@ -7302,11 +7751,13 @@ mod tests {
     }
 
     #[test]
-    fn dialog_kind_space_cycles_three_kinds() {
+    fn dialog_kind_space_cycles_four_kinds() {
         let mut d = opencode_dialog();
         d.focused_field = 0; // Kind field
         d.push_char(' ');
         assert_eq!(d.kind, IssueKind::Orchestrator);
+        d.push_char(' ');
+        assert_eq!(d.kind, IssueKind::Mission);
         d.push_char(' ');
         assert_eq!(d.kind, IssueKind::NonAgentic);
         d.push_char(' ');
@@ -7320,9 +7771,13 @@ mod tests {
         d.push_char('l');
         assert_eq!(d.kind, IssueKind::Orchestrator);
         d.push_char('l');
+        assert_eq!(d.kind, IssueKind::Mission);
+        d.push_char('l');
         assert_eq!(d.kind, IssueKind::NonAgentic);
         d.push_char('l');
         assert_eq!(d.kind, IssueKind::NonAgentic);
+        d.push_char('h');
+        assert_eq!(d.kind, IssueKind::Mission);
         d.push_char('h');
         assert_eq!(d.kind, IssueKind::Orchestrator);
         d.push_char('h');
@@ -7498,6 +7953,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: vec![issue],
+            ..Default::default()
         };
         let app = App::new(test_config(), state);
         assert!(
@@ -7514,6 +7970,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: vec![issue],
+            ..Default::default()
         };
         let app = App::new(test_config(), state);
         assert_eq!(app.project().issues[0].done_at, Some(1000));
@@ -7527,6 +7984,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: vec![issue],
+            ..Default::default()
         };
         let app = App::new(test_config(), state);
         assert_eq!(app.project().issues[0].done_at, None);
@@ -8247,6 +8705,52 @@ mod tests {
             .map(|(_, issue)| issue.id.as_str())
             .collect();
         assert_eq!(ids, vec!["bork-1", "bork-3", "bork-2"]);
+    }
+
+    #[test]
+    fn missions_sort_to_the_top_of_their_column() {
+        let mut review = issue_linked_to_pr("bork-1", 7, Some(PrImportSource::ReviewRequested));
+        review.column = Column::Todo;
+        let own = test_issue("bork-2", Column::Todo);
+        let mission = Issue {
+            kind: IssueKind::Mission,
+            ..test_issue("bork-3", Column::Todo)
+        };
+        let orchestrator = Issue {
+            kind: IssueKind::Orchestrator,
+            ..test_issue("bork-4", Column::Todo)
+        };
+        let app = test_app(vec![review, own, mission, orchestrator]);
+
+        let ids: Vec<&str> = app
+            .project()
+            .issues_in_column(Column::Todo, "")
+            .into_iter()
+            .map(|(_, issue)| issue.id.as_str())
+            .collect();
+
+        assert_eq!(ids, vec!["bork-3", "bork-2", "bork-4", "bork-1"]);
+    }
+
+    #[test]
+    fn a_card_does_not_move_up_past_a_mission() {
+        let mission = Issue {
+            kind: IssueKind::Mission,
+            ..test_issue("bork-1", Column::Todo)
+        };
+        let mut app = test_app(vec![mission, test_issue("bork-2", Column::Todo)]);
+        app.project_mut().selected_row[0] = 1;
+
+        app.project_mut().move_issue_up("");
+
+        let ids: Vec<&str> = app
+            .project()
+            .issues_in_column(Column::Todo, "")
+            .into_iter()
+            .map(|(_, issue)| issue.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["bork-1", "bork-2"]);
+        assert_eq!(app.project().selected_row[0], 1);
     }
 
     #[test]
@@ -9057,6 +9561,7 @@ mod tests {
                     test_issue_titled("alpha-1", "Fix login", Column::Todo),
                     test_issue_titled("alpha-2", "Add feature", Column::Todo),
                 ],
+                ..Default::default()
             },
         );
         app.add_background_project(
@@ -9068,6 +9573,7 @@ mod tests {
                     test_issue_titled("beta-1", "Fix crash", Column::Todo),
                     test_issue_titled("beta-2", "Dark mode", Column::Todo),
                 ],
+                ..Default::default()
             },
         );
         app.enable_sidebar();
@@ -9120,6 +9626,7 @@ mod tests {
                     test_issue_titled("alpha-1", "Fix login", Column::Todo),
                     test_issue_titled("alpha-2", "Add feature", Column::Todo),
                 ],
+                ..Default::default()
             },
         );
         app.add_background_project(
@@ -9131,6 +9638,7 @@ mod tests {
                     test_issue_titled("beta-1", "Fix crash", Column::Todo),
                     test_issue_titled("beta-2", "Dark mode", Column::Todo),
                 ],
+                ..Default::default()
             },
         );
         app.enable_sidebar();
@@ -9163,6 +9671,7 @@ mod tests {
                     test_issue_titled("alpha-1", "Fix login", Column::Todo),
                     test_issue_titled("alpha-2", "Add feature", Column::Todo),
                 ],
+                ..Default::default()
             },
         );
         app.add_background_project(
@@ -9171,6 +9680,7 @@ mod tests {
                 last_prune_at: None,
                 deleted_issues: Vec::new(),
                 issues: vec![test_issue_titled("beta-1", "Fix crash", Column::Todo)],
+                ..Default::default()
             },
         );
         app.enable_sidebar();
@@ -9203,6 +9713,7 @@ mod tests {
                     test_issue_titled("alpha-1", "Fix login", Column::Todo),
                     test_issue_titled("alpha-2", "Add feature", Column::Todo),
                 ],
+                ..Default::default()
             },
         );
         app.add_background_project(
@@ -9211,6 +9722,7 @@ mod tests {
                 last_prune_at: None,
                 deleted_issues: Vec::new(),
                 issues: vec![test_issue_titled("beta-1", "Fix crash", Column::Todo)],
+                ..Default::default()
             },
         );
         app.enable_sidebar();
@@ -9464,6 +9976,7 @@ mod tests {
             review_prompt: None,
             stack_review_prompt: None,
             orchestrator_prompt: None,
+            mission_prompt: None,
             setup_script: None,
             teardown_script: None,
             session_kill_script: None,
@@ -9491,6 +10004,7 @@ mod tests {
                 last_prune_at: None,
                 deleted_issues: Vec::new(),
                 issues: vec![test_issue("alpha-1", Column::Todo)],
+                ..Default::default()
             },
         );
         app.add_background_project(
@@ -9502,6 +10016,7 @@ mod tests {
                     test_issue("beta-1", Column::Todo),
                     test_issue("beta-2", Column::InProgress),
                 ],
+                ..Default::default()
             },
         );
         app.add_background_project(
@@ -9510,6 +10025,7 @@ mod tests {
                 last_prune_at: None,
                 deleted_issues: Vec::new(),
                 issues: vec![test_issue("gamma-1", Column::CodeReview)],
+                ..Default::default()
             },
         );
         app.enable_sidebar();
@@ -10231,6 +10747,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: issues.clone(),
+            ..Default::default()
         };
         let mut project = Project::new(test_config(), state);
         // base_issues is set by new(), but last_state_mtime will be None
@@ -10249,6 +10766,7 @@ mod tests {
             last_prune_at: Some(200),
             deleted_issues: Vec::new(),
             issues: vec![],
+            ..Default::default()
         };
         project.merge_external_state(file_state);
         assert_eq!(project.last_prune_at, Some(200));
@@ -10267,6 +10785,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: vec![test_issue("b", Column::InProgress)],
+            ..Default::default()
         };
         project.merge_external_state(file_state);
 
@@ -10287,6 +10806,7 @@ mod tests {
                 test_issue("a", Column::Todo),
                 test_issue("b", Column::InProgress),
             ],
+            ..Default::default()
         };
         project.merge_external_state(file_state);
 
@@ -10308,6 +10828,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: vec![test_issue("a", Column::Todo)],
+            ..Default::default()
         };
         project.merge_external_state(file_state);
 
@@ -10331,6 +10852,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: vec![file_issue],
+            ..Default::default()
         };
         project.merge_external_state(file_state);
 
@@ -10358,6 +10880,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: vec![test_issue("a", Column::Todo)],
+            ..Default::default()
         };
         project.merge_external_state(file_state);
 
@@ -10391,6 +10914,7 @@ mod tests {
                 test_issue("b", Column::Todo),
                 test_issue("c", Column::Todo),
             ],
+            ..Default::default()
         };
         project.merge_external_state(file_state);
 
@@ -10450,6 +10974,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: vec![test_issue("a", Column::Todo)],
+            ..Default::default()
         };
         project.merge_external_state(file_state);
 
@@ -10478,6 +11003,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: vec![test_issue("new", Column::Todo)],
+            ..Default::default()
         };
         project.merge_external_state(file_state);
 
@@ -10497,6 +11023,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: issues.clone(),
+            ..Default::default()
         };
         project.merge_external_state(file_state);
 
@@ -10516,6 +11043,7 @@ mod tests {
             last_prune_at: None,
             deleted_issues: Vec::new(),
             issues: new_issues.clone(),
+            ..Default::default()
         };
         project.merge_external_state(file_state);
 
@@ -10895,7 +11423,7 @@ mod tests {
     /// `bork-4` is outside it.
     fn mission_board() -> App {
         let mut mission = test_issue("bork-1", Column::InProgress);
-        mission.kind = IssueKind::Orchestrator;
+        mission.kind = IssueKind::Mission;
         let mut done_member = test_issue("bork-2", Column::Done);
         done_member.mission_id = Some("bork-1".into());
         let mut member = test_issue("bork-3", Column::Todo);
@@ -10924,17 +11452,94 @@ mod tests {
     }
 
     #[test]
-    fn mission_progress_counts_members_and_done() {
-        let app = mission_board();
+    fn the_header_names_the_filtered_mission() {
+        let mut app = mission_board();
+        app.set_mission_filter(Some("bork-1".into()));
 
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 1)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::status_bar::render_header(frame, &app, frame.area()))
+            .unwrap();
+        let header: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(header.contains("\u{25c6} Test issue bork-1  "), "{header}");
+    }
+
+    #[test]
+    fn toggle_mission_filter_follows_the_selected_card_and_clears_again() {
+        let mut app = mission_board();
+        let ctx = app.action_context();
+
+        app.toggle_mission_filter(&ctx);
         assert_eq!(
-            app.active_project().mission_progress("bork-1"),
-            MissionProgress {
-                members: 2,
-                done: 1,
-                needs_you: false,
-            }
+            app.active_project().mission_filter.as_deref(),
+            Some("bork-1")
         );
+        app.toggle_mission_filter(&ctx);
+        assert_eq!(app.active_project().mission_filter, None);
+
+        app.project_mut().selected_column = 1;
+        app.toggle_mission_filter(&ctx);
+        assert_eq!(
+            app.active_project().mission_filter.as_deref(),
+            Some("bork-1")
+        );
+    }
+
+    #[test]
+    fn toggle_mission_filter_warns_on_a_card_outside_any_mission() {
+        let mut app = mission_board();
+        app.project_mut().selected_row[0] = 1;
+        let ctx = app.action_context();
+
+        app.toggle_mission_filter(&ctx);
+
+        assert_eq!(app.active_project().mission_filter, None);
+        assert!(app.message.is_some());
+    }
+
+    #[test]
+    fn mission_notes_open_for_the_selected_cards_mission() {
+        let mut app = mission_board();
+        let ctx = app.action_context();
+
+        app.open_mission_notes(&ctx);
+
+        assert_eq!(app.input_mode, InputMode::DebugInspector);
+        assert_eq!(app.debug_inspector_title, "Notes: Test issue bork-1");
+    }
+
+    #[test]
+    fn enter_on_a_note_moves_the_cursor_to_its_card() {
+        let mut app = mission_board();
+        let ctx = app.action_context();
+        app.open_text_popup(
+            "Notes".into(),
+            "[2026-11-12 14:04] bork-1 (#7): PR opened\n[1794328049] bork-9: PR merged".into(),
+        );
+        app.debug_inspector_cursor = Some(0);
+
+        app.open_card_from_note(&ctx);
+
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(
+            app.active_project()
+                .selected_issue("")
+                .map(|issue| issue.id.as_str()),
+            Some("bork-1")
+        );
+
+        app.open_text_popup("Notes".into(), "[1794328049] bork-9: PR merged".into());
+        app.debug_inspector_cursor = Some(0);
+        app.open_card_from_note(&ctx);
+        assert!(app.message.is_some());
     }
 
     #[test]

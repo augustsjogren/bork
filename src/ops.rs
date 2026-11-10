@@ -747,11 +747,11 @@ pub fn unlink_issues(project_root: &Path, a: &str, b: &str) -> anyhow::Result<(S
     Ok((id_a, id_b))
 }
 
-/// The mission `issue` belongs to, when its `mission_id` still names an
-/// orchestrator and `issue` isn't one itself. Ids are kept across kind
+/// The mission `issue` belongs to, when its `mission_id` still names a
+/// Mission and `issue` isn't a coordinator itself. Ids are kept across kind
 /// changes, so turning either side back restores the membership.
 pub fn mission_of<'a>(issues: &'a [Issue], issue: &Issue) -> Option<&'a Issue> {
-    if issue.kind == IssueKind::Orchestrator {
+    if issue.kind.is_coordinator() {
         return None;
     }
     find_mission(issues, issue.mission_id.as_deref()?)
@@ -763,7 +763,7 @@ pub fn is_mission(issues: &[Issue], issue_id: &str) -> bool {
 
 fn find_mission<'a>(issues: &'a [Issue], mission_id: &str) -> Option<&'a Issue> {
     let idx = find_issue_index(issues, mission_id)?;
-    Some(&issues[idx]).filter(|mission| mission.kind == IssueKind::Orchestrator)
+    Some(&issues[idx]).filter(|mission| mission.kind == IssueKind::Mission)
 }
 
 fn require_mission<'a>(issues: &'a [Issue], mission_id: &str) -> anyhow::Result<&'a Issue> {
@@ -779,7 +779,7 @@ fn in_mission(issues: &[Issue], issue: &Issue, mission_id: &str) -> bool {
 /// know `mission_id` is a mission (see `is_mission`); this skips that lookup
 /// so per-frame board filters stay linear.
 pub fn is_member_of(issue: &Issue, mission_id: &str) -> bool {
-    issue.kind != IssueKind::Orchestrator
+    !issue.kind.is_coordinator()
         && issue
             .mission_id
             .as_deref()
@@ -820,8 +820,12 @@ pub fn assign_mission_in(
     for issue_id in issue_ids {
         let idx = find_issue_index(issues, issue_id)
             .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
-        if issues[idx].kind == IssueKind::Orchestrator {
-            anyhow::bail!("{} is itself a mission", issues[idx].id);
+        if issues[idx].kind.is_coordinator() {
+            anyhow::bail!(
+                "{} is itself a {}, so it can't join a mission",
+                issues[idx].id,
+                issues[idx].kind.to_string().to_lowercase()
+            );
         }
         member_indexes.push(idx);
     }
@@ -847,6 +851,22 @@ pub fn leave_mission_in(
         }
     }
     left
+}
+
+/// Turn the TUI's notes about member cards to this mission's mission control
+/// on or off. Returns the mission's id.
+pub fn set_mission_notes(
+    project_root: &Path,
+    mission_id: &str,
+    on: bool,
+) -> anyhow::Result<String> {
+    let mut state = config::load_state(project_root);
+    let mission_id = require_mission(&state.issues, mission_id)?.id.clone();
+    let idx = find_issue_index(&state.issues, &mission_id)
+        .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", mission_id))?;
+    state.issues[idx].mission_notes_off = !on;
+    config::save_state(&state, project_root)?;
+    Ok(mission_id)
 }
 
 pub fn leave_mission(project_root: &Path, issue_id: &str) -> anyhow::Result<Issue> {
@@ -917,36 +937,113 @@ fn mission_context_dir(
     Ok(crate::backup::issue_plan_dir(project_root, mission_id))
 }
 
+/// Append the board's notes about a mission's cards to its `notes.md`, one
+/// list item per note stamped with the local time.
+pub fn append_mission_notes(
+    project_root: &Path,
+    mission_id: &str,
+    notes: &[String],
+) -> anyhow::Result<()> {
+    let dir = mission_context_dir(project_root, mission_id)?;
+    std::fs::create_dir_all(&dir)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(crate::backup::MISSION_NOTES_NAME))?;
+    let now = local_minute(crate::app::unix_now());
+    for note in notes {
+        writeln!(file, "- [{now}] {note}")?;
+    }
+    Ok(())
+}
+
+/// Replace a mission's `cards.md` with the board's current list of its cards.
+pub fn write_mission_cards(
+    project_root: &Path,
+    mission_id: &str,
+    cards: &str,
+) -> anyhow::Result<()> {
+    let dir = mission_context_dir(project_root, mission_id)?;
+    std::fs::create_dir_all(&dir)?;
+    config::atomic_write(
+        &dir.join(crate::backup::MISSION_CARDS_NAME),
+        cards.as_bytes(),
+    )
+}
+
+/// A mission's newest `limit` notes, newest first, without the list marker.
+/// No notes file yet means no notes.
+pub fn recent_mission_notes(
+    project_root: &Path,
+    mission_id: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<String>> {
+    let path =
+        mission_context_dir(project_root, mission_id)?.join(crate::backup::MISSION_NOTES_NAME);
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(text
+        .lines()
+        .rev()
+        .filter_map(|line| line.strip_prefix("- "))
+        .take(limit)
+        .map(str::to_string)
+        .collect())
+}
+
+/// `unix_secs` as `YYYY-MM-DD HH:MM` in the machine's time zone.
+fn local_minute(unix_secs: u64) -> String {
+    let time = unix_secs as libc::time_t;
+    // SAFETY: `tm` is plain data that localtime_r fills; both pointers are valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+        return unix_secs.to_string();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    )
+}
+
 /// Ask a running mission control to write a handoff into its plan, so a
 /// fresh session (`restart_mission`) can take over. Returns its session name.
 pub fn request_mission_handoff(project_root: &Path, mission_id: &str) -> anyhow::Result<String> {
-    use crate::external::tmux;
-
     let state = config::load_state(project_root);
     let config = config::load_config_from(project_root);
     let mission = require_mission(&state.issues, mission_id)?;
     let session_name = mission.session_name(&config.project_name);
-    if !tmux::session_exists(&session_name) {
+    if !crate::external::tmux::session_exists(&session_name) {
         anyhow::bail!("{} has no running session to hand off", mission.id);
     }
 
-    // The text is typed into the pane, so it must reach the agent itself: at
-    // a shell prompt it would run as a command, and in an approval menu its
-    // keys would pick options.
-    let pane = tmux::agent_pane(&session_name);
+    type_into_agent(project_root, &session_name, &handoff_request(&mission.id))?;
+    Ok(session_name)
+}
+
+/// Type one line into the agent pane of `session_name`. The text must reach
+/// the agent itself: at a shell prompt it would run as a command, and in an
+/// approval menu its keys would pick options, so both are refused.
+pub fn type_into_agent(project_root: &Path, session_name: &str, text: &str) -> anyhow::Result<()> {
+    use crate::external::tmux;
+
+    let pane = tmux::agent_pane(session_name);
     match tmux::pane_current_command(&pane) {
         Some(command) if !tmux::is_shell(&command) => {}
-        _ => anyhow::bail!("{}'s agent isn't running in {}", mission.id, session_name),
+        _ => anyhow::bail!("no agent is running in {session_name}"),
     }
-    if agent_waits_for_approval(project_root, &session_name) {
-        anyhow::bail!(
-            "{}'s agent is waiting for an approval; answer it first",
-            mission.id
-        );
+    if agent_waits_for_approval(project_root, session_name) {
+        anyhow::bail!("the agent in {session_name} is waiting for an approval; answer it first");
     }
 
-    tmux::type_line(&pane, &handoff_request(&mission.id))?;
-    Ok(session_name)
+    tmux::type_line(&pane, text)?;
+    Ok(())
 }
 
 fn agent_waits_for_approval(project_root: &Path, session_name: &str) -> bool {
@@ -986,7 +1083,7 @@ pub fn restart_mission(project_root: &Path, mission_id: &str) -> anyhow::Result<
     let mut state = config::load_state(project_root);
     let config = config::load_config_from(project_root);
     let idx = find_issue_index(&state.issues, mission_id)
-        .filter(|&idx| state.issues[idx].kind == IssueKind::Orchestrator)
+        .filter(|&idx| state.issues[idx].kind == IssueKind::Mission)
         .ok_or_else(|| anyhow::anyhow!("{} is not a mission", mission_id))?;
 
     let mission = &mut state.issues[idx];
@@ -1038,10 +1135,12 @@ pub fn show_mission(project_root: &Path, mission_id: &str) -> anyhow::Result<Str
     }
     let _ = writeln!(
         out,
-        "Context:  {} ({}, {})",
+        "Context:  {} ({}, {}, {}, {})",
         context_dir.display(),
         crate::backup::PLAN_NAME,
-        crate::backup::MISSION_LINKS_NAME
+        crate::backup::MISSION_LINKS_NAME,
+        crate::backup::MISSION_NOTES_NAME,
+        crate::backup::MISSION_CARDS_NAME
     );
 
     let members: Vec<&Issue> = state
@@ -1125,7 +1224,7 @@ pub fn show_issue(project_root: &Path, issue_id: &str, json: bool) -> anyhow::Re
     if let Some(mission) = mission_of(&state.issues, issue) {
         let _ = writeln!(out, "Mission:  {} \"{}\"", mission.id, mission.title);
     }
-    if issue.kind == IssueKind::Orchestrator {
+    if issue.kind == IssueKind::Mission {
         let member_ids: Vec<&str> = mission_members(&state.issues, &issue.id)
             .map(|member| member.id.as_str())
             .collect();
@@ -1221,9 +1320,9 @@ pub fn attach_pr(project_root: &Path, issue_id: &str, pr_number: u32) -> anyhow:
 
     let issue = &mut state.issues[idx];
 
-    if issue.kind == IssueKind::Orchestrator {
+    if issue.kind.is_coordinator() {
         anyhow::bail!(
-            "Cannot attach a PR to '{}': missions have no PR links",
+            "Cannot attach a PR to '{}': orchestrator and mission issues have no PR links",
             issue.id
         );
     }
@@ -1281,7 +1380,7 @@ pub fn attach_linear_project(
 
     if !issue.kind.links_linear_projects() {
         anyhow::bail!(
-            "Cannot attach a Linear project to '{}': only missions have project links",
+            "Cannot attach a Linear project to '{}': only orchestrator and mission issues have project links",
             issue.id
         );
     }
@@ -2446,7 +2545,7 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("missions have no PR links"));
+            .contains("orchestrator and mission issues have no PR links"));
 
         let state = config::load_state(root);
         assert!(state.issues[0].github_pr_links.is_empty());
@@ -3067,7 +3166,7 @@ mod tests {
 
     fn mission_with_member() -> Vec<Issue> {
         let mut mission = test_issue("test-1", Column::InProgress);
-        mission.kind = IssueKind::Orchestrator;
+        mission.kind = IssueKind::Mission;
         let mut member = test_issue("test-2", Column::InProgress);
         member.mission_id = Some("test-1".into());
         vec![mission, member]
@@ -3359,7 +3458,7 @@ mod tests {
             root,
             mission_id,
             UpdateOptions {
-                kind: Some(IssueKind::Orchestrator),
+                kind: Some(IssueKind::Mission),
                 ..Default::default()
             },
         )
@@ -3406,7 +3505,7 @@ mod tests {
             root,
             "test-2",
             UpdateOptions {
-                kind: Some(IssueKind::Orchestrator),
+                kind: Some(IssueKind::Mission),
                 ..Default::default()
             },
         )
@@ -3414,8 +3513,27 @@ mod tests {
 
         let error = assign_mission(root, "test-1", &["test-2".into()]).unwrap_err();
 
-        assert_eq!(error.to_string(), "test-2 is itself a mission");
+        assert_eq!(
+            error.to_string(),
+            "test-2 is itself a mission, so it can't join a mission"
+        );
         assert!(mission_member_ids(root, "test-1").is_empty());
+    }
+
+    #[test]
+    fn set_mission_notes_mutes_and_unmutes_a_mission_only() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &["test-2"]);
+
+        let muted = set_mission_notes(root, "TEST-1", false).unwrap();
+        assert_eq!(muted, "test-1");
+        assert!(config::load_state(root).issues[0].mission_notes_off);
+        set_mission_notes(root, "test-1", true).unwrap();
+        assert!(!config::load_state(root).issues[0].mission_notes_off);
+
+        let error = set_mission_notes(root, "test-2", false).unwrap_err();
+        assert_eq!(error.to_string(), "test-2 is not a mission");
     }
 
     #[test]
@@ -3497,6 +3615,45 @@ mod tests {
             fs::read_to_string(path).unwrap(),
             "- https://chat.example/t/1 — kickoff\n- https://docs.example/d\n"
         );
+    }
+
+    #[test]
+    fn recent_mission_notes_are_newest_first_and_capped() {
+        let dir = setup_project();
+        let root = dir.path();
+        assert!(recent_mission_notes(root, "test-1", 2).unwrap().is_empty());
+
+        fs::create_dir_all(root.join("plans/test-1")).unwrap();
+        fs::write(
+            root.join("plans/test-1/notes.md"),
+            "- [a] first\n- [b] second\n- [c] third\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            recent_mission_notes(root, "test-1", 2).unwrap(),
+            vec!["[c] third", "[b] second"]
+        );
+    }
+
+    #[test]
+    fn mission_notes_are_stamped_with_the_local_minute() {
+        let dir = setup_project();
+        let root = dir.path();
+
+        append_mission_notes(root, "test-1", &["test-2 moved to Done".into()]).unwrap();
+
+        let written = fs::read_to_string(root.join("plans/test-1/notes.md")).unwrap();
+        let (stamp, note) = written
+            .strip_prefix("- [")
+            .and_then(|rest| rest.split_once("] "))
+            .unwrap();
+        assert_eq!(note, "test-2 moved to Done\n");
+        let shape: String = stamp
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '9' } else { c })
+            .collect();
+        assert_eq!(shape, "9999-99-99 99:99");
     }
 
     #[test]
