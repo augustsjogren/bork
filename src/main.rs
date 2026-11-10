@@ -617,10 +617,10 @@ Start here (for AI agents):
     --model   agent's default unless set             # e.g. sonnet, opus, haiku
                                                      # (Claude); passed through
                                                      # as --model <value>
-    --kind    agentic (default), todo, orchestrator  # todo: no agent;
-                                                     # orchestrator: plans,
-                                                     # spawns + monitors issues
-                                                     # from the project root
+    --kind    agentic (default), todo, mission       # todo: no agent;
+                                                     # mission: mission control
+                                                     # leads cards from the
+                                                     # project root
 
   Defaults + allowlist live in ~/.config/bork/config.toml
   (default_agent, default_mode, agents = [...], orchestrator_prompt);
@@ -714,6 +714,12 @@ enum Command {
     Issue {
         #[command(subcommand)]
         command: IssueCommand,
+    },
+
+    /// Group issues under a mission (a mission-kind issue that leads them)
+    Mission {
+        #[command(subcommand)]
+        command: MissionCommand,
     },
 
     /// Manage integrations (Linear, GitHub PRs)
@@ -882,8 +888,12 @@ enum IssueCommand {
         linked: Option<String>,
 
         /// List deleted issues that can still be restored
-        #[arg(long, conflicts_with_all = ["column", "linked"])]
+        #[arg(long, conflicts_with_all = ["column", "linked", "mission"])]
         deleted: bool,
+
+        /// Show only members of this mission
+        #[arg(long)]
+        mission: Option<String>,
     },
 
     /// Create a new issue
@@ -914,7 +924,7 @@ enum IssueCommand {
         #[arg(long)]
         prompt: Option<String>,
 
-        /// Issue kind (agentic, todo, orchestrator)
+        /// Issue kind (agentic, todo, mission)
         #[arg(long, value_parser = parse_issue_kind)]
         kind: Option<IssueKind>,
     },
@@ -967,6 +977,11 @@ enum IssueCommand {
         /// Linear ticket to link before the agent starts (e.g. VIL-123)
         #[arg(long)]
         linear: Option<String>,
+
+        /// Mission to add the new issue to. Defaults to the spawning issue
+        /// when a mission runs this from its agent session.
+        #[arg(long)]
+        mission: Option<String>,
     },
 
     /// Update an existing issue
@@ -999,7 +1014,7 @@ enum IssueCommand {
         #[arg(long)]
         prompt: Option<String>,
 
-        /// Change issue kind (agentic, todo, orchestrator)
+        /// Change issue kind (agentic, todo, mission)
         #[arg(long, value_parser = parse_issue_kind)]
         kind: Option<IssueKind>,
 
@@ -1123,7 +1138,7 @@ enum IntegrationCommand {
         pr_number: u32,
     },
 
-    /// Link a Linear project to an orchestrator issue
+    /// Link a Linear project to a mission
     AttachLinearProject {
         /// Issue ID (e.g. bork-1)
         issue_id: String,
@@ -1172,6 +1187,54 @@ enum IntegrationCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum MissionCommand {
+    /// Add issues to a mission
+    Add {
+        /// Mission ID (e.g. bork-1)
+        mission_id: String,
+
+        /// Issue IDs to add (e.g. bork-3 bork-4)
+        #[arg(required = true)]
+        issue_ids: Vec<String>,
+    },
+
+    /// Take an issue out of its mission
+    Remove {
+        /// Issue ID (e.g. bork-3)
+        issue_id: String,
+    },
+
+    /// Save a reference (Slack thread, doc, dashboard) to a mission's links.md
+    Link {
+        /// Optional mission ID (defaults to BORK_ISSUE_ID), then the link
+        #[arg(num_args = 1..=2, value_names = ["MISSION_ID", "URL"], required = true)]
+        args: Vec<String>,
+
+        /// What the link is, on one line
+        #[arg(long)]
+        note: Option<String>,
+    },
+
+    /// Show a mission's scope, members and saved links
+    Show {
+        /// Mission ID (defaults to BORK_ISSUE_ID)
+        mission_id: Option<String>,
+    },
+
+    /// Ask a running mission control to write a handoff into its plan
+    Handoff {
+        /// Mission ID (e.g. bork-1)
+        mission_id: String,
+    },
+
+    /// Replace mission control with a fresh session that starts from its files
+    Restart {
+        /// Mission ID (e.g. bork-1)
+        mission_id: String,
+    },
+}
+
 fn parse_column(s: &str) -> Result<Column, String> {
     match s.to_lowercase().as_str() {
         "todo" | "to-do" | "to_do" => Ok(Column::Todo),
@@ -1208,9 +1271,9 @@ fn parse_issue_kind(s: &str) -> Result<IssueKind, String> {
     match s.to_lowercase().as_str() {
         "agentic" => Ok(IssueKind::Agentic),
         "todo" | "non-agentic" | "nonagentic" => Ok(IssueKind::NonAgentic),
-        "orchestrator" | "orch" | "planner" => Ok(IssueKind::Orchestrator),
+        "mission" | "orchestrator" | "orch" | "planner" => Ok(IssueKind::Orchestrator),
         _ => Err(format!(
-            "Unknown issue kind '{}'. Options: agentic, todo, orchestrator",
+            "Unknown issue kind '{}'. Options: agentic, todo, mission",
             s
         )),
     }
@@ -1242,6 +1305,7 @@ fn main() -> anyhow::Result<()> {
         ),
         Some(Command::Project { command }) => run_project_command(command),
         Some(Command::Issue { command }) => run_issue_command(command),
+        Some(Command::Mission { command }) => run_mission_command(command),
         Some(Command::Integration { command }) => run_integration_command(command),
         Some(Command::Config { command }) => run_config_command(command),
         Some(Command::Cloud { command }) => match command {
@@ -1799,6 +1863,7 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             column,
             linked,
             deleted,
+            mission,
         } => {
             if deleted {
                 purge_expired_deleted(&project_root);
@@ -1811,6 +1876,7 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     column,
                     json,
                     linked,
+                    mission,
                 },
             )?;
             println!("{}", output);
@@ -1852,6 +1918,7 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             project,
             link,
             linear,
+            mission,
         } => {
             let project_root = resolve_start_project_root(project.as_deref())?;
             let report = start_issue(
@@ -1867,6 +1934,7 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     base_branch: base,
                     link,
                     linear,
+                    mission,
                 },
             )?;
             println!("Started {}: \"{}\"", report.issue_id, report.title);
@@ -1875,6 +1943,9 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             }
             if let Some(linked) = report.linked_to {
                 println!("Linked:   {}", linked);
+            }
+            if let Some(mission) = report.mission {
+                println!("Mission:  {}", mission);
             }
             println!("Session:  {}", report.session_name);
             println!("Attach:   tmux attach -t {}", report.session_name);
@@ -2056,6 +2127,9 @@ struct StartIssueOptions {
     link: Option<String>,
     /// Linear ticket identifier to link before launch.
     linear: Option<String>,
+    /// Mission to add the new issue to. Falls back to `BORK_ISSUE_ID` when
+    /// that issue is a mission.
+    mission: Option<String>,
 }
 
 struct StartIssueReport {
@@ -2064,6 +2138,7 @@ struct StartIssueReport {
     worktree_dir: Option<String>,
     session_name: String,
     linked_to: Option<String>,
+    mission: Option<String>,
 }
 
 fn resolve_start_project_root(project: Option<&str>) -> anyhow::Result<PathBuf> {
@@ -2105,6 +2180,11 @@ fn find_project_root_from(path: &Path) -> Option<PathBuf> {
 
 fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<StartIssueReport> {
     let config = config::load_config_from(project_root);
+    if let Some(mission_id) = opts.mission.as_deref() {
+        if !ops::is_mission(&config::load_state(project_root).issues, mission_id) {
+            anyhow::bail!("{} is not a mission", mission_id);
+        }
+    }
     let mut issue = ops::create_issue(
         project_root,
         ops::CreateOptions {
@@ -2146,17 +2226,20 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
     let outcome = external::agent::launch_session(&issue, &config)
         .map_err(|e| anyhow::anyhow!("Failed to launch agent: {e}"))?;
 
-    // Resolve the link target: explicit --link wins, else the spawning agent's
-    // issue from BORK_ISSUE_ID. Only link when the target exists in this same
-    // project (cross-project spawns won't resolve and are skipped).
-    let explicit_link = opts.link.is_some();
-    let link_target = opts
-        .link
-        .or_else(session_issue_id)
-        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case(&issue.id));
-
     // Reload state so we don't clobber concurrent updates that happened during launch
     let mut state = config::load_state(project_root);
+
+    // The spawning agent's issue from BORK_ISSUE_ID takes the new issue as a
+    // member when it leads a mission, and is linked to it otherwise, so the
+    // two always stay tied. Explicit --mission / --link win.
+    let spawner_id =
+        session_issue_id().filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case(&issue.id));
+    let mission_target = opts.mission.or_else(|| {
+        spawner_id
+            .clone()
+            .filter(|id| ops::is_mission(&state.issues, id))
+    });
+
     if let Some(saved) = state.issues.iter_mut().find(|i| i.id == issue.id) {
         if saved.column == Column::Todo {
             saved.column = Column::InProgress;
@@ -2169,7 +2252,35 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
             outcome.setup_ran,
         );
     }
+    let mission = mission_target.and_then(|mission_id| {
+        match ops::assign_mission_in(
+            &mut state.issues,
+            &mission_id,
+            std::slice::from_ref(&issue.id),
+        ) {
+            Ok(mission_id) => Some(mission_id),
+            Err(e) => {
+                eprintln!(
+                    "Warning: failed to add {} to mission {}: {}",
+                    issue.id, mission_id, e
+                );
+                None
+            }
+        }
+    });
     config::save_state(&state, project_root)?;
+
+    // Only link when the target exists in this same project (cross-project
+    // spawns won't resolve and are skipped).
+    let spawner_is_mission = spawner_id
+        .as_deref()
+        .zip(mission.as_deref())
+        .is_some_and(|(spawner, mission)| spawner.eq_ignore_ascii_case(mission));
+    let explicit_link = opts.link.is_some();
+    let link_target = opts
+        .link
+        .or(spawner_id.filter(|_| !spawner_is_mission))
+        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case(&issue.id));
 
     let linked_to = link_target.and_then(|target| {
         let target_exists = state
@@ -2202,6 +2313,61 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         worktree_dir,
         session_name: outcome.session_name,
         linked_to,
+        mission,
+    })
+}
+
+fn run_mission_command(command: MissionCommand) -> anyhow::Result<()> {
+    let project_root = config::find_project_root();
+
+    match command {
+        MissionCommand::Add {
+            mission_id,
+            issue_ids,
+        } => {
+            let mission_id = ops::assign_mission(&project_root, &mission_id, &issue_ids)?;
+            println!("Added {} to mission {}", issue_ids.join(", "), mission_id);
+            Ok(())
+        }
+        MissionCommand::Remove { issue_id } => {
+            let issue = ops::leave_mission(&project_root, &issue_id)?;
+            println!("Removed {} from its mission", issue.id);
+            Ok(())
+        }
+        MissionCommand::Link { args, note } => {
+            let (mission_id, url) = match args.as_slice() {
+                [url] => (session_mission_id()?, url.as_str()),
+                [mission_id, url] => (mission_id.clone(), url.as_str()),
+                _ => anyhow::bail!("expected `[mission-id] <url>`"),
+            };
+            let path = ops::add_mission_link(&project_root, &mission_id, url, note.as_deref())?;
+            println!("Saved link to {}", path.display());
+            Ok(())
+        }
+        MissionCommand::Show { mission_id } => {
+            let mission_id = match mission_id {
+                Some(id) => id,
+                None => session_mission_id()?,
+            };
+            println!("{}", ops::show_mission(&project_root, &mission_id)?);
+            Ok(())
+        }
+        MissionCommand::Handoff { mission_id } => {
+            let session_name = ops::request_mission_handoff(&project_root, &mission_id)?;
+            println!("Asked {session_name} to write a handoff. Restart it with `bork mission restart {mission_id}` once it replies HANDOFF READY.");
+            Ok(())
+        }
+        MissionCommand::Restart { mission_id } => {
+            let session_name = ops::restart_mission(&project_root, &mission_id)?;
+            println!("Restarted mission control in {session_name}");
+            Ok(())
+        }
+    }
+}
+
+fn session_mission_id() -> anyhow::Result<String> {
+    session_issue_id().ok_or_else(|| {
+        anyhow::anyhow!("no mission id given and BORK_ISSUE_ID is not set; pass the mission id")
     })
 }
 
@@ -3955,6 +4121,7 @@ mod tests {
             parse_issue_kind("orchestrator"),
             Ok(IssueKind::Orchestrator)
         );
+        assert_eq!(parse_issue_kind("mission"), Ok(IssueKind::Orchestrator));
         assert_eq!(parse_issue_kind("orch"), Ok(IssueKind::Orchestrator));
         assert_eq!(parse_issue_kind("planner"), Ok(IssueKind::Orchestrator));
         assert_eq!(parse_issue_kind("todo"), Ok(IssueKind::NonAgentic));

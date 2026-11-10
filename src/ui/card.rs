@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use crate::app::{CardSize, Project};
 use crate::types::{
-    AgentStatus, Issue, IssueKind, PrImportSource, PrState, PrStatus, WorktreeStatus,
+    AgentStatus, Column, Issue, IssueKind, PrImportSource, PrState, PrStatus, WorktreeStatus,
 };
 use crate::ui::styles;
 
@@ -44,16 +44,19 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     } else {
         format!(" {} ", ctx.issue.id)
     };
+    // The full mission badge only when the id still fits beside it; narrow
+    // cards get the sidebar's mission glyph so the id isn't truncated.
+    let id_room = |label: &str| (area.width as usize).saturating_sub(Span::raw(label).width() + 3);
     let (type_label, type_style) = match ctx.issue.kind {
-        IssueKind::Orchestrator => ("· orch ", styles::orchestrator_badge_style()),
+        IssueKind::Orchestrator if id_room("· mission ") >= Span::raw(id_text.as_str()).width() => {
+            ("· mission ", styles::orchestrator_badge_style())
+        }
+        IssueKind::Orchestrator => ("· ◆ ", styles::orchestrator_badge_style()),
         IssueKind::NonAgentic => ("· todo ", styles::dim_style()),
         IssueKind::Cloud => ("· cloud ", styles::cloud_badge_style()),
         IssueKind::Agentic => ("", title_style),
     };
-    let id_text = styles::truncate(
-        &id_text,
-        (area.width as usize).saturating_sub(Span::raw(type_label).width() + 3),
-    );
+    let id_text = styles::truncate(&id_text, id_room(type_label));
     let mut title = highlight_spans(&id_text, ctx.search_query, title_style);
     if !type_label.is_empty() {
         title.push(Span::styled(type_label, type_style));
@@ -244,6 +247,20 @@ fn attention_spans(ctx: &CardContext) -> Vec<Span<'static>> {
     ]
 }
 
+/// Room for the glyph and a few readable characters; narrower than this the
+/// chip is dropped rather than shown as a stub.
+const MIN_MISSION_CHIP_WIDTH: usize = 8;
+
+/// The card's open mission, unless the board is already filtered to it. A
+/// mission in Done is left out, as in the sidebar.
+fn mission_title<'a>(ctx: &CardContext<'a>) -> Option<&'a str> {
+    let mission = crate::ops::mission_of(&ctx.project.issues, ctx.issue)?;
+    if mission.column == Column::Done || ctx.project.is_mission_filtered(&mission.id) {
+        return None;
+    }
+    Some(mission.title.as_str())
+}
+
 fn comments_badge(count: u32) -> Option<Span<'static>> {
     if count == 0 {
         return None;
@@ -299,6 +316,16 @@ fn format_bottom_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
             Style::default().fg(Color::Blue),
         ));
         left.push(Span::raw(" "));
+    }
+    let used = left.iter().map(Span::width).sum::<usize>() + comments_width;
+    if let Some(title) = mission_title(ctx) {
+        if left_budget >= used + MIN_MISSION_CHIP_WIDTH {
+            left.push(Span::styled(
+                styles::truncate_to_width(&format!("◆ {title}"), left_budget - used),
+                styles::orchestrator_badge_style(),
+            ));
+            left.push(Span::raw(" "));
+        }
     }
     if let Some(badge) = comments {
         left.push(badge);

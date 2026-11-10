@@ -4,7 +4,7 @@ use std::thread;
 
 use crate::app::{
     ActionContext, App, ConfirmAction, ImportSource, InputMode, LinearPickerContext, MessageKind,
-    Project, ProjectId, ProjectRename,
+    PickerPurpose, Project, ProjectId, ProjectRename,
 };
 use crate::config::AppConfig;
 use crate::external::linear::LinearProject;
@@ -495,6 +495,22 @@ fn spawn_launches(
     issues: Vec<Issue>,
     config: AppConfig,
 ) -> Vec<(String, String)> {
+    spawn_launches_with(
+        app,
+        ch.action_tx,
+        issues,
+        config,
+        agent::LaunchOptions::default(),
+    )
+}
+
+fn spawn_launches_with(
+    app: &mut App,
+    action_tx: &mpsc::Sender<ActionResult>,
+    issues: Vec<Issue>,
+    config: AppConfig,
+    options: agent::LaunchOptions,
+) -> Vec<(String, String)> {
     // Guard against double-launch: tmux::session_exists inside the
     // launch thread is check-then-act, so a second keypress before
     // the first launch completes would race it.
@@ -514,7 +530,7 @@ fn spawn_launches(
         })
         .collect();
 
-    let tx = ch.action_tx.clone();
+    let tx = action_tx.clone();
     thread::spawn(move || {
         for issue in issues {
             let panic_issue_id = issue.id.clone();
@@ -522,7 +538,7 @@ fn spawn_launches(
             // otherwise the in-flight guard for this issue leaks and
             // blocks every future launch attempt until restart.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                launch_and_report(issue, config.clone())
+                launch_and_report_with(issue, config.clone(), options)
             }))
             .unwrap_or_else(|_| ActionResult {
                 message: "Launch failed unexpectedly (internal panic)".to_string(),
@@ -712,6 +728,62 @@ fn handle_normal(
                     project_id: ctx.project_id.clone(),
                 },
             );
+            PostAction::None
+        }
+
+        Action::Mission => {
+            let Some(mission) = app.context_project(ctx).selected_issue(&q).cloned() else {
+                return PostAction::None;
+            };
+            let has_marks = !app.context_project(ctx).marked_issues.is_empty();
+            if has_marks || mission.kind != IssueKind::Orchestrator {
+                app.open_mission_picker(ctx);
+                return PostAction::None;
+            }
+
+            let project = app.context_project_mut(ctx);
+            let current_session = mission.current_session_id().map(str::to_string);
+            if project.handoffs_requested.get(&mission.id) == Some(&current_session) {
+                app.start_confirm(
+                    format!(
+                        "Restart {} with a fresh session that starts from its plan and links? (y/n)",
+                        mission.id
+                    ),
+                    ConfirmAction::RestartMission {
+                        mission_id: mission.id,
+                        project_id: ctx.project_id.clone(),
+                    },
+                );
+                return PostAction::None;
+            }
+
+            project
+                .handoffs_requested
+                .insert(mission.id.clone(), current_session);
+            let project_root = project.config.project_root.clone();
+            let tx = ch.action_tx.clone();
+            app.begin_busy();
+            thread::spawn(move || {
+                let (message, message_kind) =
+                    match crate::ops::request_mission_handoff(&project_root, &mission.id) {
+                        Ok(_) => (
+                            format!(
+                                "Asked {} for a handoff; press M again to restart it once it replies HANDOFF READY",
+                                mission.id
+                            ),
+                            MessageKind::Info,
+                        ),
+                        Err(e) => (
+                            format!("Handoff request failed: {e:#}; press M again to restart anyway"),
+                            MessageKind::Warning,
+                        ),
+                    };
+                let _ = tx.send(ActionResult {
+                    message,
+                    message_kind,
+                    ..Default::default()
+                });
+            });
             PostAction::None
         }
 
@@ -1681,6 +1753,7 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext) {
             p.issues[idx].agent_mode = dialog.agent_mode;
             p.issues[idx].model = dialog.model.clone();
             let _ = p.issues[idx].set_kind(dialog.kind);
+            p.clear_stale_filters();
 
             apply_linear_fields(&mut p.issues[idx], &dialog);
             apply_linear_project_fields(&mut p.issues[idx], &dialog);
@@ -1901,7 +1974,19 @@ fn handle_link_picker(app: &mut App, action: Action, ctx: &ActionContext) {
         Action::LinkPickerUp => app.link_picker_move_up(),
         Action::LinkPickerChar(c) => app.link_picker_push_char(c),
         Action::LinkPickerBackspace => app.link_picker_delete_char(),
-        Action::LinkPickerSelect => toggle_selected_link(app, ctx),
+        Action::LinkPickerSelect => {
+            let purpose = app
+                .link_picker
+                .as_ref()
+                .map(|picker| picker.purpose.clone());
+            match purpose {
+                Some(PickerPurpose::Mission { issue_ids }) => {
+                    toggle_selected_mission(app, ctx, &issue_ids)
+                }
+                Some(PickerPurpose::Link) => toggle_selected_link(app, ctx),
+                None => {}
+            }
+        }
         _ => {}
     }
 }
@@ -1942,6 +2027,46 @@ fn toggle_selected_link(app: &mut App, ctx: &ActionContext) {
         }
     }
     project.mark_dirty();
+}
+
+/// Take `issue_ids` out of the highlighted mission when they are all already
+/// in it (its row is ticked), otherwise put them all in it, then close the
+/// picker and drop the marks.
+fn toggle_selected_mission(app: &mut App, ctx: &ActionContext, issue_ids: &[String]) {
+    let Some(picker) = &app.link_picker else {
+        return;
+    };
+    let candidates = app.link_picker_candidates();
+    let Some((mission_id, _, all_members)) = candidates.get(picker.selected).cloned() else {
+        return;
+    };
+    app.close_link_picker();
+
+    let query = app.search_query.clone();
+    let project = app.context_project_mut(ctx);
+    let message = if all_members {
+        let left = crate::ops::leave_mission_in(&mut project.issues, &mission_id, issue_ids);
+        format!("Took {} out of mission {mission_id}", cards_label(&left))
+    } else {
+        let assigned = crate::ops::assign_mission_in(&mut project.issues, &mission_id, issue_ids);
+        if let Err(e) = assigned {
+            app.set_error(format!("{e:#}"));
+            return;
+        }
+        format!("Added {} to mission {mission_id}", cards_label(issue_ids))
+    };
+    project.clear_marks();
+    project.mark_dirty();
+    project.clamp_all_rows(&query);
+    app.set_message(message);
+}
+
+/// One card by id, several by count, so a long marked set stays one line.
+fn cards_label(ids: &[String]) -> String {
+    match ids {
+        [id] => id.clone(),
+        _ => count_of(ids.len(), "card"),
+    }
 }
 
 fn attach_linear_to_dialog(app: &mut App, _ctx: &ActionContext) {
@@ -2085,7 +2210,7 @@ fn import_linear_project(app: &mut App, ctx: &ActionContext) {
         app,
         &proj_id,
         issue,
-        format!("Imported {} as an orchestrator", linear_project.name),
+        format!("Imported {} as a mission", linear_project.name),
     );
 }
 
@@ -2560,53 +2685,56 @@ fn format_prune_result(outcome: &crate::prune::PruneOutcome, verb: &str) -> (Str
 fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
     match action {
         Action::ToggleSidebar => {
-            if let Some(ref mut sidebar) = app.sidebar {
-                sidebar.focused = false;
-                sidebar.visible = false;
-                app.input_mode = InputMode::Normal;
-            }
+            close_sidebar(app);
             PostAction::None
         }
         Action::SidebarSelect => {
+            if let Some(mission_id) = app.sidebar_selected_mission_id() {
+                let already_filtered = app.active_project().is_mission_filtered(&mission_id);
+                app.set_mission_filter((!already_filtered).then_some(mission_id));
+                close_sidebar(app);
+                return PostAction::None;
+            }
+            let Some(proj_id) = app.sidebar_selected_id() else {
+                return PostAction::None;
+            };
             if let Some(ref mut sidebar) = app.sidebar {
-                let proj_id = app.projects[sidebar.selected].id();
                 sidebar.swimlanes = vec![proj_id.clone()];
-                sidebar.focused = false;
-                sidebar.visible = false;
-                app.input_mode = InputMode::Normal;
-                app.focused_swimlane = 0;
-
-                if proj_id != app.focused_project {
-                    return PostAction::SwitchProject { id: proj_id };
-                }
+            }
+            close_sidebar(app);
+            app.focused_swimlane = 0;
+            if proj_id != app.focused_project {
+                return PostAction::SwitchProject { id: proj_id };
             }
             PostAction::None
         }
         Action::SidebarDown => {
+            let row_count = app.sidebar_row_count();
             if let Some(ref mut sidebar) = app.sidebar {
-                if !app.projects.is_empty() {
-                    sidebar.selected = (sidebar.selected + 1) % app.projects.len();
+                if row_count > 0 {
+                    sidebar.selected = (sidebar.selected.min(row_count - 1) + 1) % row_count;
                 }
             }
             PostAction::None
         }
         Action::SidebarUp => {
+            let row_count = app.sidebar_row_count();
             if let Some(ref mut sidebar) = app.sidebar {
-                if !app.projects.is_empty() {
-                    if sidebar.selected == 0 {
-                        sidebar.selected = app.projects.len() - 1;
-                    } else {
-                        sidebar.selected -= 1;
-                    }
+                if row_count > 0 {
+                    sidebar.selected = match sidebar.selected {
+                        0 => row_count - 1,
+                        selected => selected.min(row_count) - 1,
+                    };
                 }
             }
             PostAction::None
         }
         Action::SidebarToggleSwimlane => {
             let lane_count = app.visible_swimlane_count();
+            let Some(proj_id) = app.sidebar_selected_id() else {
+                return PostAction::None;
+            };
             if let Some(ref mut sidebar) = app.sidebar {
-                let idx = sidebar.selected;
-                let proj_id = app.projects[idx].id();
                 if let Some(pos) = sidebar.swimlanes.iter().position(|id| *id == proj_id) {
                     if sidebar.swimlanes.len() > 1 {
                         sidebar.swimlanes.remove(pos);
@@ -2670,6 +2798,14 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
             PostAction::None
         }
         _ => PostAction::None,
+    }
+}
+
+fn close_sidebar(app: &mut App) {
+    if let Some(ref mut sidebar) = app.sidebar {
+        sidebar.focused = false;
+        sidebar.visible = false;
+        app.input_mode = InputMode::Normal;
     }
 }
 
@@ -2810,6 +2946,10 @@ fn handle_confirm(
                         unregister_sidebar_project(app, project_id)
                     }
                     ConfirmAction::CloseWindow => app.close_window_requested = true,
+                    ConfirmAction::RestartMission {
+                        mission_id,
+                        project_id,
+                    } => restart_mission_in_app(app, action_tx, &project_id, &mission_id),
                     ConfirmAction::ForcePrune {
                         project_id,
                         targets,
@@ -3296,13 +3436,7 @@ pub fn delete_issue_from_app(
         crate::app::unix_now(),
     );
     let removed = &entry.issue;
-    if project
-        .link_filter
-        .as_deref()
-        .is_some_and(|anchor| anchor.eq_ignore_ascii_case(&removed.id))
-    {
-        project.link_filter = None;
-    }
+    project.clear_stale_filters();
     project.marked_issues.remove(&removed.id.to_lowercase());
     project.clamp_all_rows(&query);
     project.mark_dirty();
@@ -3431,15 +3565,54 @@ fn provision_and_launch_review(
         worktree_attached = Some((project_id, issue.id.clone(), created.worktree_dir));
     }
 
-    let options = agent::LaunchOptions { skip_setup: true };
+    let options = agent::LaunchOptions {
+        skip_setup: true,
+        ..Default::default()
+    };
     ActionResult {
         worktree_attached,
         ..launch_and_report_with(issue, config, options)
     }
 }
 
-fn launch_and_report(issue: Issue, config: AppConfig) -> ActionResult {
-    launch_and_report_with(issue, config, agent::LaunchOptions::default())
+/// Forget mission control's conversation in memory, then relaunch it through
+/// the normal launch path with `replace_running`, which kills the old
+/// session on the launch thread. Forgetting first means any launch that
+/// races this one starts fresh too instead of resuming the old conversation.
+fn restart_mission_in_app(
+    app: &mut App,
+    action_tx: &mpsc::Sender<ActionResult>,
+    project_id: &ProjectId,
+    mission_id: &str,
+) {
+    if app.launches_in_flight.contains(mission_id) {
+        app.set_warning("A launch for this mission is already in progress; try again once it's up");
+        return;
+    }
+    let Some(project) = app.find_project_mut(project_id) else {
+        app.set_warning("Project no longer available");
+        return;
+    };
+    project.handoffs_requested.remove(mission_id);
+    let Some(mission) = project
+        .issues
+        .iter_mut()
+        .find(|issue| issue.id.eq_ignore_ascii_case(mission_id))
+    else {
+        app.set_warning(format!("{mission_id} is no longer on the board"));
+        return;
+    };
+    mission.forget_session(mission.agent_kind);
+    let fresh = mission.clone();
+    project.mark_dirty();
+    let config = project.config.clone();
+
+    let options = agent::LaunchOptions {
+        replace_running: true,
+        ..Default::default()
+    };
+    spawn_launches_with(app, action_tx, vec![fresh], config, options);
+    app.set_message("Restarting mission control with a fresh session...");
 }
 
 fn launch_and_report_with(
@@ -4223,6 +4396,96 @@ mod tests {
         );
     }
 
+    /// A board with mission `bork-1` "Roadmap" and its member `bork-2`, which
+    /// also carries a Linear ticket.
+    fn member_card_app() -> (App, Issue) {
+        let mut app = test_app();
+        let mission = Issue {
+            kind: IssueKind::Orchestrator,
+            title: "Roadmap".into(),
+            ..test_issue("bork-1", Column::InProgress)
+        };
+        let member = Issue {
+            mission_id: Some("bork-1".into()),
+            linear_links: vec![LinkedLinear {
+                id: "id".into(),
+                identifier: "ENG-4140".into(),
+                url: String::new(),
+                imported: false,
+            }],
+            ..test_issue("bork-2", Column::Todo)
+        };
+        app.project_mut().issues = vec![mission, member.clone()];
+        (app, member)
+    }
+
+    #[test]
+    fn a_member_card_names_its_mission_in_the_footer() {
+        let (app, member) = member_card_app();
+
+        let rows = card_rows(&app, &member, 44, crate::app::CardSize::Full);
+
+        let footer = &rows[rows.len() - 2];
+        assert!(footer.contains("◈ ENG-4140 ◆ Roadmap"), "{footer}");
+    }
+
+    #[test]
+    fn the_mission_chip_hides_while_the_board_shows_only_that_mission() {
+        let (mut app, member) = member_card_app();
+        app.set_mission_filter(Some("bork-1".into()));
+
+        let rows = card_rows(&app, &member, 44, crate::app::CardSize::Full);
+
+        assert!(
+            !rows[rows.len() - 2].contains('◆'),
+            "{}",
+            rows[rows.len() - 2]
+        );
+    }
+
+    #[test]
+    fn a_narrow_member_card_drops_the_mission_chip_before_the_linear_id() {
+        let (app, member) = member_card_app();
+
+        let too_narrow = card_rows(&app, &member, 24, crate::app::CardSize::Full);
+        let just_enough = card_rows(&app, &member, 25, crate::app::CardSize::Full);
+
+        let footer = &too_narrow[too_narrow.len() - 2];
+        assert!(footer.contains("◈ ENG-4140"), "{footer}");
+        assert!(!footer.contains('◆'), "{footer}");
+        let footer = &just_enough[just_enough.len() - 2];
+        assert!(footer.contains("◈ ENG-4140 ◆ Roa..."), "{footer}");
+    }
+
+    #[test]
+    fn a_member_of_a_done_mission_shows_no_mission_chip() {
+        let (mut app, member) = member_card_app();
+        app.project_mut().issues[0].column = Column::Done;
+
+        let rows = card_rows(&app, &member, 44, crate::app::CardSize::Full);
+
+        assert!(
+            !rows[rows.len() - 2].contains('◆'),
+            "{}",
+            rows[rows.len() - 2]
+        );
+    }
+
+    #[test]
+    fn a_narrow_mission_card_keeps_its_id_with_the_short_badge() {
+        let app = stack_test_app(2);
+        let issue = Issue {
+            kind: IssueKind::Orchestrator,
+            ..test_issue("bork-12", Column::Todo)
+        };
+
+        let narrow = card_rows(&app, &issue, 20, crate::app::CardSize::Full);
+        let wide = card_rows(&app, &issue, 40, crate::app::CardSize::Full);
+
+        assert!(narrow[0].contains(" bork-12 · ◆ "), "{}", narrow[0]);
+        assert!(wide[0].contains(" bork-12 · mission "), "{}", wide[0]);
+    }
+
     #[test]
     fn card_footer_keeps_links_left_without_shortcut_hints_in_both_layouts() {
         let app = stack_test_app(2);
@@ -4251,7 +4514,7 @@ mod tests {
                     assert!(!footer.contains("s expand"), "{footer}");
                     assert!(!rows[2].contains('∞'));
                     let kind_label = match kind {
-                        IssueKind::Orchestrator => "orch",
+                        IssueKind::Orchestrator => "mission",
                         IssueKind::NonAgentic => "todo",
                         IssueKind::Agentic => "",
                         IssueKind::Cloud => "cloud",
@@ -5446,6 +5709,202 @@ mod tests {
         let ctx = app.action_context();
         let ch = test_channels();
         handle_action(app, action, &ctx, &ch)
+    }
+
+    #[test]
+    fn mission_key_on_a_card_without_any_missions_warns() {
+        let mut app = app_with_issues();
+
+        act(&mut app, Action::Mission);
+
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(
+            app.message.as_ref().map(|(text, _)| text.as_str()),
+            Some("No missions yet: create a card with kind Mission first")
+        );
+    }
+
+    /// `app_with_issues` with `bork-3` as a mission; the cursor is on `bork-1`.
+    fn app_with_mission_bork_3() -> App {
+        let mut app = app_with_issues();
+        app.project_mut().issues[2].kind = IssueKind::Orchestrator;
+        app
+    }
+
+    #[test]
+    fn mission_key_puts_a_card_in_the_picked_mission_and_again_takes_it_out() {
+        let mut app = app_with_mission_bork_3();
+
+        act(&mut app, Action::Mission);
+        assert_eq!(app.input_mode, InputMode::LinkPicker);
+        act(&mut app, Action::LinkPickerSelect);
+
+        assert_eq!(
+            app.project().issues[0].mission_id.as_deref(),
+            Some("bork-3")
+        );
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        act(&mut app, Action::Mission);
+        act(&mut app, Action::LinkPickerSelect);
+
+        assert_eq!(app.project().issues[0].mission_id, None);
+    }
+
+    #[test]
+    fn mission_key_with_marks_moves_every_marked_card_but_missions() {
+        let mut app = app_with_mission_bork_3();
+        for id in ["bork-1", "bork-2", "bork-3"] {
+            app.project_mut().marked_issues.insert(id.to_string());
+        }
+
+        act(&mut app, Action::Mission);
+
+        assert_eq!(
+            app.link_picker
+                .as_ref()
+                .map(|picker| picker.purpose.clone()),
+            Some(PickerPurpose::Mission {
+                issue_ids: vec!["bork-1".to_string(), "bork-2".to_string()],
+            })
+        );
+        act(&mut app, Action::LinkPickerSelect);
+
+        assert_eq!(
+            mission_ids(&app),
+            vec![Some("bork-3"), Some("bork-3"), None]
+        );
+        assert!(app.project().marked_issues.is_empty());
+        assert_eq!(
+            app.message.as_ref().map(|(text, _)| text.as_str()),
+            Some("Added 2 cards to mission bork-3")
+        );
+    }
+
+    fn mission_ids(app: &App) -> Vec<Option<&str>> {
+        app.project()
+            .issues
+            .iter()
+            .map(|issue| issue.mission_id.as_deref())
+            .collect()
+    }
+
+    fn mark(app: &mut App, ids: &[&str]) {
+        for id in ids {
+            app.project_mut().marked_issues.insert(id.to_string());
+        }
+    }
+
+    #[test]
+    fn a_marked_set_only_partly_in_the_mission_joins_it_then_leaves_together() {
+        let mut app = app_with_mission_bork_3();
+        app.project_mut().issues[1].mission_id = Some("bork-3".into());
+
+        mark(&mut app, &["bork-1", "bork-2"]);
+        act(&mut app, Action::Mission);
+        act(&mut app, Action::LinkPickerSelect);
+        assert_eq!(
+            mission_ids(&app),
+            vec![Some("bork-3"), Some("bork-3"), None]
+        );
+
+        mark(&mut app, &["bork-1", "bork-2"]);
+        act(&mut app, Action::Mission);
+        act(&mut app, Action::LinkPickerSelect);
+        assert_eq!(mission_ids(&app), vec![None, None, None]);
+        assert_eq!(
+            app.message.as_ref().map(|(text, _)| text.as_str()),
+            Some("Took 2 cards out of mission bork-3")
+        );
+    }
+
+    #[test]
+    fn picking_another_mission_moves_the_card_there() {
+        let mut app = app_with_mission_bork_3();
+        app.project_mut().issues[1].kind = IssueKind::Orchestrator;
+        app.project_mut().issues[0].mission_id = Some("bork-2".into());
+
+        act(&mut app, Action::Mission);
+        act(&mut app, Action::LinkPickerDown);
+        act(&mut app, Action::LinkPickerSelect);
+
+        assert_eq!(
+            app.project().issues[0].mission_id.as_deref(),
+            Some("bork-3")
+        );
+        assert_eq!(
+            app.message.as_ref().map(|(text, _)| text.as_str()),
+            Some("Added bork-1 to mission bork-3")
+        );
+    }
+
+    fn app_with_mission_session(session_id: &str) -> App {
+        let mut app = app_with_issues();
+        let mission = &mut app.project_mut().issues[0];
+        mission.kind = IssueKind::Orchestrator;
+        mission.record_session(mission.agent_kind, session_id.to_string(), None);
+        app
+    }
+
+    #[test]
+    fn second_mission_handoff_press_offers_the_fresh_restart() {
+        let mut app = app_with_mission_session("s-1");
+        app.project_mut()
+            .handoffs_requested
+            .insert("bork-1".to_string(), Some("s-1".to_string()));
+
+        act(&mut app, Action::Mission);
+
+        assert_eq!(app.input_mode, InputMode::Confirm);
+        assert!(matches!(
+            app.take_confirm_action(),
+            Some(ConfirmAction::RestartMission { mission_id, .. }) if mission_id == "bork-1"
+        ));
+    }
+
+    #[test]
+    fn a_handoff_asked_of_an_earlier_session_asks_again() {
+        let mut app = app_with_mission_session("s-2");
+        app.project_mut()
+            .handoffs_requested
+            .insert("bork-1".to_string(), Some("s-1".to_string()));
+
+        act(&mut app, Action::Mission);
+
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(
+            app.project().handoffs_requested.get("bork-1"),
+            Some(&Some("s-2".to_string()))
+        );
+    }
+
+    #[test]
+    fn restarting_a_mission_forgets_its_conversation_and_relaunches() {
+        let mut app = app_with_mission_session("s-1");
+        app.project_mut()
+            .handoffs_requested
+            .insert("bork-1".to_string(), Some("s-1".to_string()));
+        let project_id = app.active_project_id();
+        let (tx, _rx) = mpsc::channel();
+
+        restart_mission_in_app(&mut app, &tx, &project_id, "bork-1");
+
+        let mission = &app.project().issues[0];
+        assert_eq!(mission.current_session_id(), None);
+        assert!(app.project().handoffs_requested.is_empty());
+        assert!(app.launches_in_flight.contains("bork-1"));
+    }
+
+    #[test]
+    fn restarting_a_mission_waits_for_an_in_flight_launch() {
+        let mut app = app_with_mission_session("s-1");
+        app.launches_in_flight.insert("bork-1".to_string());
+        let project_id = app.active_project_id();
+        let (tx, _rx) = mpsc::channel();
+
+        restart_mission_in_app(&mut app, &tx, &project_id, "bork-1");
+
+        assert_eq!(app.project().issues[0].current_session_id(), Some("s-1"));
     }
 
     #[test]
@@ -7213,6 +7672,141 @@ mod tests {
             app.sidebar.as_ref().unwrap().swimlanes,
             vec![app.projects[1].id()]
         );
+    }
+
+    /// `test_multi_app` with a mission `alpha-2` (member `alpha-1`) on the
+    /// focused board, so the sidebar has 3 project rows then 1 mission row.
+    fn test_multi_app_with_mission() -> App {
+        let mut app = test_multi_app();
+        let mut mission = test_issue("alpha-2", Column::InProgress);
+        mission.kind = IssueKind::Orchestrator;
+        let project = app.active_project_mut();
+        project.issues[0].mission_id = Some("alpha-2".into());
+        project.issues.push(mission);
+        app.sidebar.as_mut().unwrap().focused = true;
+        app.input_mode = InputMode::Sidebar;
+        app
+    }
+
+    #[test]
+    fn sidebar_navigation_runs_through_missions() {
+        let mut app = test_multi_app_with_mission();
+        app.sidebar.as_mut().unwrap().selected = 2;
+
+        handle_sidebar(&mut app, Action::SidebarDown);
+        assert_eq!(
+            app.sidebar_selected_mission_id().as_deref(),
+            Some("alpha-2")
+        );
+
+        handle_sidebar(&mut app, Action::SidebarDown);
+        assert_eq!(app.sidebar.as_ref().unwrap().selected, 0);
+
+        handle_sidebar(&mut app, Action::SidebarUp);
+        assert_eq!(
+            app.sidebar_selected_mission_id().as_deref(),
+            Some("alpha-2")
+        );
+    }
+
+    #[test]
+    fn sidebar_select_on_a_mission_toggles_its_filter() {
+        let mut app = test_multi_app_with_mission();
+        app.sidebar.as_mut().unwrap().selected = 3;
+
+        let post = handle_sidebar(&mut app, Action::SidebarSelect);
+
+        assert!(matches!(post, PostAction::None));
+        assert_eq!(
+            app.active_project().mission_filter.as_deref(),
+            Some("alpha-2")
+        );
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        handle_sidebar(&mut app, Action::SidebarSelect);
+        assert_eq!(app.active_project().mission_filter, None);
+    }
+
+    #[test]
+    fn sidebar_lists_missions_under_projects() {
+        let mut app = test_multi_app_with_mission();
+        app.set_mission_filter(Some("alpha-2".into()));
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+            crate::ui::sidebar::SIDEBAR_WIDTH,
+            8,
+        ))
+        .unwrap();
+
+        terminal
+            .draw(|frame| crate::ui::sidebar::render_sidebar(frame, &app, frame.area()))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        assert!(rows[5].contains("Missions"));
+        assert!(rows[6].contains('◆'));
+        assert!(rows[6].ends_with("0/1│"));
+    }
+
+    #[test]
+    fn deleting_the_filtered_mission_clears_the_filter() {
+        let mut app = test_multi_app_with_mission();
+        app.set_mission_filter(Some("alpha-2".into()));
+        let project_id = app.active_project_id();
+
+        assert!(delete_issue_from_app(&mut app, &project_id, "alpha-2").is_some());
+
+        assert_eq!(app.active_project().mission_filter, None);
+        let visible = app.active_project().issues_in_column(Column::Todo, "");
+        assert_eq!(visible.len(), 1);
+    }
+
+    #[test]
+    fn a_selected_mission_row_survives_a_project_leaving_the_list() {
+        let mut app = test_multi_app_with_mission();
+        app.sidebar.as_mut().unwrap().selected = 3;
+        let gamma_id = app.projects[2].id();
+
+        app.remove_projects(&[gamma_id]);
+
+        assert_eq!(app.sidebar.as_ref().unwrap().selected, 2);
+        assert_eq!(
+            app.sidebar_selected_mission_id().as_deref(),
+            Some("alpha-2")
+        );
+    }
+
+    #[test]
+    fn sidebar_down_from_a_vanished_row_wraps_to_the_top() {
+        let mut app = test_multi_app_with_mission();
+        app.sidebar.as_mut().unwrap().selected = 3;
+        app.active_project_mut().issues[1].column = Column::Done;
+
+        handle_sidebar(&mut app, Action::SidebarDown);
+
+        assert_eq!(app.sidebar.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn project_only_sidebar_actions_ignore_mission_rows() {
+        let mut app = test_multi_app_with_mission();
+        app.sidebar.as_mut().unwrap().selected = 3;
+        let order_before: Vec<ProjectId> = app.projects.iter().map(|p| p.id()).collect();
+        let lanes_before = app.sidebar.as_ref().unwrap().swimlanes.clone();
+
+        handle_sidebar(&mut app, Action::SidebarToggleSwimlane);
+        handle_sidebar(&mut app, Action::SidebarMoveUp);
+
+        let order_after: Vec<ProjectId> = app.projects.iter().map(|p| p.id()).collect();
+        assert_eq!(order_after, order_before);
+        assert_eq!(app.sidebar.as_ref().unwrap().swimlanes, lanes_before);
+        assert_eq!(app.sidebar.as_ref().unwrap().selected, 3);
     }
 
     #[test]

@@ -33,6 +33,7 @@ const PROJECTS_SECTION: Section = Section {
         ("Shift+J / K", "Move project (sidebar)"),
         ("Shift+R", "Rename project (sidebar)"),
         ("Shift+D", "Remove from list (sidebar)"),
+        ("Enter", "Open project / filter to mission (sidebar)"),
         ("Tab / S-Tab", "Switch swimlane focus"),
     ],
 };
@@ -64,6 +65,7 @@ const SECTIONS: &[Section] = &[
             ("Shift+Enter", "Start session (or all marked)"),
             ("t", "Terminal"),
             ("x", "Kill session"),
+            ("M", "Put card in a mission / hand off a mission"),
         ],
     },
     Section {
