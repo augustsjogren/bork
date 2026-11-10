@@ -84,6 +84,21 @@ fn review_cards_last(mut items: Vec<(usize, &Issue)>) -> Vec<(usize, &Issue)> {
     items
 }
 
+/// The mission's own card or one of its members: what the board shows while
+/// `mission_filter` names `mission_id`.
+fn in_mission_view(issue: &Issue, mission_id: &str) -> bool {
+    issue.id.eq_ignore_ascii_case(mission_id) || crate::ops::is_member_of(issue, mission_id)
+}
+
+/// A sidebar mission row's summary.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MissionProgress {
+    pub members: usize,
+    pub done: usize,
+    /// The mission card or any member needs you.
+    pub needs_you: bool,
+}
+
 pub fn apply_git_poll(live: &mut LiveState, result: crate::external::git::GitPollResult) -> bool {
     let branches = result.branches;
     let existing = result.existing;
@@ -246,12 +261,20 @@ pub struct Project {
     /// contains this issue id (the anchor itself plus everything reachable
     /// through `linked_issues`). Cleared with the same key or Esc.
     pub link_filter: Option<String>,
+    /// When set, the board shows only this mission and its members. Picked
+    /// from the sidebar's Missions section, cleared with Esc.
+    pub mission_filter: Option<String>,
     /// Show only cards that need their owner (see `attention_for`).
     pub attention_filter: bool,
     /// Cards whose worktree is still being created. `git worktree list`
     /// reports a new worktree before its checkout finishes, so auto-assign
     /// leaves these alone until the creating thread reports back.
     pub worktrees_in_flight: HashSet<String>,
+    /// Missions whose mission control was asked for a handoff (`M`), keyed by
+    /// mission id, holding the session id asked. The next `M` offers the
+    /// fresh restart only while that same session is still the current one,
+    /// so a deleted, re-kinded or elsewhere-restarted mission asks again.
+    pub handoffs_requested: HashMap<String, Option<String>>,
     pub linear_available: bool,
     pub tuicr_available: bool,
     pub github_available: bool,
@@ -319,8 +342,10 @@ impl Project {
             selected_row: [0; 4],
             marked_issues: HashSet::new(),
             link_filter: None,
+            mission_filter: None,
             attention_filter: false,
             worktrees_in_flight: HashSet::new(),
+            handoffs_requested: HashMap::new(),
             linear_available: false,
             tuicr_available: false,
             github_available: false,
@@ -453,7 +478,7 @@ impl Project {
             self.base_issues = file_issues;
             self.deleted_issues = file_deleted.clone();
             self.base_deleted_issues = file_deleted;
-            self.clear_stale_link_filter();
+            self.clear_stale_filters();
             self.clear_stale_marks();
             self.clamp_all_rows("");
             return;
@@ -504,23 +529,31 @@ impl Project {
         );
         self.base_issues = file_issues;
         self.base_deleted_issues = file_deleted;
-        self.clear_stale_link_filter();
+        self.clear_stale_filters();
         self.clear_stale_marks();
         self.clamp_all_rows("");
     }
 
-    /// Drop the link filter when its anchor issue no longer exists (e.g. it was
-    /// deleted via the CLI while the filter was active), so the board doesn't
-    /// get stuck showing nothing.
-    fn clear_stale_link_filter(&mut self) {
-        let stale = self.link_filter.as_deref().is_some_and(|anchor| {
+    /// Drop the link filter when its anchor issue no longer exists, and the
+    /// mission filter when its issue is no longer a mission (e.g. deleted via
+    /// the CLI while the filter was active), so the board doesn't get stuck
+    /// showing nothing. Call it after any local delete or kind change too.
+    pub fn clear_stale_filters(&mut self) {
+        let stale_link = self.link_filter.as_deref().is_some_and(|anchor| {
             !self
                 .issues
                 .iter()
                 .any(|i| i.id.eq_ignore_ascii_case(anchor))
         });
-        if stale {
+        if stale_link {
             self.link_filter = None;
+        }
+        let stale_mission = self
+            .mission_filter
+            .as_deref()
+            .is_some_and(|mission_id| !crate::ops::is_mission(&self.issues, mission_id));
+        if stale_mission {
+            self.mission_filter = None;
         }
     }
 
@@ -539,6 +572,11 @@ impl Project {
                 issue.column == column && (query.is_empty() || self.issue_matches(issue, &query))
             })
             .filter(|(_, issue)| !self.attention_filter || self.needs_you(issue))
+            .filter(|(_, issue)| {
+                self.mission_filter
+                    .as_deref()
+                    .is_none_or(|mission_id| in_mission_view(issue, mission_id))
+            })
             .collect();
         let Some(anchor) = self.link_filter.as_deref() else {
             return review_cards_last(matches);
@@ -1173,6 +1211,36 @@ impl Project {
             .count()
     }
 
+    pub fn is_mission_filtered(&self, mission_id: &str) -> bool {
+        self.mission_filter
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(mission_id))
+    }
+
+    /// Missions shown in the sidebar: orchestrators not yet in Done, in board
+    /// order.
+    pub fn open_missions(&self) -> impl Iterator<Item = &Issue> {
+        self.issues
+            .iter()
+            .filter(|issue| issue.kind == IssueKind::Orchestrator && issue.column != Column::Done)
+    }
+
+    pub fn mission_progress(&self, mission_id: &str) -> MissionProgress {
+        let mut progress = MissionProgress::default();
+        for issue in self
+            .issues
+            .iter()
+            .filter(|issue| in_mission_view(issue, mission_id))
+        {
+            progress.needs_you |= self.needs_you(issue);
+            if crate::ops::is_member_of(issue, mission_id) {
+                progress.members += 1;
+                progress.done += usize::from(issue.column == Column::Done);
+            }
+        }
+        progress
+    }
+
     fn agent_attention(&self, issue: &Issue) -> Option<Attention> {
         match self.resolved_agent_status(issue) {
             AgentStatus::WaitingPermission
@@ -1418,7 +1486,7 @@ impl Project {
             .collect();
         if !removable.is_empty() {
             self.issues.retain(|issue| !removable.contains(&issue.id));
-            self.clear_stale_link_filter();
+            self.clear_stale_filters();
             self.clamp_all_rows("");
         }
         removable.len()
@@ -2198,6 +2266,17 @@ pub struct LinkPickerState {
     pub anchor_id: String,
     pub search: String,
     pub selected: usize,
+    pub purpose: PickerPurpose,
+}
+
+/// What the link picker's Enter does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerPurpose {
+    /// Toggle a symmetric link between the anchor and the candidate.
+    Link,
+    /// Put `issue_ids` (the selected card, or every marked one) into the
+    /// picked mission, or take them out when they are all already in it.
+    Mission { issue_ids: Vec<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -2303,6 +2382,11 @@ pub enum ConfirmAction {
     ForcePrune {
         project_id: ProjectId,
         targets: Vec<crate::prune::PruneTarget>,
+    },
+    /// Replace a mission's mission control with a fresh session.
+    RestartMission {
+        mission_id: String,
+        project_id: ProjectId,
     },
     /// Unregister the project. Its files stay on disk.
     RemoveProject { project_id: ProjectId },
@@ -2443,6 +2527,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         parked_after_pr_close: _,
         // Merged field-wise in merge_cloud_fields().
         cloud: _,
+        mission_id: _,
         // Merged entry-wise, interleaved with the kind/orchestrator logic below.
         sessions: _,
         session_dirs: _,
@@ -2491,6 +2576,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(stack_review_import);
     merge_field!(linked_issues);
     merge_field!(parked_after_pr_close);
+    merge_field!(mission_id);
 
     merge_cloud_fields(memory, base, file);
 
@@ -2754,6 +2840,7 @@ impl App {
             .map(|entry| crate::global_config::normalize_path(&entry.path))
             .collect();
         let selected_id = self.sidebar_selected_id();
+        let selected_mission_id = self.sidebar_selected_mission_id();
 
         let mut ranked: Vec<(usize, Project)> = std::mem::take(&mut self.projects)
             .into_iter()
@@ -2769,6 +2856,9 @@ impl App {
         if let Some(id) = selected_id {
             self.select_sidebar_project(&id);
         }
+        if let Some(id) = selected_mission_id {
+            self.select_sidebar_mission(&id);
+        }
     }
 
     pub fn project_display_name(&self, id: &ProjectId) -> String {
@@ -2777,9 +2867,35 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// The selected sidebar row's project, when the selection is in the
+    /// Projects section.
     pub fn sidebar_selected_id(&self) -> Option<ProjectId> {
         let sidebar = self.sidebar.as_ref()?;
         self.projects.get(sidebar.selected).map(|p| p.id())
+    }
+
+    /// Sidebar rows run through every project, then the active project's
+    /// open missions.
+    pub fn sidebar_row_count(&self) -> usize {
+        self.projects.len() + self.active_project().open_missions().count()
+    }
+
+    /// The selected sidebar row's mission, when the selection is in the
+    /// Missions section.
+    pub fn sidebar_selected_mission_id(&self) -> Option<String> {
+        let selected = self.sidebar.as_ref()?.selected;
+        let mission_row = selected.checked_sub(self.projects.len())?;
+        self.active_project()
+            .open_missions()
+            .nth(mission_row)
+            .map(|mission| mission.id.clone())
+    }
+
+    pub fn set_mission_filter(&mut self, mission_id: Option<String>) {
+        let query = self.search_query.clone();
+        let project = self.active_project_mut();
+        project.mission_filter = mission_id;
+        project.clamp_all_rows(&query);
     }
 
     fn select_sidebar_project(&mut self, id: &ProjectId) {
@@ -2789,10 +2905,24 @@ impl App {
         }
     }
 
+    fn select_sidebar_mission(&mut self, mission_id: &str) {
+        let row = self
+            .active_project()
+            .open_missions()
+            .position(|mission| mission.id.eq_ignore_ascii_case(mission_id))
+            .map(|position| self.projects.len() + position);
+        if let (Some(sidebar), Some(row)) = (self.sidebar.as_mut(), row) {
+            sidebar.selected = row;
+        }
+    }
+
     /// Swaps the selected sidebar project with its neighbour and returns the
-    /// new order, or `None` at the edge of the list.
+    /// new order, or `None` at the edge of the list or on a mission row.
     pub fn move_sidebar_project(&mut self, up: bool) -> Option<Vec<ProjectId>> {
         let selected = self.sidebar.as_ref()?.selected;
+        if selected >= self.projects.len() {
+            return None;
+        }
         let target = if up {
             selected.checked_sub(1)?
         } else {
@@ -2818,6 +2948,7 @@ impl App {
         let active_id = self.active_project_id();
         let old_selected = self.sidebar.as_ref().map_or(0, |sidebar| sidebar.selected);
         let selected_id = self.sidebar_selected_id();
+        let selected_mission_id = self.sidebar_selected_mission_id();
 
         self.projects.retain(|p| !to_remove.contains(&p.id()));
 
@@ -2837,6 +2968,9 @@ impl App {
             .iter()
             .position(|id| *id == active_id)
             .unwrap_or(0);
+        if let Some(id) = selected_mission_id {
+            self.select_sidebar_mission(&id);
+        }
     }
 
     pub fn find_project(&self, id: &ProjectId) -> Option<&Project> {
@@ -3459,6 +3593,10 @@ impl App {
             self.clear_link_filter(ctx);
             return;
         }
+        if self.active_project().mission_filter.is_some() {
+            self.set_mission_filter(None);
+            return;
+        }
         if self.attention_filter_active() {
             self.set_attention_filter(false);
             return;
@@ -3556,6 +3694,39 @@ impl App {
             anchor_id,
             search: String::new(),
             selected: 0,
+            purpose: PickerPurpose::Link,
+        });
+        self.input_mode = InputMode::LinkPicker;
+    }
+
+    /// Open the picker on the active project's open missions, for the
+    /// selected card or every marked one. Missions themselves can't join a
+    /// mission, so they are left out of the targets.
+    pub fn open_mission_picker(&mut self, ctx: &ActionContext) {
+        let query = self.search_query.clone();
+        let project = self.context_project(ctx);
+        let Some(anchor) = project.selected_issue(&query) else {
+            return;
+        };
+        if project.open_missions().next().is_none() {
+            self.set_warning("No missions yet: create a card with kind Mission first");
+            return;
+        }
+        let issue_ids: Vec<String> = project
+            .target_issues(&query)
+            .into_iter()
+            .filter(|issue| issue.kind != IssueKind::Orchestrator)
+            .map(|issue| issue.id.clone())
+            .collect();
+        if issue_ids.is_empty() {
+            self.set_warning("Missions can't join another mission");
+            return;
+        }
+        self.link_picker = Some(LinkPickerState {
+            anchor_id: anchor.id.clone(),
+            search: String::new(),
+            selected: 0,
+            purpose: PickerPurpose::Mission { issue_ids },
         });
         self.input_mode = InputMode::LinkPicker;
     }
@@ -3565,8 +3736,9 @@ impl App {
         self.input_mode = InputMode::Normal;
     }
 
-    /// Candidate issues for the link picker: every other issue in the anchor's
-    /// project, filtered by the picker search (matches id or title).
+    /// Candidates for the picker, filtered by its search (matches id or
+    /// title), each with whether the anchor already has it: every other issue
+    /// in the anchor's project for links, the open missions for missions.
     pub fn link_picker_candidates(&self) -> Vec<(String, String, bool)> {
         let Some(picker) = &self.link_picker else {
             return Vec::new();
@@ -3577,15 +3749,36 @@ impl App {
             .iter()
             .find(|i| i.id.eq_ignore_ascii_case(&picker.anchor_id));
         let query = picker.search.to_lowercase();
+        let matches_query = |i: &&Issue| {
+            query.is_empty()
+                || i.id.to_lowercase().contains(&query)
+                || i.title.to_lowercase().contains(&query)
+        };
+
+        if let PickerPurpose::Mission { issue_ids } = &picker.purpose {
+            let targets: Vec<&Issue> = project
+                .issues
+                .iter()
+                .filter(|issue| issue_ids.contains(&issue.id))
+                .collect();
+            return project
+                .open_missions()
+                .filter(matches_query)
+                .map(|mission| {
+                    let all_members = !targets.is_empty()
+                        && targets
+                            .iter()
+                            .all(|target| crate::ops::is_member_of(target, &mission.id));
+                    (mission.id.clone(), mission.title.clone(), all_members)
+                })
+                .collect();
+        }
+
         project
             .issues
             .iter()
             .filter(|i| !i.id.eq_ignore_ascii_case(&picker.anchor_id))
-            .filter(|i| {
-                query.is_empty()
-                    || i.id.to_lowercase().contains(&query)
-                    || i.title.to_lowercase().contains(&query)
-            })
+            .filter(matches_query)
             .map(|i| {
                 let linked = anchor.is_some_and(|a| a.is_linked_to(&i.id));
                 (i.id.clone(), i.title.clone(), linked)
@@ -10284,6 +10477,76 @@ mod tests {
         });
 
         assert!(app.active_project().link_filter.is_none());
+    }
+
+    /// `bork-1` leads a mission with members `bork-2` (Done) and `bork-3`;
+    /// `bork-4` is outside it.
+    fn mission_board() -> App {
+        let mut mission = test_issue("bork-1", Column::InProgress);
+        mission.kind = IssueKind::Orchestrator;
+        let mut done_member = test_issue("bork-2", Column::Done);
+        done_member.mission_id = Some("bork-1".into());
+        let mut member = test_issue("bork-3", Column::Todo);
+        member.mission_id = Some("bork-1".into());
+        test_app(vec![
+            mission,
+            done_member,
+            member,
+            test_issue("bork-4", Column::Todo),
+        ])
+    }
+
+    #[test]
+    fn mission_filter_shows_the_mission_and_its_members() {
+        let mut app = mission_board();
+
+        app.set_mission_filter(Some("bork-1".into()));
+
+        let project = app.active_project();
+        let visible: Vec<&str> = Column::ALL
+            .iter()
+            .flat_map(|column| project.issues_in_column(*column, ""))
+            .map(|(_, issue)| issue.id.as_str())
+            .collect();
+        assert_eq!(visible, vec!["bork-3", "bork-1", "bork-2"]);
+    }
+
+    #[test]
+    fn mission_progress_counts_members_and_done() {
+        let app = mission_board();
+
+        assert_eq!(
+            app.active_project().mission_progress("bork-1"),
+            MissionProgress {
+                members: 2,
+                done: 1,
+                needs_you: false,
+            }
+        );
+    }
+
+    #[test]
+    fn esc_clears_the_mission_filter() {
+        let mut app = mission_board();
+        app.set_mission_filter(Some("bork-1".into()));
+        let ctx = app.action_context();
+
+        app.clear_search(&ctx);
+
+        assert_eq!(app.active_project().mission_filter, None);
+    }
+
+    #[test]
+    fn external_merge_clears_a_mission_filter_whose_mission_is_gone() {
+        let mut app = mission_board();
+        app.set_mission_filter(Some("bork-1".into()));
+
+        app.active_project_mut().merge_external_state(AppState {
+            issues: vec![test_issue("bork-3", Column::Todo)],
+            ..Default::default()
+        });
+
+        assert_eq!(app.active_project().mission_filter, None);
     }
 
     #[test]

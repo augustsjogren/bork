@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -88,6 +89,8 @@ pub struct ListOptions {
     /// When set, restrict output to the connected component of links that
     /// contains this issue id (the anchor plus everything reachable via links).
     pub linked: Option<String>,
+    /// When set, restrict output to the members of this mission.
+    pub mission: Option<String>,
 }
 
 /// Connected component of the link graph containing `anchor` (BFS over
@@ -120,6 +123,9 @@ pub fn list_issues(project_root: &Path, opts: &ListOptions) -> anyhow::Result<St
         .linked
         .as_deref()
         .map(|anchor| linked_component(&state.issues, anchor));
+    if let Some(mission_id) = opts.mission.as_deref() {
+        require_mission(&state.issues, mission_id)?;
+    }
 
     let issues: Vec<&Issue> = state
         .issues
@@ -129,6 +135,11 @@ pub fn list_issues(project_root: &Path, opts: &ListOptions) -> anyhow::Result<St
             component
                 .as_ref()
                 .is_none_or(|c| c.contains(&i.id.to_lowercase()))
+        })
+        .filter(|i| {
+            opts.mission
+                .as_deref()
+                .is_none_or(|mission_id| in_mission(&state.issues, i, mission_id))
         })
         .collect();
 
@@ -546,8 +557,10 @@ pub fn delete_issue(project_root: &Path, issue_id: &str) -> anyhow::Result<Issue
 
 /// Move `issues[idx]` to the deleted list and strip its id from the other
 /// issues' links. The deleted entry keeps the issue's own `linked_issues`, so
-/// [`restore_deleted`] can put both sides back. Its saved plans stay until the
-/// entry is purged.
+/// [`restore_deleted`] can put both sides back. Members keep a deleted
+/// mission's id, which [`mission_of`] ignores until a restore brings the
+/// mission back; purging clears it. Its saved plans stay until the entry is
+/// purged.
 pub fn soft_delete(
     issues: &mut Vec<Issue>,
     deleted: &mut Vec<DeletedIssue>,
@@ -555,7 +568,11 @@ pub fn soft_delete(
     now: u64,
 ) -> DeletedIssue {
     let issue = issues.remove(idx);
-    remove_link_references(issues, &issue.id);
+    for other in issues.iter_mut() {
+        other
+            .linked_issues
+            .retain(|l| !l.eq_ignore_ascii_case(&issue.id));
+    }
     deleted.retain(|entry| !entry.issue.id.eq_ignore_ascii_case(&issue.id));
     let entry = DeletedIssue {
         issue,
@@ -640,8 +657,8 @@ pub enum PurgeTarget<'a> {
     Expired,
 }
 
-/// Permanently remove deleted issues and their saved plans. Returns the
-/// purged entries.
+/// Permanently remove deleted issues and their saved plans, and release the
+/// members of a purged mission. Returns the purged entries.
 pub fn purge_deleted(
     project_root: &Path,
     target: PurgeTarget<'_>,
@@ -661,6 +678,11 @@ pub fn purge_deleted(
     if purged.is_empty() {
         return Ok(purged);
     }
+    for entry in &purged {
+        if find_issue_index(&state.issues, &entry.issue.id).is_none() {
+            remove_link_references(&mut state.issues, &entry.issue.id);
+        }
+    }
     config::save_state(&state, project_root)?;
     remove_purged_plans(project_root, &state.issues, &purged)?;
     Ok(purged)
@@ -679,7 +701,7 @@ pub fn remove_purged_plans(
         if find_issue_index(issues, id).is_some() {
             continue;
         }
-        if let Err(e) = crate::issue_plan::remove_saved_plans(project_root, id) {
+        if let Err(e) = crate::issue_plan::remove_saved_plans(project_root, id, entry.issue.kind) {
             failed.push(format!("{id}: {e:#}"));
         }
     }
@@ -689,13 +711,20 @@ pub fn remove_purged_plans(
     Ok(())
 }
 
-/// Drop `removed_id` from every issue's `linked_issues`, keeping links symmetric
-/// after an issue is deleted or archived.
+/// Drop `removed_id` from every issue's `linked_issues` and `mission_id`,
+/// keeping links symmetric after an issue is deleted or archived.
 pub fn remove_link_references(issues: &mut [Issue], removed_id: &str) {
     for issue in issues.iter_mut() {
         issue
             .linked_issues
             .retain(|l| !l.eq_ignore_ascii_case(removed_id));
+        if issue
+            .mission_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(removed_id))
+        {
+            issue.mission_id = None;
+        }
     }
 }
 
@@ -754,6 +783,327 @@ pub fn unlink_issues(project_root: &Path, a: &str, b: &str) -> anyhow::Result<(S
     Ok((id_a, id_b))
 }
 
+/// The mission `issue` belongs to, when its `mission_id` still names an
+/// orchestrator and `issue` isn't one itself. Ids are kept across kind
+/// changes, so turning either side back restores the membership.
+pub fn mission_of<'a>(issues: &'a [Issue], issue: &Issue) -> Option<&'a Issue> {
+    if issue.kind == IssueKind::Orchestrator {
+        return None;
+    }
+    find_mission(issues, issue.mission_id.as_deref()?)
+}
+
+pub fn is_mission(issues: &[Issue], issue_id: &str) -> bool {
+    find_mission(issues, issue_id).is_some()
+}
+
+fn find_mission<'a>(issues: &'a [Issue], mission_id: &str) -> Option<&'a Issue> {
+    let idx = find_issue_index(issues, mission_id)?;
+    Some(&issues[idx]).filter(|mission| mission.kind == IssueKind::Orchestrator)
+}
+
+fn require_mission<'a>(issues: &'a [Issue], mission_id: &str) -> anyhow::Result<&'a Issue> {
+    find_mission(issues, mission_id)
+        .ok_or_else(|| anyhow::anyhow!("{} is not a mission", mission_id))
+}
+
+fn in_mission(issues: &[Issue], issue: &Issue, mission_id: &str) -> bool {
+    is_mission(issues, mission_id) && is_member_of(issue, mission_id)
+}
+
+/// Whether `issue` names `mission_id` as its mission. Callers must already
+/// know `mission_id` is a mission (see `is_mission`); this skips that lookup
+/// so per-frame board filters stay linear.
+pub fn is_member_of(issue: &Issue, mission_id: &str) -> bool {
+    issue.kind != IssueKind::Orchestrator
+        && issue
+            .mission_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(mission_id))
+}
+
+fn mission_members<'a>(
+    issues: &'a [Issue],
+    mission_id: &'a str,
+) -> impl Iterator<Item = &'a Issue> {
+    issues
+        .iter()
+        .filter(move |issue| in_mission(issues, issue, mission_id))
+}
+
+/// Put `issue_ids` under the mission `mission_id`. Validates every id before
+/// changing any, so a bad id leaves the board untouched. Returns the
+/// mission's canonical id.
+pub fn assign_mission(
+    project_root: &Path,
+    mission_id: &str,
+    issue_ids: &[String],
+) -> anyhow::Result<String> {
+    let mut state = config::load_state(project_root);
+    let mission_id = assign_mission_in(&mut state.issues, mission_id, issue_ids)?;
+    config::save_state(&state, project_root)?;
+    Ok(mission_id)
+}
+
+pub fn assign_mission_in(
+    issues: &mut [Issue],
+    mission_id: &str,
+    issue_ids: &[String],
+) -> anyhow::Result<String> {
+    let mission_id = require_mission(issues, mission_id)?.id.clone();
+
+    let mut member_indexes = Vec::with_capacity(issue_ids.len());
+    for issue_id in issue_ids {
+        let idx = find_issue_index(issues, issue_id)
+            .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
+        if issues[idx].kind == IssueKind::Orchestrator {
+            anyhow::bail!("{} is itself a mission", issues[idx].id);
+        }
+        member_indexes.push(idx);
+    }
+
+    for idx in member_indexes {
+        issues[idx].mission_id = Some(mission_id.clone());
+    }
+    Ok(mission_id)
+}
+
+/// Take those of `issue_ids` that are members of `mission_id` out of it.
+/// Returns the ids that changed.
+pub fn leave_mission_in(
+    issues: &mut [Issue],
+    mission_id: &str,
+    issue_ids: &[String],
+) -> Vec<String> {
+    let mut left = Vec::new();
+    for issue in issues.iter_mut() {
+        if issue_ids.contains(&issue.id) && is_member_of(issue, mission_id) {
+            issue.mission_id = None;
+            left.push(issue.id.clone());
+        }
+    }
+    left
+}
+
+pub fn leave_mission(project_root: &Path, issue_id: &str) -> anyhow::Result<Issue> {
+    let mut state = config::load_state(project_root);
+    let idx = find_issue_index(&state.issues, issue_id)
+        .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
+
+    if mission_of(&state.issues, &state.issues[idx]).is_none() {
+        anyhow::bail!("{} is not in a mission", state.issues[idx].id);
+    }
+    state.issues[idx].mission_id = None;
+    let updated = state.issues[idx].clone();
+    config::save_state(&state, project_root)?;
+    Ok(updated)
+}
+
+/// Append a reference (Slack thread, doc, dashboard) to the mission's
+/// `links.md`, one Markdown list item per link. Returns the file's path.
+pub fn add_mission_link(
+    project_root: &Path,
+    mission_id: &str,
+    url: &str,
+    note: Option<&str>,
+) -> anyhow::Result<std::path::PathBuf> {
+    let state = config::load_state(project_root);
+    let mission = require_mission(&state.issues, mission_id)?;
+
+    let url = url.trim();
+    if !url.contains("://") {
+        anyhow::bail!(
+            "'{}' doesn't look like a link; expected `[mission-id] <url>`",
+            url
+        );
+    }
+    let note = note.map(str::trim).filter(|note| !note.is_empty());
+    if breaks_line(url) || note.is_some_and(breaks_line) {
+        anyhow::bail!("link and note must each fit on one line");
+    }
+
+    let dir = mission_context_dir(project_root, &mission.id)?;
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(crate::backup::MISSION_LINKS_NAME);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    match note {
+        Some(note) => writeln!(file, "- {url} — {note}")?,
+        None => writeln!(file, "- {url}")?,
+    }
+    Ok(path)
+}
+
+/// Control characters and Unicode line separators would start a new list
+/// item in `links.md`, or read as one to an agent.
+fn breaks_line(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+}
+
+fn mission_context_dir(
+    project_root: &Path,
+    mission_id: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    if !crate::backup::select::is_plain_component(mission_id) {
+        anyhow::bail!("invalid mission id {mission_id:?}");
+    }
+    Ok(crate::backup::issue_plan_dir(project_root, mission_id))
+}
+
+/// Ask a running mission control to write a handoff into its plan, so a
+/// fresh session (`restart_mission`) can take over. Returns its session name.
+pub fn request_mission_handoff(project_root: &Path, mission_id: &str) -> anyhow::Result<String> {
+    use crate::external::tmux;
+
+    let state = config::load_state(project_root);
+    let config = config::load_config_from(project_root);
+    let mission = require_mission(&state.issues, mission_id)?;
+    let session_name = mission.session_name(&config.project_name);
+    if !tmux::session_exists(&session_name) {
+        anyhow::bail!("{} has no running session to hand off", mission.id);
+    }
+
+    // The text is typed into the pane, so it must reach the agent itself: at
+    // a shell prompt it would run as a command, and in an approval menu its
+    // keys would pick options.
+    let pane = tmux::agent_pane(&session_name);
+    match tmux::pane_current_command(&pane) {
+        Some(command) if !tmux::is_shell(&command) => {}
+        _ => anyhow::bail!("{}'s agent isn't running in {}", mission.id, session_name),
+    }
+    if agent_waits_for_approval(project_root, &session_name) {
+        anyhow::bail!(
+            "{}'s agent is waiting for an approval; answer it first",
+            mission.id
+        );
+    }
+
+    tmux::type_line(&pane, &handoff_request(&mission.id))?;
+    Ok(session_name)
+}
+
+fn agent_waits_for_approval(project_root: &Path, session_name: &str) -> bool {
+    let path = config::agent_status_dir(project_root).join(format!("{session_name}.json"));
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| serde_json::from_str::<crate::types::AgentStatusInfo>(&contents).ok())
+        .is_some_and(|info| {
+            matches!(
+                info.status,
+                crate::types::AgentStatus::WaitingPermission
+                    | crate::types::AgentStatus::WaitingApproval
+            )
+        })
+}
+
+/// Typed into the agent's input, so it must stay on one line.
+fn handoff_request(mission_id: &str) -> String {
+    let plan = format!(
+        "{}/{mission_id}/{}",
+        crate::backup::PLANS_DIR,
+        crate::backup::PLAN_NAME
+    );
+    format!(
+        "Mission control will be restarted with a fresh session that starts from your files, not this conversation. \
+Write a section headed Handoff at the end of {plan} now: where the mission stands, decisions and why, what each member issue is waiting on, open questions, and your next steps. \
+Save any reference you rely on with `bork mission link`. \
+Then reply HANDOFF READY and stop."
+    )
+}
+
+/// Replace mission control with a fresh session: forget its conversation,
+/// then relaunch with `replace_running`, which kills the running session
+/// first. The new session rebuilds its state from `plans/<mission-id>/`.
+/// Returns the new session's name.
+pub fn restart_mission(project_root: &Path, mission_id: &str) -> anyhow::Result<String> {
+    let mut state = config::load_state(project_root);
+    let config = config::load_config_from(project_root);
+    let idx = find_issue_index(&state.issues, mission_id)
+        .filter(|&idx| state.issues[idx].kind == IssueKind::Orchestrator)
+        .ok_or_else(|| anyhow::anyhow!("{} is not a mission", mission_id))?;
+
+    let mission = &mut state.issues[idx];
+    // The restart kills the mission's session, which would take a command
+    // run from any of its windows down before the fresh launch.
+    let session_name = mission.session_name(&config.project_name);
+    if crate::external::tmux::current_session().as_deref() == Some(session_name.as_str()) {
+        anyhow::bail!(
+            "run `bork mission restart` from outside {}'s own session, e.g. from the board",
+            mission.id
+        );
+    }
+    mission.forget_session(mission.agent_kind);
+    config::save_state(&state, project_root)?;
+
+    let fresh = &state.issues[idx];
+    let options = agent::LaunchOptions {
+        replace_running: true,
+        ..Default::default()
+    };
+    let outcome = agent::launch_session_with(fresh, &config, options)
+        .map_err(|e| anyhow::anyhow!("Failed to launch agent: {e}"))?;
+    record_launch(
+        project_root,
+        fresh,
+        outcome.agent_session_id,
+        outcome.session_dir,
+        outcome.setup_ran,
+        false,
+    )?;
+    Ok(outcome.session_name)
+}
+
+/// Everything a fresh mission-control session needs to pick a mission up:
+/// its scope, Linear context, members and saved links.
+pub fn show_mission(project_root: &Path, mission_id: &str) -> anyhow::Result<String> {
+    let state = config::load_state(project_root);
+    let mission = require_mission(&state.issues, mission_id)?;
+    let context_dir = mission_context_dir(project_root, &mission.id)?;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Mission:  {} \"{}\"", mission.id, mission.title);
+    let _ = writeln!(out, "Column:   {}", mission.column);
+    if let Some(prompt) = &mission.prompt {
+        let _ = writeln!(out, "Scope:    {}", prompt.replace('\n', "\n          "));
+    }
+    for project in &mission.linear_projects {
+        let _ = writeln!(out, "Linear:   {} - {}", project.name, project.url);
+    }
+    let _ = writeln!(
+        out,
+        "Context:  {} ({}, {})",
+        context_dir.display(),
+        crate::backup::PLAN_NAME,
+        crate::backup::MISSION_LINKS_NAME
+    );
+
+    let members: Vec<&Issue> = state
+        .issues
+        .iter()
+        .filter(|issue| is_member_of(issue, &mission.id))
+        .collect();
+    let _ = writeln!(out, "\nMembers:");
+    if members.is_empty() {
+        let _ = writeln!(out, "  none");
+    } else {
+        out.push_str(&format_issue_table(&members, "")?);
+        out.push('\n');
+    }
+
+    let _ = writeln!(out, "\nLinks:");
+    match std::fs::read_to_string(context_dir.join(crate::backup::MISSION_LINKS_NAME)) {
+        Ok(links) if !links.trim().is_empty() => out.push_str(links.trim_end()),
+        Ok(_) => out.push_str("  none"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => out.push_str("  none"),
+        Err(e) => return Err(e.into()),
+    }
+
+    Ok(out)
+}
+
 pub fn show_issue(project_root: &Path, issue_id: &str, json: bool) -> anyhow::Result<String> {
     let state = config::load_state(project_root);
 
@@ -807,6 +1157,17 @@ pub fn show_issue(project_root: &Path, issue_id: &str, json: bool) -> anyhow::Re
     }
     if !issue.linked_issues.is_empty() {
         let _ = writeln!(out, "Linked:   {}", issue.linked_issues.join(", "));
+    }
+    if let Some(mission) = mission_of(&state.issues, issue) {
+        let _ = writeln!(out, "Mission:  {} \"{}\"", mission.id, mission.title);
+    }
+    if issue.kind == IssueKind::Orchestrator {
+        let member_ids: Vec<&str> = mission_members(&state.issues, &issue.id)
+            .map(|member| member.id.as_str())
+            .collect();
+        if !member_ids.is_empty() {
+            let _ = writeln!(out, "Members:  {}", member_ids.join(", "));
+        }
     }
 
     Ok(out.trim_end().to_string())
@@ -864,7 +1225,7 @@ pub fn attach_pr(project_root: &Path, issue_id: &str, pr_number: u32) -> anyhow:
 
     if issue.kind == IssueKind::Orchestrator {
         anyhow::bail!(
-            "Cannot attach a PR to '{}': orchestrator issues have no PR links",
+            "Cannot attach a PR to '{}': missions have no PR links",
             issue.id
         );
     }
@@ -922,7 +1283,7 @@ pub fn attach_linear_project(
 
     if !issue.kind.links_linear_projects() {
         anyhow::bail!(
-            "Cannot attach a Linear project to '{}': only orchestrator issues have project links",
+            "Cannot attach a Linear project to '{}': only missions have project links",
             issue.id
         );
     }
@@ -1344,6 +1705,7 @@ mod tests {
                 column: None,
                 json: false,
                 linked: None,
+                mission: None,
             },
         )
         .unwrap();
@@ -1380,6 +1742,7 @@ mod tests {
                 column: None,
                 json: false,
                 linked: None,
+                mission: None,
             },
         )
         .unwrap();
@@ -2166,7 +2529,10 @@ mod tests {
 
         let result = attach_pr(root, "test-1", 42);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("orchestrator"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("missions have no PR links"));
 
         let state = config::load_state(root);
         assert!(state.issues[0].github_pr_links.is_empty());
@@ -2209,6 +2575,7 @@ mod tests {
                 column: None,
                 json: false,
                 linked: None,
+                mission: None,
             },
         )
         .unwrap();
@@ -2521,6 +2888,7 @@ mod tests {
                 column: Some(Column::Todo),
                 json: false,
                 linked: None,
+                mission: None,
             },
         )
         .unwrap();
@@ -2553,6 +2921,7 @@ mod tests {
                 column: None,
                 json: true,
                 linked: None,
+                mission: None,
             },
         )
         .unwrap();
@@ -2654,6 +3023,7 @@ mod tests {
                 column: None,
                 json: true,
                 linked: None,
+                mission: None,
             },
         )
         .unwrap();
@@ -2819,6 +3189,52 @@ mod tests {
 
     fn test_issue(id: &str, column: Column) -> Issue {
         Issue::new(id, format!("Test {}", id), column, AgentKind::OpenCode)
+    }
+
+    fn mission_with_member() -> Vec<Issue> {
+        let mut mission = test_issue("test-1", Column::InProgress);
+        mission.kind = IssueKind::Orchestrator;
+        let mut member = test_issue("test-2", Column::InProgress);
+        member.mission_id = Some("test-1".into());
+        vec![mission, member]
+    }
+
+    #[test]
+    fn restoring_a_deleted_mission_brings_its_members_back() {
+        let mut issues = mission_with_member();
+        let mut deleted = Vec::new();
+
+        soft_delete(&mut issues, &mut deleted, 0, 1_700_000_000);
+        assert!(mission_of(&issues, &issues[0]).is_none());
+        restore_deleted(&mut issues, &mut deleted, "test-1", None).unwrap();
+
+        let member = issues.iter().find(|i| i.id == "test-2").unwrap();
+        assert_eq!(
+            mission_of(&issues, member).map(|m| m.id.as_str()),
+            Some("test-1")
+        );
+    }
+
+    #[test]
+    fn purging_a_deleted_mission_releases_its_members() {
+        let dir = setup_project();
+        let root = dir.path();
+        let mut state = config::AppState {
+            issues: mission_with_member(),
+            ..Default::default()
+        };
+        soft_delete(
+            &mut state.issues,
+            &mut state.deleted_issues,
+            0,
+            1_700_000_000,
+        );
+        config::save_state(&state, root).unwrap();
+
+        purge_deleted(root, PurgeTarget::One("test-1")).unwrap();
+
+        let state = config::load_state(root);
+        assert_eq!(state.issues[0].mission_id, None);
     }
 
     fn seed_issues(root: &Path, ids: &[&str]) {
@@ -2996,12 +3412,286 @@ mod tests {
                 column: None,
                 json: false,
                 linked: Some("test-1".into()),
+                mission: None,
             },
         )
         .unwrap();
 
         assert!(output.contains("test-1"));
         assert!(output.contains("test-2"));
+        assert!(!output.contains("test-3"));
+    }
+
+    fn seed_mission(root: &Path, mission_id: &str, member_ids: &[&str]) {
+        let mut ids = vec![mission_id];
+        ids.extend_from_slice(member_ids);
+        seed_issues(root, &ids);
+        update_issue(
+            root,
+            mission_id,
+            UpdateOptions {
+                kind: Some(IssueKind::Orchestrator),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn mission_member_ids(root: &Path, mission_id: &str) -> Vec<String> {
+        let state = config::load_state(root);
+        mission_members(&state.issues, mission_id)
+            .map(|issue| issue.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn assign_mission_adds_members_case_insensitively() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &["test-2", "test-3"]);
+
+        let mission_id =
+            assign_mission(root, "TEST-1", &["test-2".into(), "Test-3".into()]).unwrap();
+
+        assert_eq!(mission_id, "test-1");
+        assert_eq!(mission_member_ids(root, "test-1"), vec!["test-2", "test-3"]);
+    }
+
+    #[test]
+    fn assign_mission_rejects_a_non_orchestrator_mission() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1", "test-2"]);
+
+        let error = assign_mission(root, "test-1", &["test-2".into()]).unwrap_err();
+
+        assert_eq!(error.to_string(), "test-1 is not a mission");
+    }
+
+    #[test]
+    fn assign_mission_rejects_nesting_missions() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &["test-2"]);
+        update_issue(
+            root,
+            "test-2",
+            UpdateOptions {
+                kind: Some(IssueKind::Orchestrator),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let error = assign_mission(root, "test-1", &["test-2".into()]).unwrap_err();
+
+        assert_eq!(error.to_string(), "test-2 is itself a mission");
+        assert!(mission_member_ids(root, "test-1").is_empty());
+    }
+
+    #[test]
+    fn leave_mission_drops_membership() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &["test-2"]);
+        assign_mission(root, "test-1", &["test-2".into()]).unwrap();
+
+        let issue = leave_mission(root, "test-2").unwrap();
+
+        assert_eq!(issue.mission_id, None);
+        assert!(mission_member_ids(root, "test-1").is_empty());
+    }
+
+    #[test]
+    fn mission_of_ignores_a_mission_that_stopped_being_an_orchestrator() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &["test-2"]);
+        assign_mission(root, "test-1", &["test-2".into()]).unwrap();
+        update_issue(
+            root,
+            "test-1",
+            UpdateOptions {
+                kind: Some(IssueKind::Agentic),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let state = config::load_state(root);
+        let member = state.issues.iter().find(|i| i.id == "test-2").unwrap();
+
+        assert!(mission_of(&state.issues, member).is_none());
+    }
+
+    #[test]
+    fn a_member_that_becomes_an_orchestrator_leaves_the_mission() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &["test-2"]);
+        assign_mission(root, "test-1", &["test-2".into()]).unwrap();
+        update_issue(
+            root,
+            "test-2",
+            UpdateOptions {
+                kind: Some(IssueKind::Orchestrator),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(mission_member_ids(root, "test-1").is_empty());
+    }
+
+    #[test]
+    fn leave_mission_rejects_an_issue_outside_any_mission() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1"]);
+
+        let error = leave_mission(root, "test-1").unwrap_err();
+
+        assert_eq!(error.to_string(), "test-1 is not in a mission");
+    }
+
+    #[test]
+    fn add_mission_link_appends_one_line_per_link() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &[]);
+
+        add_mission_link(root, "TEST-1", "https://chat.example/t/1", Some("kickoff")).unwrap();
+        let path = add_mission_link(root, "test-1", " https://docs.example/d ", None).unwrap();
+
+        assert_eq!(path, root.join("plans/test-1/links.md"));
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "- https://chat.example/t/1 — kickoff\n- https://docs.example/d\n"
+        );
+    }
+
+    #[test]
+    fn add_mission_link_rejects_bad_input_and_non_missions() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &["test-2"]);
+
+        for (url, note) in [
+            ("https://a\n- injected", None),
+            ("https://a\r- injected", None),
+            ("https://a", Some("one\u{2028}- injected")),
+        ] {
+            let error = add_mission_link(root, "test-1", url, note).unwrap_err();
+            assert_eq!(error.to_string(), "link and note must each fit on one line");
+        }
+        let forgotten_url = add_mission_link(root, "test-1", "test-1", None);
+        let non_mission = add_mission_link(root, "test-2", "https://a", None);
+
+        assert_eq!(
+            forgotten_url.unwrap_err().to_string(),
+            "'test-1' doesn't look like a link; expected `[mission-id] <url>`"
+        );
+        assert_eq!(
+            non_mission.unwrap_err().to_string(),
+            "test-2 is not a mission"
+        );
+        assert!(!root.join("plans/test-1/links.md").exists());
+    }
+
+    #[test]
+    fn handoff_request_is_one_line_naming_the_plan() {
+        let request = handoff_request("bork-7");
+
+        assert!(!request.contains('\n'));
+        assert!(request.contains("plans/bork-7/planning.md"));
+        assert!(request.contains("HANDOFF READY"));
+    }
+
+    #[test]
+    fn mission_handoff_needs_a_running_session() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &["test-2"]);
+
+        let no_session = request_mission_handoff(root, "test-1").unwrap_err();
+        let not_mission = request_mission_handoff(root, "test-2").unwrap_err();
+
+        assert_eq!(
+            no_session.to_string(),
+            "test-1 has no running session to hand off"
+        );
+        assert_eq!(not_mission.to_string(), "test-2 is not a mission");
+    }
+
+    #[test]
+    fn show_mission_lists_members_and_links() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &["test-2", "test-3"]);
+        assign_mission(root, "test-1", &["test-2".into()]).unwrap();
+        add_mission_link(root, "test-1", "https://chat.example/t/1", Some("kickoff")).unwrap();
+
+        let output = show_mission(root, "test-1").unwrap();
+
+        assert!(output.starts_with("Mission:  test-1"));
+        assert!(output.contains("\ntest-2 "));
+        assert!(!output.contains("test-3"));
+        assert!(output.ends_with("Links:\n- https://chat.example/t/1 — kickoff"));
+    }
+
+    #[test]
+    fn list_mission_rejects_a_non_mission() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1"]);
+
+        let error = list_issues(
+            root,
+            &ListOptions {
+                column: None,
+                json: false,
+                linked: None,
+                mission: Some("test-1".into()),
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "test-1 is not a mission");
+    }
+
+    #[test]
+    fn deleting_a_mission_leaves_its_members_outside_any_mission() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &["test-2"]);
+        assign_mission(root, "test-1", &["test-2".into()]).unwrap();
+
+        delete_issue(root, "test-1").unwrap();
+
+        let state = config::load_state(root);
+        assert!(mission_of(&state.issues, &state.issues[0]).is_none());
+    }
+
+    #[test]
+    fn list_mission_filters_to_members() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_mission(root, "test-1", &["test-2", "test-3"]);
+        assign_mission(root, "test-1", &["test-2".into()]).unwrap();
+
+        let output = list_issues(
+            root,
+            &ListOptions {
+                column: None,
+                json: false,
+                linked: None,
+                mission: Some("test-1".into()),
+            },
+        )
+        .unwrap();
+
+        assert!(output.contains("test-2"));
+        assert!(!output.contains("test-1 "));
         assert!(!output.contains("test-3"));
     }
 

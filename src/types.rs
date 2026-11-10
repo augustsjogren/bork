@@ -216,7 +216,7 @@ impl fmt::Display for IssueKind {
         match self {
             Self::Agentic => write!(f, "Agentic"),
             Self::NonAgentic => write!(f, "Todo"),
-            Self::Orchestrator => write!(f, "Orchestrator"),
+            Self::Orchestrator => write!(f, "Mission"),
             Self::Cloud => write!(f, "Cloud"),
         }
     }
@@ -552,6 +552,11 @@ pub struct Issue {
     /// Cursor cloud agent, only for `IssueKind::Cloud` issues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<CloudAgent>,
+    /// The mission (an orchestrator issue in the same project) this issue
+    /// belongs to. Resolve it with `ops::mission_of`, which ignores an id
+    /// that no longer names an orchestrator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
 
     /// Set when the card's authored PR closed while its session was still
     /// running and sync moved it to Done instead of removing it. The Done
@@ -636,6 +641,7 @@ impl Issue {
             linked_issues: Vec::new(),
             cloud: None,
             parked_after_pr_close: false,
+            mission_id: None,
             session_id: None,
             linear_id: None,
             linear_identifier: None,
@@ -1268,7 +1274,7 @@ mod tests {
     fn issue_kind_display() {
         assert_eq!(IssueKind::Agentic.to_string(), "Agentic");
         assert_eq!(IssueKind::NonAgentic.to_string(), "Todo");
-        assert_eq!(IssueKind::Orchestrator.to_string(), "Orchestrator");
+        assert_eq!(IssueKind::Orchestrator.to_string(), "Mission");
     }
 
     #[test]
