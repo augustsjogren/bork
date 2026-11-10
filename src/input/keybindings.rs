@@ -141,6 +141,8 @@ fn map_normal_key(key: KeyEvent, swimlane_count: usize) -> Action {
         KeyCode::Char('I') => Action::OpenLinearPicker,
 
         KeyCode::Char('f') => Action::ToggleLinkFilter,
+        KeyCode::Char('F') => Action::ToggleMissionFilter,
+        KeyCode::Char('N') => Action::OpenMissionNotes,
         KeyCode::Char('!') => Action::ToggleAttentionFilter,
         KeyCode::Char('c') => Action::OpenLinkPicker,
 
@@ -266,6 +268,7 @@ fn map_debug_inspector_key(key: KeyEvent) -> Action {
     }
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => Action::DebugInspectorClose,
+        KeyCode::Enter => Action::DebugInspectorSelect,
         KeyCode::Char('j') | KeyCode::Down => Action::DebugInspectorScrollDown,
         KeyCode::Char('k') | KeyCode::Up => Action::DebugInspectorScrollUp,
         KeyCode::Char('g') => Action::DebugInspectorScrollTop,
@@ -551,6 +554,14 @@ mod tests {
         assert_eq!(
             map_normal_key(key(KeyCode::Char('f')), 1),
             Action::ToggleLinkFilter
+        );
+        assert_eq!(
+            map_normal_key(key(KeyCode::Char('F')), 1),
+            Action::ToggleMissionFilter
+        );
+        assert_eq!(
+            map_normal_key(key(KeyCode::Char('N')), 1),
+            Action::OpenMissionNotes
         );
         assert_eq!(
             map_normal_key(key(KeyCode::Char('c')), 1),

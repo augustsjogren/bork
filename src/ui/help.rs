@@ -66,6 +66,7 @@ const SECTIONS: &[Section] = &[
             ("t", "Terminal"),
             ("x", "Kill session"),
             ("M", "Put card in a mission / hand off a mission"),
+            ("N", "Mission notes"),
         ],
     },
     Section {
@@ -83,7 +84,11 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Links",
-        bindings: &[("c", "Link issues"), ("f", "Filter to linked")],
+        bindings: &[
+            ("c", "Link issues"),
+            ("f", "Filter to linked"),
+            ("F", "Filter to card's mission"),
+        ],
     },
     Section {
         title: "Other",

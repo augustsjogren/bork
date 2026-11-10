@@ -14,6 +14,7 @@ mod init;
 mod input;
 mod issue_plan;
 mod lock;
+mod mission_notes;
 mod ops;
 mod prune;
 mod review_import;
@@ -430,6 +431,76 @@ fn spawn_linear_worker(
     rx
 }
 
+/// Collect notes about mission members on every board, then on a background
+/// thread append them to each mission's notes file, rewrite changed cards
+/// files and type the due nudges.
+/// A nudge is skipped while someone is attached to the session (they may be
+/// typing there); the notes stay in the file either way.
+fn deliver_mission_notes(app: &mut app::App) {
+    let now = std::time::Instant::now();
+    for project in &mut app.projects {
+        project.collect_mission_notes();
+        let due = project.take_due_mission_notes(now);
+        let cards = project.take_changed_mission_cards();
+        if due == mission_notes::DueNotes::default() && cards.is_empty() {
+            continue;
+        }
+        let project_root = project.config.project_root.clone();
+        let main_dir = project.config.main_dir();
+        thread::spawn(move || {
+            let mut failures = Vec::new();
+            for (mission_id, cards) in &cards {
+                if let Err(e) = ops::write_mission_cards(&project_root, mission_id, cards) {
+                    failures.push(format!("cards for mission {mission_id} not saved: {e:#}"));
+                }
+            }
+            let pr_states = final_pr_states(&main_dir, &due.writes, &mut failures);
+            for (mission_id, notes) in &due.writes {
+                let notes: Vec<String> = notes
+                    .iter()
+                    .map(|note| {
+                        note.resolved(note.pr_to_check.and_then(|n| pr_states.get(&n).copied()))
+                    })
+                    .collect();
+                if let Err(e) = ops::append_mission_notes(&project_root, mission_id, &notes) {
+                    failures.push(format!("notes for mission {mission_id} not saved: {e:#}"));
+                }
+            }
+            for nudge in &due.nudges {
+                if external::tmux::session_attached(&nudge.session_name) {
+                    continue;
+                }
+                let text = mission_notes::nudge_text(&nudge.mission_id);
+                if let Err(e) = ops::type_into_agent(&project_root, &nudge.session_name, &text) {
+                    failures.push(format!("mission {} not nudged: {e:#}", nudge.mission_id));
+                }
+            }
+            config::append_error_log(&project_root, &failures);
+        });
+    }
+}
+
+/// How the PRs that notes ask about ended, by number. Empty when no note asks
+/// or GitHub can't be reached; the notes are then written without it.
+fn final_pr_states(
+    main_dir: &std::path::Path,
+    writes: &[(String, Vec<mission_notes::Note>)],
+    failures: &mut Vec<String>,
+) -> HashMap<u32, types::PrState> {
+    let numbers: Vec<u32> = writes
+        .iter()
+        .flat_map(|(_, notes)| notes.iter().filter_map(|note| note.pr_to_check))
+        .collect();
+    if numbers.is_empty() {
+        return HashMap::new();
+    }
+    let mut prs = Vec::new();
+    if let Err(e) = external::github::fetch_missing_prs(main_dir, &numbers, &mut prs) {
+        failures.push(format!("PR states for mission notes not fetched: {e}"));
+    }
+    prs.into_iter().map(|pr| (pr.number, pr.state)).collect()
+}
+
 /// Publish the identifiers every board holds without a Linear id for the
 /// Linear worker's next poll.
 fn sync_linear_lookup(app: &app::App, lookup: &Mutex<Vec<String>>) {
@@ -684,13 +755,16 @@ Start here (for AI agents):
     --model   agent's default unless set             # e.g. sonnet, opus, haiku
                                                      # (Claude); passed through
                                                      # as --model <value>
-    --kind    agentic (default), todo, mission       # todo: no agent;
-                                                     # mission: mission control
-                                                     # leads cards from the
-                                                     # project root
+    --kind    agentic (default), todo, orchestrator, # todo: no agent;
+              mission                                # orchestrator: plans,
+                                                     # spawns + monitors issues
+                                                     # from the project root;
+                                                     # mission: an orchestrator
+                                                     # that leads member cards
 
   Defaults + allowlist live in ~/.config/bork/config.toml
-  (default_agent, default_mode, agents = [...], orchestrator_prompt);
+  (default_agent, default_mode, agents = [...], orchestrator_prompt,
+  mission_prompt);
   per-project override in .bork/config.toml."
     )
 }
@@ -995,7 +1069,7 @@ enum IssueCommand {
         #[arg(long)]
         prompt: Option<String>,
 
-        /// Issue kind (agentic, todo, mission)
+        /// Issue kind (agentic, todo, orchestrator, mission)
         #[arg(long, value_parser = parse_issue_kind)]
         kind: Option<IssueKind>,
     },
@@ -1085,7 +1159,7 @@ enum IssueCommand {
         #[arg(long)]
         prompt: Option<String>,
 
-        /// Change issue kind (agentic, todo, mission)
+        /// Change issue kind (agentic, todo, orchestrator, mission)
         #[arg(long, value_parser = parse_issue_kind)]
         kind: Option<IssueKind>,
 
@@ -1217,7 +1291,7 @@ enum IntegrationCommand {
         pr_number: u32,
     },
 
-    /// Link a Linear project to a mission
+    /// Link a Linear project to an orchestrator or mission issue
     AttachLinearProject {
         /// Issue ID (e.g. bork-1)
         issue_id: String,
@@ -1312,6 +1386,16 @@ enum MissionCommand {
         /// Mission ID (e.g. bork-1)
         mission_id: String,
     },
+
+    /// Turn the board's notes about member cards to mission control on or off
+    Notes {
+        /// Mission ID (e.g. bork-1)
+        mission_id: String,
+
+        /// on or off
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 fn parse_column(s: &str) -> Result<Column, String> {
@@ -1350,9 +1434,10 @@ fn parse_issue_kind(s: &str) -> Result<IssueKind, String> {
     match s.to_lowercase().as_str() {
         "agentic" => Ok(IssueKind::Agentic),
         "todo" | "non-agentic" | "nonagentic" => Ok(IssueKind::NonAgentic),
-        "mission" | "orchestrator" | "orch" | "planner" => Ok(IssueKind::Orchestrator),
+        "orchestrator" | "orch" | "planner" => Ok(IssueKind::Orchestrator),
+        "mission" => Ok(IssueKind::Mission),
         _ => Err(format!(
-            "Unknown issue kind '{}'. Options: agentic, todo, mission",
+            "Unknown issue kind '{}'. Options: agentic, todo, orchestrator, mission",
             s
         )),
     }
@@ -1805,6 +1890,7 @@ const CONFIG_KEYS: &[(&str, ConfigKeyKind)] = &[
     ("stack_review_prompt", ConfigKeyKind::Str),
     ("orchestrator_prompt", ConfigKeyKind::Str),
     ("multiplexer", ConfigKeyKind::Multiplexer),
+    ("mission_prompt", ConfigKeyKind::Str),
 ];
 
 fn config_key_kind(key: &str) -> Option<ConfigKeyKind> {
@@ -1875,6 +1961,7 @@ fn resolved_config_value(config: &config::AppConfig, key: &str) -> Option<String
         "stack_review_prompt" => Some(config.stack_review_prompt.clone().unwrap_or_default()),
         "orchestrator_prompt" => Some(config.orchestrator_prompt.clone().unwrap_or_default()),
         "multiplexer" => Some(config::multiplexer_setting().unwrap_or_else(|| "tmux".to_string())),
+        "mission_prompt" => Some(config.mission_prompt.clone().unwrap_or_default()),
         _ => None,
     }
 }
@@ -2445,6 +2532,12 @@ fn run_mission_command(command: MissionCommand) -> anyhow::Result<()> {
         MissionCommand::Restart { mission_id } => {
             let session_name = ops::restart_mission(&project_root, &mission_id)?;
             println!("Restarted mission control in {session_name}");
+            Ok(())
+        }
+        MissionCommand::Notes { mission_id, state } => {
+            let on = state == "on";
+            let mission_id = ops::set_mission_notes(&project_root, &mission_id, on)?;
+            println!("Notes to {mission_id}'s mission control are {state}");
             Ok(())
         }
     }
@@ -3907,6 +4000,7 @@ fn run_tui() -> anyhow::Result<()> {
             state_poll_counter = 0;
 
             sync_linear_lookup(&app, &shared.linear_lookup);
+            deliver_mission_notes(&mut app);
 
             // The 48h backup warning depends on the clock, not on a worker
             // report (the worker may be blocked on the backup lock).
@@ -4306,7 +4400,7 @@ mod tests {
             parse_issue_kind("orchestrator"),
             Ok(IssueKind::Orchestrator)
         );
-        assert_eq!(parse_issue_kind("mission"), Ok(IssueKind::Orchestrator));
+        assert_eq!(parse_issue_kind("mission"), Ok(IssueKind::Mission));
         assert_eq!(parse_issue_kind("orch"), Ok(IssueKind::Orchestrator));
         assert_eq!(parse_issue_kind("planner"), Ok(IssueKind::Orchestrator));
         assert_eq!(parse_issue_kind("todo"), Ok(IssueKind::NonAgentic));

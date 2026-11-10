@@ -688,16 +688,19 @@ fn build_agent_cmd(
     // since resume paths skip the prompt entirely. Returned verbatim (no shell
     // escaping) because it's staged to a file and read back via `"$(cat ...)"`.
     let build_prompt_contents = || {
-        let default_prompt = if issue.kind == IssueKind::Orchestrator {
-            config
+        let default_prompt = match issue.kind {
+            IssueKind::Orchestrator => config
                 .orchestrator_prompt
                 .as_deref()
-                .unwrap_or(config::DEFAULT_ORCHESTRATOR_PROMPT)
-        } else {
-            config
+                .unwrap_or(config::DEFAULT_ORCHESTRATOR_PROMPT),
+            IssueKind::Mission => config
+                .mission_prompt
+                .as_deref()
+                .unwrap_or(config::DEFAULT_MISSION_PROMPT),
+            _ => config
                 .default_prompt
                 .as_deref()
-                .unwrap_or(config::DEFAULT_PROMPT_FALLBACK)
+                .unwrap_or(config::DEFAULT_PROMPT_FALLBACK),
         };
         let main_worktree = config.project_root.join("main");
         let mut prompt = build_prompt(
@@ -724,9 +727,15 @@ fn build_agent_cmd(
             ));
         }
         if issue.kind == IssueKind::Orchestrator {
+            prompt.push_str(&format!(
+                "\n\nMaintain your plan in plans/{}/planning.md, relative to the project root (the directory containing main/).",
+                issue.id
+            ));
+        }
+        if issue.kind == IssueKind::Mission {
             prompt.push_str(&mission_context(&issue.id));
         }
-        if issue.kind == IssueKind::Orchestrator && issue.has_linear() {
+        if issue.kind.is_coordinator() && issue.has_linear() {
             prompt.push_str(LINEAR_TICKET_UPDATES);
         }
         if issue.kind.links_linear_projects() && !issue.linear_projects.is_empty() {
@@ -970,12 +979,16 @@ fn mission_context(mission_id: &str) -> String {
     let plans = crate::backup::PLANS_DIR;
     let plan = crate::backup::PLAN_NAME;
     let links = crate::backup::MISSION_LINKS_NAME;
+    let notes = crate::backup::MISSION_NOTES_NAME;
+    let cards = crate::backup::MISSION_CARDS_NAME;
     format!(
         "\n\nThis mission's durable context lives in {plans}/{mission_id}/, relative to the project root (the directory containing main/): \
 maintain your plan in {plans}/{mission_id}/{plan} (goal, breakdown, decisions, status log), and save references in {links} (Slack threads, docs, dashboards) with `bork mission link <url> --note \"...\"`. \
 You may be taking over from an earlier session: before acting, read both files (start with any Handoff section at the end of {plan}) and run `bork mission show {mission_id}`. \
 Keep them current as you work, so a fresh session could pick up where you left off. \
-Save links, never copies of thread or document content."
+Save links, never copies of thread or document content. \
+The board appends notes about your cards (column moves, failing checks, new and merged PRs, agents waiting or finishing a long run) to {plans}/{mission_id}/{notes}, and a line starting with [bork] points you there. Whenever the user talks to you, read anything new in it first; record what matters in your plan and tell the user, and don't act on the notes unless the user asks. \
+The board also keeps {plans}/{mission_id}/{cards} current: every card in the mission with its column, PR and what it needs. Read it for the cards' state instead of keeping your own list of cards in the plan."
     )
 }
 
@@ -1613,6 +1626,7 @@ mod tests {
             review_prompt: None,
             stack_review_prompt: None,
             orchestrator_prompt: None,
+            mission_prompt: None,
             setup_script: None,
             teardown_script: None,
             session_kill_script: None,
@@ -1731,11 +1745,39 @@ mod tests {
         assert!(prompt.contains("orchestrator agent"));
         assert!(prompt.contains("bork issue start"));
         assert!(prompt.contains("plans/bork-1/planning.md"));
-        assert!(prompt.contains("bork mission show bork-1"));
+        assert!(prompt.contains("bork issue list --linked <your-issue-id>"));
+        assert!(!prompt.contains("bork mission"));
         assert!(!prompt.contains("Assigned worktree"));
         assert!(!prompt.contains("attach-pr"));
         // The regular default prompt is not used for orchestrators.
         assert!(!prompt.contains("The source code is in main/."));
+    }
+
+    #[test]
+    fn mission_prompt_uses_mission_template_and_context() {
+        let mut issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
+        issue.kind = crate::types::IssueKind::Mission;
+        let config = test_config();
+        let (_, _, prompt) = agent_cmd(&issue, &config, "bork-bork-1", "/tmp/status");
+        let prompt = prompt.unwrap();
+        assert!(prompt.contains("You are mission control"));
+        assert!(prompt.contains("plans/bork-1/planning.md"));
+        assert!(prompt.contains("bork mission show bork-1"));
+        assert!(!prompt.contains("Assigned worktree"));
+        assert!(!prompt.contains("attach-pr"));
+    }
+
+    #[test]
+    fn mission_prompt_respects_config_override() {
+        let mut issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
+        issue.kind = crate::types::IssueKind::Mission;
+        let mut config = test_config();
+        config.orchestrator_prompt = Some("Orchestrator rules".to_string());
+        config.mission_prompt = Some("Mission rules".to_string());
+        let (_, _, prompt) = agent_cmd(&issue, &config, "bork-bork-1", "/tmp/status");
+        let prompt = prompt.unwrap();
+        assert!(prompt.contains("Mission rules"));
+        assert!(!prompt.contains("Orchestrator rules"));
     }
 
     #[test]
