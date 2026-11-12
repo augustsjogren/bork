@@ -294,6 +294,12 @@ pub fn launch_session_with(
             (BORK_ISSUE_ID_VAR, &issue.id),
         ],
     )?;
+    // tmux otherwise names the window after the running command, which for a
+    // versioned install (Claude Code's `versions/2.1.322`) is the version.
+    // Under Rex, RexSync names the tab after the card instead.
+    if mux::backend() == mux::Backend::Tmux {
+        let _ = crate::external::tmux::rename_window(&session_name, provider.display_name());
+    }
     let started = start_in_session(&session_name, &launch_cmd, &handoff);
     let (session_id, setup_ran, replaced_lost_session) = match started {
         Ok(started) => started,
