@@ -37,6 +37,11 @@ pub enum Action {
     /// Fast-forward the main checkout to its base branch's remote.
     PullBase,
     OpenPR,
+    /// Check or uncheck the highlighted PR in the stack details popup.
+    StackToggle,
+    /// Open the checked PRs in the stack details popup, or the highlighted one.
+    StackOpenPicked,
+    ExpandStack,
     OpenAllPRs,
     OpenLinear,
     AssignWorktree,
@@ -83,7 +88,6 @@ pub enum Action {
     LinearPickerRefresh,
     PickerSwitchTab,
     AttachStack,
-    ExpandStack,
     CloseStack,
     StackDown,
     StackUp,

@@ -2386,6 +2386,8 @@ pub struct StackDetailsState {
     pub project_id: ProjectId,
     pub issue_id: String,
     pub selected: usize,
+    /// PR numbers picked with Space; Enter opens these.
+    pub checked: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -4578,6 +4580,7 @@ mod tests {
             unresolved_threads_by_you: 0,
             updated_at: String::new(),
             requested_reviewers: Vec::new(),
+            stack: None,
         }
     }
 
@@ -9504,6 +9507,7 @@ mod tests {
             unresolved_threads_by_you: 0,
             updated_at: String::new(),
             requested_reviewers: Vec::new(),
+            stack: None,
         };
         app.project_mut()
             .live
