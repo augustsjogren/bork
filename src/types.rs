@@ -1037,6 +1037,16 @@ impl Issue {
         !self.github_pr_links.is_empty() || self.github_stack.is_some()
     }
 
+    /// Lowercase ids a branch made for this card can start with: the card id,
+    /// and every linked Linear ticket, since bork names branches after those.
+    pub fn branch_ids(&self) -> impl Iterator<Item = String> + '_ {
+        std::iter::once(self.id.to_lowercase()).chain(
+            self.linear_links
+                .iter()
+                .map(|link| link.identifier.to_lowercase()),
+        )
+    }
+
     pub fn pr_numbers(&self) -> Vec<u32> {
         self.github_pr_links.iter().map(|l| l.number).collect()
     }

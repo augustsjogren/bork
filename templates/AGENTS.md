@@ -18,7 +18,7 @@ Managed with bork across git worktrees and tmux.
 
 - Agents start in the container root, which is not a git repo. Run `bork issue show $BORK_ISSUE_ID` and check `Worktree:`.
 - If your issue has a worktree, `cd` into `{issue-id}-{slug}/` and do everything there: reading, edits, git, builds and tests. Use absolute paths, since each shell call may start back in the container.
-- If `bork issue show` lists a `PR:`, push to that PR's head branch instead of opening a new PR. Check `git branch --show-current` first, because the worktree branch may be named `{issue-id}/{slug}`.
+- If `bork issue show` lists a `PR:`, push to that PR's head branch instead of opening a new PR. Check `git branch --show-current` first, because the worktree branch is named `{linear-id}/{slug}` or `{slug}`.
 - `main/` tracks the default branch. Read it for reference, but never edit, commit or switch branches there.
 - Issues without a worktree (like orchestrators and missions) don't change code directly. Spin off code changes with `bork issue start`.
 - Project instructions are in `CLAUDE.md` at the repo root. Read the copy in your worktree, since it may differ from `main/`.
@@ -29,7 +29,7 @@ Managed with bork across git worktrees and tmux.
 - Use `bork issue start "Title" --project {project_name} --prompt "Details..."` to spin off a new issue with its own worktree and agent
 - Use `bork worktree <issue-id> <slug>` when you only need to create/register a worktree for an existing issue
 - Worktree directory: `{issue-id}-{slug}` (e.g. `{project_name}-1-fix-bug`)
-- Branch: `{issue-id}/{slug}` (e.g. `{project_name}-1/fix-bug`)
+- Branch: `{linear-id}/{slug}` when the issue has a Linear ticket (e.g. `eng-123/fix-bug`), otherwise `{slug}` (e.g. `fix-bug`). Branch names and PR titles never carry the bork issue id.
 - Issue IDs: `{project_name}-{number}`
 - Linear-imported issue IDs: lowercase Linear identifier (e.g. `abc-123` for `ABC-123`)
 - Tmux sessions: `{project_name}-{issue-id}`
