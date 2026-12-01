@@ -220,10 +220,9 @@ pub fn create_worktree_with_branch(
         }
     }
 
-    let branch_name = match (branch_override, slug) {
-        (Some(branch), _) => branch.to_string(),
-        (None, Some(s)) => format!("{}/{}", issue_id, s),
-        (None, None) => issue_id.to_string(),
+    let branch_name = match branch_override {
+        Some(branch) => branch.to_string(),
+        None => new_branch_name(&state.issues, issue_id, slug, title)?,
     };
 
     let worktree_path = format!("../{}", worktree_dir);
@@ -293,6 +292,34 @@ pub fn create_worktree_with_branch(
         branch_name,
         notes,
     })
+}
+
+/// Branches carry the linked Linear ticket, or just the slug, and never the
+/// bork card id: the card id is local bookkeeping that means nothing to
+/// reviewers.
+fn new_branch_name(
+    issues: &[Issue],
+    issue_id: &str,
+    slug: Option<&str>,
+    title: Option<&str>,
+) -> anyhow::Result<String> {
+    let issue = issues.iter().find(|i| i.id.eq_ignore_ascii_case(issue_id));
+    let ticket = issue
+        .and_then(|i| i.linear_links.first())
+        .map(|link| link.identifier.to_lowercase());
+    let slug = slug
+        .map(str::to_string)
+        .or_else(|| issue.map(|i| slugify_title(&i.title)))
+        .or_else(|| title.map(slugify_title));
+
+    match (ticket, slug) {
+        (Some(ticket), Some(slug)) => Ok(format!("{ticket}/{slug}")),
+        (Some(ticket), None) => Ok(ticket),
+        (None, Some(slug)) => Ok(slug),
+        (None, None) => bail!(
+            "No branch name for '{issue_id}': pass a slug, a --title, or link a Linear ticket"
+        ),
+    }
 }
 
 /// A removal that `--force` would push through: the issue's plan couldn't be
@@ -681,7 +708,7 @@ mod tests {
     #[test]
     fn test_worktree_add_failure_carries_gits_reason() {
         let (tmp, project, cfg) = setup_test_project();
-        git_in(&project.join("main"), &["branch", "bork-1/fix-bug"]);
+        git_in(&project.join("main"), &["branch", "fix-bug"]);
 
         let result = create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None);
         let err = result.unwrap_err().to_string();
@@ -736,23 +763,56 @@ mod tests {
     }
 
     #[test]
-    fn test_worktree_without_slug_uses_id_as_branch() {
+    fn test_worktree_without_slug_names_the_branch_after_the_title() {
+        let (tmp, _project, cfg) = setup_test_project();
+
+        let result = create_worktree_in(&cfg, "bork-1", None, None, None).unwrap();
+
+        assert_eq!(result.worktree_dir, "bork-1");
+        assert_eq!(result.branch_name, "test-issue");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_worktree_branch_is_the_slug_without_a_linear_ticket() {
+        let (tmp, _project, cfg) = setup_test_project();
+
+        let result = create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+
+        assert_eq!(result.branch_name, "fix-bug");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_worktree_branch_leads_with_the_linked_linear_ticket() {
         let (tmp, project, cfg) = setup_test_project();
+        let mut state = config::load_state(&project);
+        state.issues[0]
+            .linear_links
+            .push(crate::types::LinkedLinear::from_identifier(
+                "ENG-123".to_string(),
+            ));
+        config::save_state(&state, &project).unwrap();
 
-        let result = create_worktree_in(&cfg, "bork-1", None, None, None);
-        assert!(result.is_ok(), "run_worktree failed: {:?}", result.err());
+        let result = create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
 
-        let output = Command::new("git")
-            .args(["branch", "--list", "bork-1"])
-            .current_dir(project.join("bork-1"))
-            .output()
-            .unwrap();
-        let branches = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            branches.contains("bork-1"),
-            "Branch 'bork-1' should exist, got: {}",
-            branches
-        );
+        assert_eq!(result.worktree_dir, "bork-1-fix-bug");
+        assert_eq!(result.branch_name, "eng-123/fix-bug");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_worktree_refuses_a_branch_named_after_the_card_id() {
+        let (tmp, _project, cfg) = setup_test_project();
+
+        let err = create_worktree_in(&cfg, "bork-9", None, None, None)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("No branch name for 'bork-9'"), "{err}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

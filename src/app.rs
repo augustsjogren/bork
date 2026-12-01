@@ -1740,7 +1740,7 @@ impl Project {
             .flat_map(|issue| self.issue_pr_numbers(issue))
             .collect();
 
-        let issue_ids: Vec<String> = self.issues.iter().map(|i| i.id.to_lowercase()).collect();
+        let issue_ids: Vec<String> = self.issues.iter().flat_map(Issue::branch_ids).collect();
 
         let mut new_issues: Vec<Issue> = Vec::new();
 
@@ -1929,8 +1929,8 @@ impl Project {
         (changed, Some(parts.join(", ")))
     }
 
-    /// Link every polled PR whose head branch starts with `<issue-id>-` or
-    /// `<issue-id>/` to that card, unless some card already claims the PR.
+    /// Link every polled PR whose head branch starts with `<id>-` or `<id>/`,
+    /// for the card id or a linked Linear ticket, to that card, unless some card already claims the PR.
     /// Returns how many links were added.
     fn adopt_prs_by_branch_prefix(&mut self) -> usize {
         let claimed: HashSet<u32> = self
@@ -1952,8 +1952,9 @@ impl Project {
         let mut adopted = 0;
         for (number, branch) in candidates {
             let Some(issue) = self.issues.iter_mut().find(|issue| {
-                let id = issue.id.to_lowercase();
-                branch.starts_with(&format!("{id}-")) || branch.starts_with(&format!("{id}/"))
+                issue.branch_ids().any(|id| {
+                    branch.starts_with(&format!("{id}-")) || branch.starts_with(&format!("{id}/"))
+                })
             }) else {
                 continue;
             };
@@ -6897,6 +6898,24 @@ mod tests {
         assert!(changed);
         assert_eq!(app.project().issues.len(), 1, "adopt, never duplicate");
         assert!(app.project().issues[0].has_pr_number(42424));
+    }
+
+    #[test]
+    fn a_pr_on_a_branch_named_after_the_cards_linear_ticket_is_adopted() {
+        let mut issue = test_issue("bork-7", Column::InProgress);
+        issue
+            .linear_links
+            .push(crate::types::LinkedLinear::from_identifier(
+                "ENG-55".to_string(),
+            ));
+        let mut app = test_app(vec![issue]);
+        app.project_mut().live.user_prs = vec![test_pr(42425, "eng-55/parse-errors")];
+        app.project_mut().live.pr_poll_done = true;
+
+        app.project_mut().sync_prs_as_issues();
+
+        assert_eq!(app.project().issues.len(), 1, "adopt, never duplicate");
+        assert!(app.project().issues[0].has_pr_number(42425));
     }
 
     #[test]
