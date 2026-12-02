@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Mutex;
 
 use crate::app::Project;
 use crate::config;
@@ -191,4 +192,50 @@ impl Project {
         }
         adopted
     }
+}
+
+/// Polls between clearing the identifiers Linear didn't return, so a ticket
+/// created or shared after its card was linked still resolves (~15 minutes).
+pub(crate) const LINEAR_LOOKUP_MISS_RESET_POLLS: u32 = 20;
+
+/// Publish the identifiers every board holds without a Linear id for the
+/// Linear worker's next poll.
+pub(crate) fn sync_linear_lookup(app: &crate::app::App, lookup: &Mutex<Vec<String>>) {
+    let mut unresolved: Vec<String> = app
+        .projects
+        .iter()
+        .flat_map(|project| project.unresolved_linear_identifiers())
+        .collect();
+    unresolved.sort();
+    unresolved.dedup();
+    if let Ok(mut shared) = lookup.lock() {
+        *shared = unresolved;
+    }
+}
+
+/// Best-effort like the unassigned fetch: a failed lookup retries next poll.
+pub(crate) fn look_up_identifiers(
+    wanted: &[String],
+    misses: &mut HashSet<String>,
+) -> Vec<crate::external::linear::LinearIssue> {
+    let asking: Vec<String> = wanted
+        .iter()
+        .filter(|identifier| !misses.contains(*identifier))
+        .cloned()
+        .collect();
+    if asking.is_empty() {
+        return Vec::new();
+    }
+    let Ok(found) = crate::external::linear::fetch_issues_by_identifier(&asking) else {
+        return Vec::new();
+    };
+    for identifier in &asking {
+        if !found
+            .iter()
+            .any(|issue| issue.identifier.eq_ignore_ascii_case(identifier))
+        {
+            misses.insert(identifier.clone());
+        }
+    }
+    found
 }

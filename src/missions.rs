@@ -1,9 +1,13 @@
 //! Missions: a coordinator card with member cards, the shared context in
 //! `plans/<mission-id>/`, and mission control's handoff and restart.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
+use std::thread;
+
+use clap::Subcommand;
 
 use crate::app::{ActionContext, App, InputMode, LinkPickerState, PickerPurpose, Project};
 use crate::config;
@@ -604,4 +608,196 @@ impl App {
         });
         self.input_mode = InputMode::LinkPicker;
     }
+}
+
+/// Collect notes about mission members on every board, then on a background
+/// thread append them to each mission's notes file, rewrite changed cards
+/// files and type the due nudges.
+/// A nudge is skipped while someone is attached to the session (they may be
+/// typing there); the notes stay in the file either way.
+pub(crate) fn deliver_mission_notes(app: &mut crate::app::App) {
+    let now = std::time::Instant::now();
+    for project in &mut app.projects {
+        project.collect_mission_notes();
+        let due = project.take_due_mission_notes(now);
+        let cards = project.take_changed_mission_cards();
+        if due == crate::mission_notes::DueNotes::default() && cards.is_empty() {
+            continue;
+        }
+        let project_root = project.config.project_root.clone();
+        let main_dir = project.config.main_dir();
+        thread::spawn(move || {
+            let mut failures = Vec::new();
+            for (mission_id, cards) in &cards {
+                if let Err(e) = crate::ops::write_mission_cards(&project_root, mission_id, cards) {
+                    failures.push(format!("cards for mission {mission_id} not saved: {e:#}"));
+                }
+            }
+            let pr_states = final_pr_states(&main_dir, &due.writes, &mut failures);
+            for (mission_id, notes) in &due.writes {
+                let notes: Vec<String> = notes
+                    .iter()
+                    .map(|note| {
+                        note.resolved(note.pr_to_check.and_then(|n| pr_states.get(&n).copied()))
+                    })
+                    .collect();
+                if let Err(e) = crate::ops::append_mission_notes(&project_root, mission_id, &notes)
+                {
+                    failures.push(format!("notes for mission {mission_id} not saved: {e:#}"));
+                }
+            }
+            for nudge in &due.nudges {
+                if crate::external::tmux::session_attached(&nudge.session_name) {
+                    continue;
+                }
+                let text = crate::mission_notes::nudge_text(&nudge.mission_id);
+                if let Err(e) =
+                    crate::ops::type_into_agent(&project_root, &nudge.session_name, &text)
+                {
+                    failures.push(format!("mission {} not nudged: {e:#}", nudge.mission_id));
+                }
+            }
+            config::append_error_log(&project_root, &failures);
+        });
+    }
+}
+
+/// How the PRs that notes ask about ended, by number. Empty when no note asks
+/// or GitHub can't be reached; the notes are then written without it.
+pub(crate) fn final_pr_states(
+    main_dir: &std::path::Path,
+    writes: &[(String, Vec<crate::mission_notes::Note>)],
+    failures: &mut Vec<String>,
+) -> HashMap<u32, crate::types::PrState> {
+    let numbers: Vec<u32> = writes
+        .iter()
+        .flat_map(|(_, notes)| notes.iter().filter_map(|note| note.pr_to_check))
+        .collect();
+    if numbers.is_empty() {
+        return HashMap::new();
+    }
+    let mut prs = Vec::new();
+    if let Err(e) = crate::external::github::fetch_missing_prs(main_dir, &numbers, &mut prs) {
+        failures.push(format!("PR states for mission notes not fetched: {e}"));
+    }
+    prs.into_iter().map(|pr| (pr.number, pr.state)).collect()
+}
+
+pub(crate) fn run_mission_command(command: MissionCommand) -> anyhow::Result<()> {
+    let project_root = config::find_project_root();
+
+    match command {
+        MissionCommand::Add {
+            mission_id,
+            issue_ids,
+        } => {
+            let mission_id = crate::ops::assign_mission(&project_root, &mission_id, &issue_ids)?;
+            println!("Added {} to mission {}", issue_ids.join(", "), mission_id);
+            Ok(())
+        }
+        MissionCommand::Remove { issue_id } => {
+            let issue = crate::ops::leave_mission(&project_root, &issue_id)?;
+            println!("Removed {} from its mission", issue.id);
+            Ok(())
+        }
+        MissionCommand::Link { args, note } => {
+            let (mission_id, url) = match args.as_slice() {
+                [url] => (session_mission_id()?, url.as_str()),
+                [mission_id, url] => (mission_id.clone(), url.as_str()),
+                _ => anyhow::bail!("expected `[mission-id] <url>`"),
+            };
+            let path =
+                crate::ops::add_mission_link(&project_root, &mission_id, url, note.as_deref())?;
+            println!("Saved link to {}", path.display());
+            Ok(())
+        }
+        MissionCommand::Show { mission_id } => {
+            let mission_id = match mission_id {
+                Some(id) => id,
+                None => session_mission_id()?,
+            };
+            println!("{}", crate::ops::show_mission(&project_root, &mission_id)?);
+            Ok(())
+        }
+        MissionCommand::Handoff { mission_id } => {
+            let session_name = crate::ops::request_mission_handoff(&project_root, &mission_id)?;
+            println!("Asked {session_name} to write a handoff. Restart it with `bork mission restart {mission_id}` once it replies HANDOFF READY.");
+            Ok(())
+        }
+        MissionCommand::Restart { mission_id } => {
+            let session_name = crate::ops::restart_mission(&project_root, &mission_id)?;
+            println!("Restarted mission control in {session_name}");
+            Ok(())
+        }
+        MissionCommand::Notes { mission_id, state } => {
+            let on = state == "on";
+            let mission_id = crate::ops::set_mission_notes(&project_root, &mission_id, on)?;
+            println!("Notes to {mission_id}'s mission control are {state}");
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn session_mission_id() -> anyhow::Result<String> {
+    crate::session_issue_id().ok_or_else(|| {
+        anyhow::anyhow!("no mission id given and BORK_ISSUE_ID is not set; pass the mission id")
+    })
+}
+
+#[derive(Subcommand)]
+pub(crate) enum MissionCommand {
+    /// Add issues to a mission
+    Add {
+        /// Mission ID (e.g. bork-1)
+        mission_id: String,
+
+        /// Issue IDs to add (e.g. bork-3 bork-4)
+        #[arg(required = true)]
+        issue_ids: Vec<String>,
+    },
+
+    /// Take an issue out of its mission
+    Remove {
+        /// Issue ID (e.g. bork-3)
+        issue_id: String,
+    },
+
+    /// Save a reference (Slack thread, doc, dashboard) to a mission's links.md
+    Link {
+        /// Optional mission ID (defaults to BORK_ISSUE_ID), then the link
+        #[arg(num_args = 1..=2, value_names = ["MISSION_ID", "URL"], required = true)]
+        args: Vec<String>,
+
+        /// What the link is, on one line
+        #[arg(long)]
+        note: Option<String>,
+    },
+
+    /// Show a mission's scope, members and saved links
+    Show {
+        /// Mission ID (defaults to BORK_ISSUE_ID)
+        mission_id: Option<String>,
+    },
+
+    /// Ask a running mission control to write a handoff into its plan
+    Handoff {
+        /// Mission ID (e.g. bork-1)
+        mission_id: String,
+    },
+
+    /// Replace mission control with a fresh session that starts from its files
+    Restart {
+        /// Mission ID (e.g. bork-1)
+        mission_id: String,
+    },
+
+    /// Turn the board's notes about member cards to mission control on or off
+    Notes {
+        /// Mission ID (e.g. bork-1)
+        mission_id: String,
+
+        /// on or off
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
