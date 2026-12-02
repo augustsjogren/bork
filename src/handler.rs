@@ -4527,11 +4527,8 @@ mod tests {
         size: crate::app::CardSize,
         selected: bool,
     ) -> Vec<String> {
-        use crate::ui::card::{render_card, CardContext, CARD_HEIGHT, CARD_HEIGHT_MEDIUM};
-        let height = match size {
-            crate::app::CardSize::Full => CARD_HEIGHT,
-            crate::app::CardSize::Medium => CARD_HEIGHT_MEDIUM,
-        };
+        use crate::ui::card::{card_height, render_card, CardContext};
+        let height = card_height(issue, size);
         let context = CardContext {
             issue,
             selected,
