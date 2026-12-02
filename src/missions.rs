@@ -5,10 +5,11 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 
+use crate::app::{ActionContext, App, InputMode, LinkPickerState, PickerPurpose, Project};
 use crate::config;
 use crate::external::agent;
 use crate::ops::*;
-use crate::types::{Issue, IssueKind};
+use crate::types::{Column, Issue, IssueKind};
 
 /// The mission `issue` belongs to, when its `mission_id` still names a
 /// Mission and `issue` isn't a coordinator itself. Ids are kept across kind
@@ -431,4 +432,176 @@ pub fn show_mission(project_root: &Path, mission_id: &str) -> anyhow::Result<Str
     }
 
     Ok(out)
+}
+
+/// The mission's own card or one of its members: what the board shows while
+/// `mission_filter` names `mission_id`.
+pub(crate) fn in_mission_view(issue: &Issue, mission_id: &str) -> bool {
+    issue.id.eq_ignore_ascii_case(mission_id) || crate::ops::is_member_of(issue, mission_id)
+}
+
+/// How many of a mission's newest notes the notes popup shows.
+const MISSION_NOTES_SHOWN: usize = 50;
+
+impl Project {
+    pub fn is_mission_filtered(&self, mission_id: &str) -> bool {
+        self.mission_filter
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(mission_id))
+    }
+
+    /// Missions shown in the sidebar: orchestrators not yet in Done, in board
+    /// order.
+    pub fn open_missions(&self) -> impl Iterator<Item = &Issue> {
+        self.issues
+            .iter()
+            .filter(|issue| issue.kind == IssueKind::Mission && issue.column != Column::Done)
+    }
+}
+
+impl App {
+    /// Sidebar rows run through every project, then the active project's
+    /// open missions.
+    pub fn sidebar_row_count(&self) -> usize {
+        self.projects.len() + self.active_project().open_missions().count()
+    }
+
+    /// The selected sidebar row's mission, when the selection is in the
+    /// Missions section.
+    pub fn sidebar_selected_mission_id(&self) -> Option<String> {
+        let selected = self.sidebar.as_ref()?.selected;
+        let mission_row = selected.checked_sub(self.projects.len())?;
+        self.active_project()
+            .open_missions()
+            .nth(mission_row)
+            .map(|mission| mission.id.clone())
+    }
+
+    pub fn set_mission_filter(&mut self, mission_id: Option<String>) {
+        let query = self.search_query.clone();
+        let project = self.active_project_mut();
+        project.mission_filter = mission_id;
+        project.clamp_all_rows(&query);
+    }
+
+    pub(crate) fn select_sidebar_mission(&mut self, mission_id: &str) {
+        let row = self
+            .active_project()
+            .open_missions()
+            .position(|mission| mission.id.eq_ignore_ascii_case(mission_id))
+            .map(|position| self.projects.len() + position);
+        if let (Some(sidebar), Some(row)) = (self.sidebar.as_mut(), row) {
+            sidebar.selected = row;
+        }
+    }
+
+    /// Toggle the board filter to the selected card's mission: the mission
+    /// itself when a mission card is selected, otherwise the one it belongs to.
+    pub fn toggle_mission_filter(&mut self, ctx: &ActionContext) {
+        let query = self.search_query.clone();
+        let mission_id = if self.context_project(ctx).mission_filter.is_some() {
+            None
+        } else {
+            let Some(mission) = self.selected_card_mission(ctx) else {
+                self.set_warning("Card isn't in a mission");
+                return;
+            };
+            Some(mission.id.clone())
+        };
+        let project = self.context_project_mut(ctx);
+        project.mission_filter = mission_id;
+        project.clamp_all_rows(&query);
+    }
+
+    /// Show the newest notes of the filtered mission, or else of the selected
+    /// card's mission, in the scrollable popup.
+    pub fn open_mission_notes(&mut self, ctx: &ActionContext) {
+        let project = self.context_project(ctx);
+        let filtered = project
+            .mission_filter
+            .as_deref()
+            .and_then(|id| project.issues.iter().find(|issue| issue.id == id));
+        let Some(mission) = filtered.or_else(|| self.selected_card_mission(ctx)) else {
+            self.set_warning("Card isn't in a mission");
+            return;
+        };
+        let title = format!("Notes: {}", mission.title);
+        let notes = crate::ops::recent_mission_notes(
+            &project.config.project_root,
+            &mission.id,
+            MISSION_NOTES_SHOWN,
+        );
+        match notes {
+            Ok(notes) if notes.is_empty() => self.open_text_popup(
+                title,
+                "No notes yet. bork adds one when a card in this mission changes.".into(),
+            ),
+            Ok(notes) => {
+                self.open_text_popup(title, notes.join("\n"));
+                self.debug_inspector_cursor = Some(0);
+            }
+            Err(e) => self.set_warning(format!("Couldn't read the mission's notes: {e:#}")),
+        }
+    }
+
+    /// Close the notes popup and move the board cursor to the card the
+    /// selected note is about.
+    pub fn open_card_from_note(&mut self, ctx: &ActionContext) {
+        let line = self.debug_inspector_cursor.and_then(|cursor| {
+            self.debug_inspector_json
+                .as_deref()
+                .and_then(|text| text.lines().nth(cursor))
+        });
+        let Some(card_id) = line.and_then(crate::mission_notes::note_card_id) else {
+            return;
+        };
+        let card_id = card_id.to_string();
+        self.close_debug_inspector();
+        let query = self.search_query.clone();
+        if !self.context_project_mut(ctx).select_issue(&card_id, &query) {
+            self.set_warning(format!("{card_id} isn't on the board"));
+        }
+    }
+
+    /// The selected card's mission: the card itself when it is a mission.
+    fn selected_card_mission(&self, ctx: &ActionContext) -> Option<&Issue> {
+        let project = self.context_project(ctx);
+        let issue = project.selected_issue(&self.search_query)?;
+        if issue.kind == IssueKind::Mission {
+            return Some(issue);
+        }
+        crate::ops::mission_of(&project.issues, issue)
+    }
+
+    /// Open the picker on the active project's open missions, for the
+    /// selected card or every marked one. Missions themselves can't join a
+    /// mission, so they are left out of the targets.
+    pub fn open_mission_picker(&mut self, ctx: &ActionContext) {
+        let query = self.search_query.clone();
+        let project = self.context_project(ctx);
+        let Some(anchor) = project.selected_issue(&query) else {
+            return;
+        };
+        if project.open_missions().next().is_none() {
+            self.set_warning("No missions yet: create a card with kind Mission first");
+            return;
+        }
+        let issue_ids: Vec<String> = project
+            .target_issues(&query)
+            .into_iter()
+            .filter(|issue| !issue.kind.is_coordinator())
+            .map(|issue| issue.id.clone())
+            .collect();
+        if issue_ids.is_empty() {
+            self.set_warning("Orchestrators and missions can't join a mission");
+            return;
+        }
+        self.link_picker = Some(LinkPickerState {
+            anchor_id: anchor.id.clone(),
+            search: String::new(),
+            selected: 0,
+            purpose: PickerPurpose::Mission { issue_ids },
+        });
+        self.input_mode = InputMode::LinkPicker;
+    }
 }
