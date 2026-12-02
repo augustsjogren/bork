@@ -418,6 +418,9 @@ fn format_bottom_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
     if ctx.ports.is_some_and(|ports| !ports.is_empty()) {
         right.push("🔌".to_string());
     }
+    if let Some(idle) = ctx.project.idle_for(issue, crate::app::unix_now()) {
+        right.push(format!("idle {}d", idle / 86_400));
+    }
     // Drop secondary indicators first when the footer gets narrow.
     while right.len() > 1 && Span::raw(right.join(" ")).width() + 10 > max_width {
         right.remove(0);

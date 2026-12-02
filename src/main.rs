@@ -2985,6 +2985,8 @@ fn drain_project_workers(
         });
     }
 
+    project.record_activity(now);
+
     // --- Clear Done cards past their TTL ---
     // One thread per batch clears cards in turn, so a first sweep over a long
     // Done column doesn't run every teardown at once.

@@ -581,6 +581,11 @@ pub struct Issue {
     pub worktree: Option<String>,
     #[serde(default)]
     pub done_at: Option<u64>,
+    /// Last time bork saw this card active: a column move, an agent status
+    /// change or a PR update. Saved so the card's idle time survives its
+    /// session ending. `None` until bork first sees the card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_at: Option<u64>,
     /// Agent session IDs keyed by the agent that created them. Switching
     /// agents keeps every agent's session resumable; only the entry for the
     /// current `agent_kind` is ever used to resume.
@@ -707,6 +712,7 @@ impl Issue {
             prompt: None,
             worktree: None,
             done_at: None,
+            activity_at: None,
             sessions: BTreeMap::new(),
             session_dirs: BTreeMap::new(),
             pruned_at: None,
@@ -757,6 +763,7 @@ impl Issue {
             }],
             pr_import_baseline: Some(baseline.clone()),
             agent_mode: baseline.agent_mode,
+            activity_at: self.activity_at,
             ..Self::new(
                 &self.id,
                 &baseline.title,
@@ -810,6 +817,7 @@ impl Issue {
         let was_done = self.column == Column::Done;
         let now_done = column == Column::Done;
         self.column = column;
+        self.activity_at = Some(now);
         if now_done && !was_done {
             self.done_at = Some(now);
         } else if !now_done && was_done {
