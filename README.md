@@ -304,7 +304,7 @@ bork update --check   # force a fresh check without pulling
 |-----|--------|
 | `n` | Create new issue |
 | `e` | Edit selected issue |
-| `d` | Delete issue (with confirmation) |
+| `d` | Delete issue (with confirmation). A card with a worktree is archived first: session killed, teardown run, worktree removed |
 | `A` | Archive issue: kill session, run teardown, remove worktree, move to Done (with confirmation; offers to force it when the worktree is dirty or the teardown fails) |
 | `x` | Kill session (with confirmation) |
 | `M` | On a card that isn't a mission, or with cards marked: pick a mission to put them in. A ticked mission already holds them all, and picking it takes them out. On a mission card with nothing marked: ask mission control for a handoff; press again to restart it with a fresh session (with confirmation) |
