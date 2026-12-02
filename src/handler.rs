@@ -4599,7 +4599,9 @@ mod tests {
         let rows = card_rows(&app, &member, 44, crate::app::CardSize::Full);
 
         let footer = &rows[rows.len() - 2];
-        assert!(footer.contains("◈ ENG-4140 ◆ Roadmap"), "{footer}");
+        assert!(footer.contains("◆ Roadmap"), "{footer}");
+        assert!(!footer.contains('◈'), "{footer}");
+        assert!(rows[0].contains("ENG-4140"), "{}", rows[0]);
     }
 
     #[test]
@@ -4618,16 +4620,19 @@ mod tests {
 
     #[test]
     fn a_narrow_member_card_drops_the_mission_chip_before_the_linear_id() {
-        let (app, member) = member_card_app();
+        let (app, mut member) = member_card_app();
+        member
+            .linear_links
+            .push(LinkedLinear::from_identifier("ENG-4141".into()));
 
         let too_narrow = card_rows(&app, &member, 24, crate::app::CardSize::Full);
         let just_enough = card_rows(&app, &member, 25, crate::app::CardSize::Full);
 
         let footer = &too_narrow[too_narrow.len() - 2];
-        assert!(footer.contains("◈ ENG-4140"), "{footer}");
+        assert!(footer.contains("◈ ENG-4141"), "{footer}");
         assert!(!footer.contains('◆'), "{footer}");
         let footer = &just_enough[just_enough.len() - 2];
-        assert!(footer.contains("◈ ENG-4140 ◆ Roa..."), "{footer}");
+        assert!(footer.contains("◈ ENG-4141 ◆ Roa..."), "{footer}");
     }
 
     #[test]
@@ -4715,7 +4720,8 @@ mod tests {
                 for width in [28, 44, 70] {
                     let rows = card_rows(&app, &issue, width, size);
                     let footer = &rows[rows.len() - 2];
-                    assert!(footer.contains("∞1 ◈"), "{footer}");
+                    assert!(footer.contains("∞1"), "{footer}");
+                    assert!(!footer.contains('◈'), "{footer}");
                     assert!(!footer.contains("s expand"), "{footer}");
                     assert!(!rows[2].contains('∞'));
                     let kind_label = match kind {
@@ -4725,12 +4731,10 @@ mod tests {
                         IssueKind::Agentic => "",
                         IssueKind::Cloud => "cloud",
                     };
+                    assert!(rows[0].contains("DOCS-3902"), "{}", rows[0]);
                     if !kind_label.is_empty() {
-                        assert!(rows[0].contains(&format!("bork-1 · {kind_label}")));
+                        assert!(rows[0].contains(&format!("DOCS-3902 · {kind_label}")));
                         assert!(!rows[2].to_lowercase().contains(kind_label));
-                    }
-                    if width >= 44 {
-                        assert!(footer.contains("DOCS-3902"));
                     }
                     if size == crate::app::CardSize::Full {
                         assert!(rows[3].contains("┌ #1"));
