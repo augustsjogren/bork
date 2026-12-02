@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use crate::app::{App, CardSize, Project};
 use crate::types::Column;
-use crate::ui::card::{self, CARD_HEIGHT, CARD_HEIGHT_MEDIUM};
+use crate::ui::card;
 use crate::ui::styles;
 
 const MIN_SWIMLANE_HEIGHT: u16 = 3;
@@ -14,13 +14,6 @@ const MIN_SWIMLANE_HEIGHT: u16 = 3;
 const CARD_GAP_X: u16 = 1;
 /// Blank columns between neighbouring board columns.
 const COLUMN_GAP: u16 = 1;
-
-fn effective_card_height(card_size: CardSize) -> u16 {
-    match card_size {
-        CardSize::Full => CARD_HEIGHT,
-        CardSize::Medium => CARD_HEIGHT_MEDIUM,
-    }
-}
 
 pub fn render_board(
     frame: &mut Frame,
@@ -127,7 +120,10 @@ fn render_column(
     let issues = project.issues_in_column(column, search_query);
     let count = issues.len();
     let selected_row = project.selected_row[column.index()];
-    let card_h = effective_card_height(card_size);
+    let heights: Vec<u16> = issues
+        .iter()
+        .map(|(_, issue)| card::card_height(issue, card_size))
+        .collect();
 
     let border_style = styles::card_border_style(is_selected_col, false);
     let title_style = styles::column_header_style(is_selected_col);
@@ -153,22 +149,15 @@ fn render_column(
         return;
     }
 
-    let max_cards = (inner.height / card_h) as usize;
-    if max_cards == 0 {
+    if heights.iter().all(|&card_h| card_h > inner.height) {
         return;
     }
 
     let review_boundary = issues
         .iter()
         .position(|(_, issue)| issue.is_review_import());
-    let (viewport_start, viewport_end) = compute_viewport(
-        selected_row,
-        count,
-        max_cards,
-        card_h,
-        inner.height,
-        review_boundary,
-    );
+    let (viewport_start, viewport_end) =
+        compute_viewport(selected_row, &heights, inner.height, review_boundary);
 
     let has_above = viewport_start > 0;
     let has_below = viewport_end < count;
@@ -191,15 +180,18 @@ fn render_column(
     let review_divider_before =
         review_boundary.filter(|&boundary| boundary > viewport_start && boundary < viewport_end);
 
+    let mut cards_above = 0u16;
     for (visible_idx, (_global_idx, issue)) in
         issues[viewport_start..viewport_end].iter().enumerate()
     {
         let absolute_idx = viewport_start + visible_idx;
+        let card_h = heights[absolute_idx];
         let divider_rows: u16 = match review_divider_before {
             Some(boundary) if absolute_idx >= boundary => 1,
             _ => 0,
         };
-        let card_y = inner.y + y_offset + (visible_idx as u16 * card_h) + divider_rows;
+        let card_y = inner.y + y_offset + cards_above + divider_rows;
+        cards_above += card_h;
         if card_y + card_h > inner.y + inner.height {
             break;
         }
@@ -254,26 +246,35 @@ fn render_column(
 }
 
 /// Compute the `[start, end)` window of cards to render, keeping
-/// `selected_row` visible.
+/// `selected_row` visible. `heights` holds every card's height in column
+/// order.
 ///
-/// `max_cards` is `inner_height / card_h` (a floor division), which already
-/// ignores any leftover slack rows. Two things can each need one more row
-/// than that floor division leaves: the "N more above" indicator whenever
-/// the window doesn't start at row 0, and a review-divider row falling
-/// inside the window. When there truly isn't slack to absorb either, the
-/// window drops its top card to free a full card's height — always more
-/// than the single row either one needs. Skipped when `selected_row` is the
-/// only row in the window: keeping the selection visible outranks both.
+/// The first window is the most cards ending at `selected_row` that fit,
+/// extended downward while whole cards still fit, which ignores any
+/// leftover slack rows. Two things can each need one more row than that
+/// leaves: the "N more above" indicator whenever the window doesn't start
+/// at row 0, and a review-divider row falling inside the window. When there
+/// truly isn't slack to absorb either, the window drops its top card to
+/// free a card's height — always more than the single row either one needs.
+/// Skipped when `selected_row` is the only row in the window: keeping the
+/// selection visible outranks both.
 fn compute_viewport(
     selected_row: usize,
-    count: usize,
-    max_cards: usize,
-    card_h: u16,
+    heights: &[u16],
     inner_height: u16,
     review_boundary: Option<usize>,
 ) -> (usize, usize) {
-    let mut start = selected_row.saturating_sub(max_cards.saturating_sub(1));
-    let end = (start + max_cards).min(count);
+    let count = heights.len();
+    let selected_row = selected_row.min(count.saturating_sub(1));
+    let rows = |start: usize, end: usize| heights[start..end].iter().sum::<u16>();
+
+    let mut start = (0..selected_row)
+        .find(|&start| rows(start, selected_row + 1) <= inner_height)
+        .unwrap_or(selected_row);
+    let mut end = selected_row + 1;
+    while end < count && rows(start, end + 1) <= inner_height {
+        end += 1;
+    }
 
     // The window must leave a row for the "more above" indicator whenever it
     // doesn't start at row 0, and another for the review divider whenever one
@@ -285,7 +286,7 @@ fn compute_viewport(
         let has_above = start > 0;
         let divider_crossed = review_boundary.is_some_and(|b| b > start && b < end);
         let extra_rows = u16::from(has_above) + u16::from(divider_crossed);
-        let rows_needed = (end - start) as u16 * card_h + extra_rows;
+        let rows_needed = rows(start, end) + extra_rows;
 
         if rows_needed <= inner_height || start >= selected_row {
             break;
@@ -305,7 +306,7 @@ mod tests {
         // 10 issues, 4-card window, scrolled to the last row, zero slack
         // (28 == 4 * 7): the naive window leaves no room for the "more
         // above" indicator, so it drops to 3 cards to free one.
-        let (start, end) = compute_viewport(9, 10, 4, 7, 28, None);
+        let (start, end) = compute_viewport(9, &[7; 10], 28, None);
         assert_eq!((start, end), (7, 10));
     }
 
@@ -315,7 +316,7 @@ mod tests {
         // 28), but the above-indicator and the divider both fall inside this
         // window, so together they need two extra rows, not one. One row of
         // slack isn't enough: the window must still shrink.
-        let (start, end) = compute_viewport(9, 10, 4, 7, 29, Some(7));
+        let (start, end) = compute_viewport(9, &[7; 10], 29, Some(7));
         assert_eq!((start, end), (7, 10));
     }
 
@@ -323,7 +324,7 @@ mod tests {
     fn viewport_divider_without_slack_shrinks_to_keep_selection_visible() {
         // No slack (inner_height == max_cards * card_h exactly): the divider
         // crossing the window must shrink it by one card from the top.
-        let (start, end) = compute_viewport(9, 10, 4, 7, 28, Some(7));
+        let (start, end) = compute_viewport(9, &[7; 10], 28, Some(7));
         assert_eq!((start, end), (7, 10));
         assert!(end > 9); // selection (row 9) still inside [start, end)
     }
@@ -333,7 +334,7 @@ mod tests {
         // Boundary sits above the visible window entirely (already scrolled
         // past it), so it draws no divider row here — but zero slack still
         // forces the above-indicator shrink independent of the divider.
-        let (start, end) = compute_viewport(9, 10, 4, 7, 28, Some(2));
+        let (start, end) = compute_viewport(9, &[7; 10], 28, Some(2));
         assert_eq!((start, end), (7, 10));
     }
 
@@ -342,17 +343,35 @@ mod tests {
         // The selected card is the window's own top row (row 0 of a fully
         // shown 5-card list): dropping the top card to fit the divider would
         // evict the selection itself, so the shrink is skipped even though
-        // the divider technically overflows (5 * 7 + 1 = 36 > 34).
-        let (start, end) = compute_viewport(0, 5, 5, 7, 34, Some(2));
-        assert_eq!((start, end), (0, 5));
+        // the divider technically overflows (4 * 7 + 1 = 29 > 28).
+        let (start, end) = compute_viewport(0, &[7; 4], 28, Some(2));
+        assert_eq!((start, end), (0, 4));
     }
 
     #[test]
     fn viewport_no_scroll_needed_ignores_divider_with_slack() {
         // Everything fits already (count < max_cards): a divider mid-list
         // must not artificially hide the first card.
-        let (start, end) = compute_viewport(4, 5, 10, 7, 70, Some(2));
+        let (start, end) = compute_viewport(4, &[7; 5], 70, Some(2));
         assert_eq!((start, end), (0, 5));
+    }
+
+    #[test]
+    fn short_mission_cards_leave_room_for_more_cards() {
+        // Three 4-row missions and five 7-row cards in 40 rows: 12 + 4 * 7
+        // = 40, so the first seven cards fit where uniform 7-row cards
+        // would show five.
+        let heights = [4, 4, 4, 7, 7, 7, 7, 7];
+        assert_eq!(compute_viewport(0, &heights, 40, None), (0, 7));
+    }
+
+    #[test]
+    fn scrolling_past_short_cards_keeps_the_selection_in_view() {
+        // Selecting the last card: 1 above-indicator row + 4 * 7 = 29 fits
+        // in 30, while a fifth card above (a mission, 4 rows) would need 33.
+        let heights = [4, 4, 4, 7, 7, 7, 7, 7];
+        let (start, end) = compute_viewport(7, &heights, 30, None);
+        assert_eq!((start, end), (4, 8));
     }
 
     /// Mirrors `render_column`'s per-card row math to prove the selected
@@ -363,8 +382,8 @@ mod tests {
     /// selection simply never appeared.
     #[test]
     fn selected_card_row_never_overflows_inner_height() {
-        let (max_cards, card_h, inner_height) = (4u16, 7u16, 28u16);
-        let (start, end) = compute_viewport(9, 10, max_cards as usize, card_h, inner_height, None);
+        let (card_h, inner_height) = (7u16, 28u16);
+        let (start, end) = compute_viewport(9, &[card_h; 10], inner_height, None);
         let has_above = start > 0;
         let y_offset = if has_above { 1 } else { 0 };
         let selected_visible_idx = (9 - start) as u16;
@@ -384,16 +403,9 @@ mod tests {
     /// silently dropped it.
     #[test]
     fn selected_card_row_never_overflows_inner_height_with_divider() {
-        let (max_cards, card_h, inner_height) = (4u16, 7u16, 29u16);
+        let (card_h, inner_height) = (7u16, 29u16);
         let boundary = 7;
-        let (start, end) = compute_viewport(
-            9,
-            10,
-            max_cards as usize,
-            card_h,
-            inner_height,
-            Some(boundary),
-        );
+        let (start, end) = compute_viewport(9, &[card_h; 10], inner_height, Some(boundary));
         let has_above = start > 0;
         let divider_crossed = boundary > start && boundary < end;
         let y_offset = u16::from(has_above) + u16::from(divider_crossed);

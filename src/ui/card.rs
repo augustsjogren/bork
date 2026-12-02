@@ -12,6 +12,19 @@ use crate::ui::styles;
 
 pub const CARD_HEIGHT: u16 = 7;
 pub const CARD_HEIGHT_MEDIUM: u16 = 6;
+/// A mission card holds its title and one status line: its members carry the
+/// PRs and tickets.
+pub const MISSION_CARD_HEIGHT: u16 = 4;
+
+pub fn card_height(issue: &Issue, card_size: CardSize) -> u16 {
+    if issue.kind == IssueKind::Mission {
+        return MISSION_CARD_HEIGHT;
+    }
+    match card_size {
+        CardSize::Full => CARD_HEIGHT,
+        CardSize::Medium => CARD_HEIGHT_MEDIUM,
+    }
+}
 
 pub struct CardContext<'a> {
     pub issue: &'a Issue,
@@ -87,10 +100,29 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
 
     let max_width = inner.width as usize;
 
+    if ctx.issue.kind == IssueKind::Mission {
+        render_mission(frame, ctx, inner, max_width, title_style);
+        return;
+    }
     match card_size {
         CardSize::Full => render_full(frame, ctx, inner, max_width, title_style),
         CardSize::Medium => render_medium(frame, ctx, inner, max_width, title_style),
     }
+}
+
+fn render_mission(
+    frame: &mut Frame,
+    ctx: &CardContext,
+    inner: Rect,
+    max_width: usize,
+    title_style: Style,
+) {
+    let mut status = format_status_line(ctx);
+    status
+        .spans
+        .extend(format_bottom_line(ctx, max_width).spans);
+    let lines = vec![card_title_line(ctx, max_width, title_style), status];
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// The card's title row. A mission's title leads with the sidebar's mission
