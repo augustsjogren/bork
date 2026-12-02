@@ -188,6 +188,10 @@ pub struct LiveState {
     /// every ~2s, so without a cap the cleanup loop would spawn a kill thread
     /// forever. Cleared when the session finally disappears.
     pub cleanup_attempts: HashMap<String, u32>,
+    /// Done cards the TTL already tried to clear this run. A clear that stops
+    /// short (say, a dirty worktree) leaves the card in Done; without this it
+    /// would retry every tick.
+    pub done_clear_attempted: HashSet<String>,
     /// Live run state of Cursor cloud agents, keyed by agent id. Never
     /// persisted; durable facts live on `Issue.cloud`.
     pub cloud_runs: HashMap<String, CloudRunInfo>,
@@ -2091,6 +2095,32 @@ impl Project {
                     < MAX_CLEANUP_ATTEMPTS
             })
             .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// Done cards past `done_card_ttl` that the background sweep should clear.
+    /// Anything still asking for attention, running a session, coordinating
+    /// other cards or picked out by hand stays.
+    pub fn done_cards_to_clear(&self, now: u64) -> Vec<Issue> {
+        let ttl = self.config.done_card_ttl;
+        if ttl == 0 {
+            return Vec::new();
+        }
+        self.issues
+            .iter()
+            .filter(|issue| {
+                issue.column == Column::Done
+                    && issue
+                        .done_at
+                        .is_some_and(|done_at| now.saturating_sub(done_at) >= ttl)
+                    && !issue.kind.is_coordinator()
+                    && !self.needs_you(issue)
+                    && !self.is_session_alive(&issue.session_name(&self.config.project_name))
+                    && !self.marked_issues.contains(&issue.id.to_lowercase())
+                    && !self.worktrees_in_flight.contains(&issue.id)
+                    && !self.live.done_clear_attempted.contains(&issue.id)
+            })
+            .cloned()
             .collect()
     }
 
@@ -4123,6 +4153,7 @@ mod tests {
             base_branch: "main".to_string(),
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
+            done_card_ttl: 0,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,
@@ -8096,6 +8127,76 @@ mod tests {
         );
     }
 
+    const DAY: u64 = 86_400;
+
+    fn done_card(id: &str, done_at: u64) -> Issue {
+        let mut issue = test_issue(id, Column::Done);
+        issue.done_at = Some(done_at);
+        issue
+    }
+
+    fn cleared_ids(app: &App, now: u64) -> Vec<String> {
+        app.project()
+            .done_cards_to_clear(now)
+            .into_iter()
+            .map(|issue| issue.id)
+            .collect()
+    }
+
+    #[test]
+    fn done_cards_past_the_ttl_are_cleared_and_fresh_ones_stay() {
+        let mut app = test_app(vec![
+            done_card("bork-1", 0),
+            done_card("bork-2", 2 * DAY + 1),
+            test_issue("bork-3", Column::CodeReview),
+        ]);
+        app.project_mut().config.done_card_ttl = 3 * DAY;
+
+        assert_eq!(cleared_ids(&app, 3 * DAY), vec!["bork-1"]);
+    }
+
+    #[test]
+    fn a_zero_done_card_ttl_keeps_every_done_card() {
+        let app = test_app(vec![done_card("bork-1", 0)]);
+
+        assert!(cleared_ids(&app, 100 * DAY).is_empty());
+    }
+
+    #[test]
+    fn done_cards_that_are_live_marked_or_coordinating_stay() {
+        let mut mission = done_card("bork-3", 0);
+        mission.kind = IssueKind::Mission;
+        let mut app = test_app(vec![
+            done_card("bork-1", 0),
+            done_card("bork-2", 0),
+            mission,
+            done_card("bork-4", 0),
+            done_card("bork-5", 0),
+        ]);
+        let project = app.project_mut();
+        project.config.done_card_ttl = DAY;
+        project
+            .live
+            .active_sessions
+            .insert("bork-bork-1".to_string());
+        project.marked_issues.insert("bork-2".to_string());
+        project
+            .live
+            .done_clear_attempted
+            .insert("bork-4".to_string());
+
+        assert_eq!(cleared_ids(&app, 2 * DAY), vec!["bork-5"]);
+    }
+
+    #[test]
+    fn a_done_review_asked_for_again_stays() {
+        let mut app = rerequested_review_in_done(true);
+        app.project_mut().config.done_card_ttl = DAY;
+        assert!(app.project().needs_you(&app.project().issues[0]));
+
+        assert!(cleared_ids(&app, 2 * DAY).is_empty());
+    }
+
     #[test]
     fn issues_needing_cleanup_not_in_done() {
         // Issue in InProgress should never be in cleanup list
@@ -9988,6 +10089,7 @@ mod tests {
             base_branch: "main".to_string(),
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
+            done_card_ttl: 0,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,

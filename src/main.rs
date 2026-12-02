@@ -1882,6 +1882,7 @@ const CONFIG_KEYS: &[(&str, ConfigKeyKind)] = &[
     ("auto_import_authored_prs", ConfigKeyKind::Bool),
     ("debug", ConfigKeyKind::Bool),
     ("done_session_ttl", ConfigKeyKind::U64),
+    ("done_card_ttl", ConfigKeyKind::U64),
     ("keep_deleted_days", ConfigKeyKind::U64),
     ("agent_kind", ConfigKeyKind::Agent),
     ("agent_mode", ConfigKeyKind::Mode),
@@ -1951,6 +1952,7 @@ fn resolved_config_value(config: &config::AppConfig, key: &str) -> Option<String
         "auto_import_authored_prs" => Some(config.auto_import_authored_prs.to_string()),
         "debug" => Some(config.debug.to_string()),
         "done_session_ttl" => Some(config.done_session_ttl.to_string()),
+        "done_card_ttl" => Some(config.done_card_ttl.to_string()),
         "keep_deleted_days" => Some(config.keep_deleted_days.to_string()),
         "agent_kind" => Some(config.agent_kind.to_string()),
         "agent_mode" => Some(
@@ -2980,6 +2982,25 @@ fn drain_project_workers(
                 format!("Auto-killed session '{}' (done TTL)", session_name),
                 format!("Session '{}' was already stopped", session_name),
             ));
+        });
+    }
+
+    // --- Clear Done cards past their TTL ---
+    // One thread per batch clears cards in turn, so a first sweep over a long
+    // Done column doesn't run every teardown at once.
+    let stale_done = project.done_cards_to_clear(now);
+    if !stale_done.is_empty() {
+        project
+            .live
+            .done_clear_attempted
+            .extend(stale_done.iter().map(|issue| issue.id.clone()));
+        let config = project.config.clone();
+        let project_id = project.id();
+        let tx = action_tx.clone();
+        thread::spawn(move || {
+            for issue in stale_done {
+                let _ = tx.send(handler::auto_clear_done_card(&config, &project_id, &issue));
+            }
         });
     }
 
