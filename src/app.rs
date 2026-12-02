@@ -2545,6 +2545,10 @@ pub enum ConfirmAction {
         /// issues while the confirm prompt is open.
         issue_ids: Vec<String>,
         project_id: ProjectId,
+        /// Some of the issues have a worktree: archive them all first
+        /// (session, teardown, worktree) so none is left on disk without a
+        /// card, then delete them.
+        remove_worktrees: bool,
     },
     /// Kill the session, run teardown, remove the worktree, then move the
     /// issue to Done. Stored by ID for the same reason as `DeleteIssue`.

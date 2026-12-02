@@ -816,11 +816,13 @@ fn handle_normal(
                 return PostAction::None;
             };
             let issue_ids = issues.iter().map(|issue| issue.id.clone()).collect();
+            let remove_worktrees = issues.iter().any(|issue| issue.worktree.is_some());
             app.start_confirm(
                 message,
                 ConfirmAction::DeleteIssue {
                     issue_ids,
                     project_id: ctx.project_id.clone(),
+                    remove_worktrees,
                 },
             );
             PostAction::None
@@ -3065,6 +3067,22 @@ fn handle_confirm(
                     ConfirmAction::DeleteIssue {
                         issue_ids,
                         project_id,
+                        remove_worktrees: true,
+                    } => run_confirmed(
+                        app,
+                        action_tx,
+                        project_id,
+                        &issue_ids,
+                        "Deleted",
+                        "issue",
+                        |config, project_id, issue| {
+                            clear_done_card(config, project_id, issue, false)
+                        },
+                    ),
+                    ConfirmAction::DeleteIssue {
+                        issue_ids,
+                        project_id,
+                        remove_worktrees: false,
                     } => run_confirmed(
                         app,
                         action_tx,
@@ -3506,20 +3524,25 @@ fn delete_confirm_message(project: &Project, issues: &[&Issue]) -> Option<String
                 details.push("session running".to_string());
             }
             if let Some(worktree) = issue.worktree.as_deref() {
-                details.push(format!(
-                    "'{worktree}' stays on disk, release it with X first"
-                ));
+                details.push(format!("removes worktree '{worktree}', runs teardown"));
             }
             format!("{}: {}", issue.id, issue.title)
         }
         _ => {
             let linked = issues.iter().filter(|issue| issue.has_links()).count();
             let live = issues.iter().filter(|issue| running(issue)).count();
+            let worktrees = issues
+                .iter()
+                .filter(|issue| issue.worktree.is_some())
+                .count();
             if linked > 0 {
                 details.push(format!("{linked} with links"));
             }
             if live > 0 {
                 details.push(format!("{live} running"));
+            }
+            if worktrees > 0 {
+                details.push(format!("removes {}", count_of(worktrees, "worktree")));
             }
             count_of(issues.len(), "issue")
         }
@@ -6395,27 +6418,61 @@ mod tests {
     }
 
     #[test]
-    fn delete_confirm_names_a_worktree_that_will_be_stranded() {
-        // `d` leaves the worktree on disk with no card pointing at it, so the
-        // prompt has to say which one and how to release it.
+    fn delete_with_a_worktree_removes_it_too() {
         let mut app = app_with_issues();
         app.project_mut().issues[0].attach_worktree("bork-1-fix".into());
 
         act(&mut app, Action::DeleteIssue);
 
         let message = app.confirm_message.as_deref().expect("confirm open");
-        assert!(message.contains("bork-1-fix"), "got: {message}");
-        assert!(message.contains("release it with X"), "got: {message}");
+        assert!(
+            message.contains("removes worktree 'bork-1-fix'"),
+            "got: {message}"
+        );
+        assert!(matches!(
+            app.pending_confirm,
+            Some(ConfirmAction::DeleteIssue {
+                remove_worktrees: true,
+                ..
+            })
+        ));
     }
 
     #[test]
-    fn delete_confirm_stays_plain_without_a_worktree() {
+    fn bulk_delete_counts_the_worktrees_it_removes() {
+        let mut app = app_with_issues();
+        app.project_mut().issues[0].attach_worktree("bork-1-fix".into());
+        app.project_mut().marked_issues.insert("bork-1".into());
+        app.project_mut().marked_issues.insert("bork-2".into());
+
+        act(&mut app, Action::DeleteIssue);
+
+        let message = app.confirm_message.as_deref().expect("confirm open");
+        assert!(message.contains("removes 1 worktree"), "got: {message}");
+        assert!(matches!(
+            app.pending_confirm,
+            Some(ConfirmAction::DeleteIssue {
+                remove_worktrees: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn delete_without_a_worktree_stays_a_plain_delete() {
         let mut app = app_with_issues();
 
         act(&mut app, Action::DeleteIssue);
 
         let message = app.confirm_message.as_deref().expect("confirm open");
-        assert!(!message.contains("stays on disk"), "got: {message}");
+        assert!(!message.contains("worktree"), "got: {message}");
+        assert!(matches!(
+            app.pending_confirm,
+            Some(ConfirmAction::DeleteIssue {
+                remove_worktrees: false,
+                ..
+            })
+        ));
     }
 
     #[test]
