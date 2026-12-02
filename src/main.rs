@@ -15,6 +15,7 @@ mod init;
 mod input;
 mod issue_plan;
 mod lanes;
+mod linear_start;
 mod lock;
 mod mission_notes;
 mod missions;
@@ -2596,7 +2597,7 @@ fn run_integration_command(command: IntegrationCommand) -> anyhow::Result<()> {
             Ok(())
         }
         IntegrationCommand::AttachLinearFromTitles { dry_run } => {
-            let attached = ops::attach_linear_from_titles(&project_root, dry_run)?;
+            let attached = crate::linear_start::attach_linear_from_titles(&project_root, dry_run)?;
             let verb = if dry_run { "Would link" } else { "Linked" };
             for (issue_id, identifier) in &attached {
                 println!("{verb} {issue_id} to Linear {identifier}");

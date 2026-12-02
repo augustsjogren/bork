@@ -20,6 +20,10 @@ use crate::worktree::{ForceRequired, Removal};
 
 mod missions;
 use missions::{restart_mission_in_app, toggle_selected_mission};
+mod linear_start;
+use linear_start::spawn_pending_linear_starts;
+mod review_session;
+use review_session::{is_fresh_review, start_review_session};
 
 pub struct ActionChannels<'a> {
     pub action_tx: &'a mpsc::Sender<ActionResult>,
@@ -2094,45 +2098,6 @@ fn attach_linear_to_dialog(app: &mut App, _ctx: &ActionContext) {
     }
 }
 
-/// Fires the Linear "move to started" mutation for any card that just
-/// entered `InProgress`, queued by `Project::move_issue_to_column`. Silent on
-/// success (a background sync, not a user action); surfaces a failure once.
-fn spawn_pending_linear_starts(
-    app: &mut App,
-    ctx: &ActionContext,
-    action_tx: &mpsc::Sender<ActionResult>,
-) {
-    let project = app.context_project_mut(ctx);
-    let pending_assigns = project.take_pending_linear_assigns();
-    let pending_starts = project.take_pending_linear_starts();
-
-    for linear_id in pending_assigns {
-        let tx = action_tx.clone();
-        thread::spawn(move || {
-            if let Err(e) = linear::assign_to_me(&linear_id) {
-                let _ = tx.send(ActionResult {
-                    message: format!("Started the card but couldn't self-assign it in Linear: {e}"),
-                    message_kind: MessageKind::Warning,
-                    ..Default::default()
-                });
-            }
-        });
-    }
-
-    for (linear_id, team_key) in pending_starts {
-        let tx = action_tx.clone();
-        thread::spawn(move || {
-            if let Err(e) = linear::move_to_started(&linear_id, &team_key) {
-                let _ = tx.send(ActionResult {
-                    message: format!("Started the card but couldn't update Linear: {e}"),
-                    message_kind: MessageKind::Warning,
-                    ..Default::default()
-                });
-            }
-        });
-    }
-}
-
 fn import_linear_issue(app: &mut App, ctx: &ActionContext, action_tx: &mpsc::Sender<ActionResult>) {
     let filtered = app.filtered_linear_issues();
     let selected_idx = app.linear_picker.as_ref().map(|p| p.selected).unwrap_or(0);
@@ -3600,138 +3565,6 @@ pub fn delete_issue_from_app(
     Some(entry)
 }
 
-/// Whether a fresh launch of `issue` reviews someone else's code: an imported
-/// review request or stack review that has not run yet.
-fn is_fresh_review(issue: &Issue) -> bool {
-    issue.is_review_import() && issue.current_session_id().is_none()
-}
-
-/// The branch a review card's worktree checks out: its PR's head, or the top
-/// open member of its stack, which carries every member's changes.
-fn review_branch(project: &Project, issue: &Issue) -> Option<String> {
-    let Some(number) = issue
-        .github_stack
-        .filter(|_| issue.stack_review_import.is_some())
-    else {
-        return branch_for_issue(project, issue);
-    };
-    let stack = project
-        .live
-        .github_stacks
-        .iter()
-        .find(|stack| stack.number == number)?;
-    stack
-        .pull_requests
-        .iter()
-        .rev()
-        .find(|pr| pr.state == PrState::Open)
-        .map(|pr| pr.head_branch.clone())
-}
-
-/// Launch a review card's agent in a worktree on the reviewed branch, without
-/// the setup script. Pressing `R` afterwards opens tuicr in the same worktree,
-/// where the agent's draft comments land.
-fn start_review_session(
-    app: &mut App,
-    ctx: &ActionContext,
-    ch: &ActionChannels<'_>,
-    issue: Issue,
-    open_popup: bool,
-) -> PostAction {
-    let project = app.context_project(ctx);
-    let branch = review_branch(project, &issue);
-    if issue.worktree.is_none() && branch.is_none() {
-        app.set_warning("The PR's branch hasn't loaded yet, try again in a moment");
-        return PostAction::None;
-    }
-    let config = project.config.clone();
-    let project_id = ctx.project_id.clone();
-    let issue_id = issue.id.clone();
-    let popup_title = issue.popup_title();
-
-    if !app.launches_in_flight.insert(issue_id.clone()) {
-        app.set_message("Session launch already in progress");
-        return PostAction::None;
-    }
-    if issue.worktree.is_none() {
-        app.context_project_mut(ctx)
-            .worktrees_in_flight
-            .insert(issue_id.clone());
-    }
-    app.begin_busy();
-    app.set_message(format!("Starting a review of {issue_id}..."));
-
-    let tx = ch.action_tx.clone();
-    let panic_issue_id = issue_id.clone();
-    let provisioned = Some((project_id.clone(), issue_id.clone()));
-    thread::spawn(move || {
-        // A panic must still deliver a result, or the in-flight guard leaks.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            provision_and_launch_review(issue, config, branch, project_id)
-        }))
-        .unwrap_or_else(|_| ActionResult {
-            message: "Launch failed unexpectedly (internal panic)".to_string(),
-            message_kind: MessageKind::Error,
-            launched_issue_id: Some(panic_issue_id),
-            ..Default::default()
-        });
-        let _ = tx.send(ActionResult {
-            worktree_provisioned: provisioned,
-            ..result
-        });
-    });
-
-    PostAction::Launch {
-        launches: vec![(issue_id, popup_title)],
-        open_popup,
-    }
-}
-
-/// Background half of `start_review_session`: give the card the same cheap,
-/// untargeted worktree `R` would, then launch the agent there without the
-/// setup script.
-fn provision_and_launch_review(
-    mut issue: Issue,
-    config: AppConfig,
-    branch: Option<String>,
-    project_id: ProjectId,
-) -> ActionResult {
-    let mut worktree_attached = None;
-    if issue.worktree.is_none() {
-        let slug = crate::worktree::slugify_title(&issue.title);
-        let created = crate::worktree::create_worktree_with_branch(
-            &config,
-            &issue.id,
-            Some(&slug),
-            None,
-            None,
-            branch.as_deref(),
-        );
-        let created = match created {
-            Ok(created) => created,
-            Err(e) => {
-                return ActionResult {
-                    message: format!("Failed to provision a worktree for review: {e:#}"),
-                    message_kind: MessageKind::Error,
-                    launched_issue_id: Some(issue.id),
-                    ..Default::default()
-                };
-            }
-        };
-        issue.attach_worktree(created.worktree_dir.clone());
-        worktree_attached = Some((project_id, issue.id.clone(), created.worktree_dir));
-    }
-
-    let options = agent::LaunchOptions {
-        skip_setup: true,
-        ..Default::default()
-    };
-    ActionResult {
-        worktree_attached,
-        ..launch_and_report_with(issue, config, options)
-    }
-}
-
 fn launch_and_report_with(
     issue: Issue,
     config: AppConfig,
@@ -3829,6 +3662,7 @@ mod tests {
 
     mod activity;
     mod missions;
+    mod review_session;
 
     fn test_config() -> AppConfig {
         AppConfig {
@@ -7460,41 +7294,6 @@ mod tests {
             "Starting a review of bork-1..."
         );
         assert_eq!(app.busy_count, 1);
-    }
-
-    #[test]
-    fn a_review_card_that_already_ran_resumes_where_it_was() {
-        let mut issue = test_issue("bork-1", Column::CodeReview);
-        issue.github_pr_links.push(LinkedGithubPr {
-            number: 7,
-            imported: true,
-            import_source: Some(PrImportSource::ReviewRequested),
-        });
-        assert!(is_fresh_review(&issue));
-
-        issue
-            .sessions
-            .insert(issue.agent_kind, "earlier".to_string());
-
-        assert!(!is_fresh_review(&issue));
-    }
-
-    #[test]
-    fn a_stack_review_checks_out_the_top_open_member() {
-        let mut app = stack_test_app(3);
-        app.project_mut().live.github_stacks[0].pull_requests[2].state = PrState::Merged;
-        let mut issue = test_issue("bork-1", Column::CodeReview);
-        issue.github_stack = Some(42);
-        issue.stack_review_import = Some(crate::types::StackReviewImport {
-            stack_number: 42,
-            requested_prs: vec![1],
-            generated_prompt: String::new(),
-        });
-
-        assert_eq!(
-            review_branch(app.project(), &issue),
-            Some("branch-2".to_string())
-        );
     }
 
     #[test]
