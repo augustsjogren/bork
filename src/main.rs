@@ -60,6 +60,7 @@ use crossterm::{
         disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
     },
 };
+use missions::MissionCommand;
 use ratatui::{backend::CrosstermBackend, Terminal};
 
 use app::{App, InputMode, Project, ProjectId};
@@ -380,10 +381,6 @@ fn sleep_until_wake(wake_rx: &mpsc::Receiver<()>, interval: Duration) -> WakeRea
     }
 }
 
-/// Polls between clearing the identifiers Linear didn't return, so a ticket
-/// created or shared after its card was linked still resolves (~15 minutes).
-const LINEAR_LOOKUP_MISS_RESET_POLLS: u32 = 20;
-
 /// `lookup` holds the identifiers the board has without a Linear id (kept
 /// current by the main loop); they are looked up with each poll.
 fn spawn_linear_worker(
@@ -399,7 +396,7 @@ fn spawn_linear_worker(
         loop {
             wait_while_suspended(&suspended);
             polls += 1;
-            if polls.is_multiple_of(LINEAR_LOOKUP_MISS_RESET_POLLS) {
+            if polls.is_multiple_of(linear_start::LINEAR_LOOKUP_MISS_RESET_POLLS) {
                 misses.clear();
             }
             let wanted = lookup.lock().map(|list| list.clone()).unwrap_or_default();
@@ -412,7 +409,7 @@ fn spawn_linear_worker(
                     // error toast alongside the assigned-issues one above.
                     unassigned_issues: external::linear::fetch_unassigned_issues()
                         .unwrap_or_default(),
-                    looked_up: look_up_identifiers(&wanted, &mut misses),
+                    looked_up: linear_start::look_up_identifiers(&wanted, &mut misses),
                     error: None,
                 },
                 Err(e) => LinearPollResult {
@@ -433,118 +430,6 @@ fn spawn_linear_worker(
     });
 
     rx
-}
-
-/// Collect notes about mission members on every board, then on a background
-/// thread append them to each mission's notes file, rewrite changed cards
-/// files and type the due nudges.
-/// A nudge is skipped while someone is attached to the session (they may be
-/// typing there); the notes stay in the file either way.
-fn deliver_mission_notes(app: &mut app::App) {
-    let now = std::time::Instant::now();
-    for project in &mut app.projects {
-        project.collect_mission_notes();
-        let due = project.take_due_mission_notes(now);
-        let cards = project.take_changed_mission_cards();
-        if due == mission_notes::DueNotes::default() && cards.is_empty() {
-            continue;
-        }
-        let project_root = project.config.project_root.clone();
-        let main_dir = project.config.main_dir();
-        thread::spawn(move || {
-            let mut failures = Vec::new();
-            for (mission_id, cards) in &cards {
-                if let Err(e) = ops::write_mission_cards(&project_root, mission_id, cards) {
-                    failures.push(format!("cards for mission {mission_id} not saved: {e:#}"));
-                }
-            }
-            let pr_states = final_pr_states(&main_dir, &due.writes, &mut failures);
-            for (mission_id, notes) in &due.writes {
-                let notes: Vec<String> = notes
-                    .iter()
-                    .map(|note| {
-                        note.resolved(note.pr_to_check.and_then(|n| pr_states.get(&n).copied()))
-                    })
-                    .collect();
-                if let Err(e) = ops::append_mission_notes(&project_root, mission_id, &notes) {
-                    failures.push(format!("notes for mission {mission_id} not saved: {e:#}"));
-                }
-            }
-            for nudge in &due.nudges {
-                if external::tmux::session_attached(&nudge.session_name) {
-                    continue;
-                }
-                let text = mission_notes::nudge_text(&nudge.mission_id);
-                if let Err(e) = ops::type_into_agent(&project_root, &nudge.session_name, &text) {
-                    failures.push(format!("mission {} not nudged: {e:#}", nudge.mission_id));
-                }
-            }
-            config::append_error_log(&project_root, &failures);
-        });
-    }
-}
-
-/// How the PRs that notes ask about ended, by number. Empty when no note asks
-/// or GitHub can't be reached; the notes are then written without it.
-fn final_pr_states(
-    main_dir: &std::path::Path,
-    writes: &[(String, Vec<mission_notes::Note>)],
-    failures: &mut Vec<String>,
-) -> HashMap<u32, types::PrState> {
-    let numbers: Vec<u32> = writes
-        .iter()
-        .flat_map(|(_, notes)| notes.iter().filter_map(|note| note.pr_to_check))
-        .collect();
-    if numbers.is_empty() {
-        return HashMap::new();
-    }
-    let mut prs = Vec::new();
-    if let Err(e) = external::github::fetch_missing_prs(main_dir, &numbers, &mut prs) {
-        failures.push(format!("PR states for mission notes not fetched: {e}"));
-    }
-    prs.into_iter().map(|pr| (pr.number, pr.state)).collect()
-}
-
-/// Publish the identifiers every board holds without a Linear id for the
-/// Linear worker's next poll.
-fn sync_linear_lookup(app: &app::App, lookup: &Mutex<Vec<String>>) {
-    let mut unresolved: Vec<String> = app
-        .projects
-        .iter()
-        .flat_map(|project| project.unresolved_linear_identifiers())
-        .collect();
-    unresolved.sort();
-    unresolved.dedup();
-    if let Ok(mut shared) = lookup.lock() {
-        *shared = unresolved;
-    }
-}
-
-/// Best-effort like the unassigned fetch: a failed lookup retries next poll.
-fn look_up_identifiers(
-    wanted: &[String],
-    misses: &mut HashSet<String>,
-) -> Vec<external::linear::LinearIssue> {
-    let asking: Vec<String> = wanted
-        .iter()
-        .filter(|identifier| !misses.contains(*identifier))
-        .cloned()
-        .collect();
-    if asking.is_empty() {
-        return Vec::new();
-    }
-    let Ok(found) = external::linear::fetch_issues_by_identifier(&asking) else {
-        return Vec::new();
-    };
-    for identifier in &asking {
-        if !found
-            .iter()
-            .any(|issue| issue.identifier.eq_ignore_ascii_case(identifier))
-        {
-            misses.insert(identifier.clone());
-        }
-    }
-    found
 }
 
 /// Daily backup of every opted-in project. Sends the recorded status right
@@ -1344,64 +1229,6 @@ enum IntegrationCommand {
     },
 }
 
-#[derive(Subcommand)]
-enum MissionCommand {
-    /// Add issues to a mission
-    Add {
-        /// Mission ID (e.g. bork-1)
-        mission_id: String,
-
-        /// Issue IDs to add (e.g. bork-3 bork-4)
-        #[arg(required = true)]
-        issue_ids: Vec<String>,
-    },
-
-    /// Take an issue out of its mission
-    Remove {
-        /// Issue ID (e.g. bork-3)
-        issue_id: String,
-    },
-
-    /// Save a reference (Slack thread, doc, dashboard) to a mission's links.md
-    Link {
-        /// Optional mission ID (defaults to BORK_ISSUE_ID), then the link
-        #[arg(num_args = 1..=2, value_names = ["MISSION_ID", "URL"], required = true)]
-        args: Vec<String>,
-
-        /// What the link is, on one line
-        #[arg(long)]
-        note: Option<String>,
-    },
-
-    /// Show a mission's scope, members and saved links
-    Show {
-        /// Mission ID (defaults to BORK_ISSUE_ID)
-        mission_id: Option<String>,
-    },
-
-    /// Ask a running mission control to write a handoff into its plan
-    Handoff {
-        /// Mission ID (e.g. bork-1)
-        mission_id: String,
-    },
-
-    /// Replace mission control with a fresh session that starts from its files
-    Restart {
-        /// Mission ID (e.g. bork-1)
-        mission_id: String,
-    },
-
-    /// Turn the board's notes about member cards to mission control on or off
-    Notes {
-        /// Mission ID (e.g. bork-1)
-        mission_id: String,
-
-        /// on or off
-        #[arg(value_parser = ["on", "off"])]
-        state: String,
-    },
-}
-
 fn parse_column(s: &str) -> Result<Column, String> {
     match s.to_lowercase().as_str() {
         "todo" | "to-do" | "to_do" => Ok(Column::Todo),
@@ -1473,7 +1300,7 @@ fn main() -> anyhow::Result<()> {
         ),
         Some(Command::Project { command }) => run_project_command(command),
         Some(Command::Issue { command }) => run_issue_command(command),
-        Some(Command::Mission { command }) => run_mission_command(command),
+        Some(Command::Mission { command }) => missions::run_mission_command(command),
         Some(Command::Integration { command }) => run_integration_command(command),
         Some(Command::Config { command }) => run_config_command(command),
         Some(Command::Cloud { command }) => match command {
@@ -2496,66 +2323,6 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         session_name: outcome.session_name,
         linked_to,
         mission,
-    })
-}
-
-fn run_mission_command(command: MissionCommand) -> anyhow::Result<()> {
-    let project_root = config::find_project_root();
-
-    match command {
-        MissionCommand::Add {
-            mission_id,
-            issue_ids,
-        } => {
-            let mission_id = ops::assign_mission(&project_root, &mission_id, &issue_ids)?;
-            println!("Added {} to mission {}", issue_ids.join(", "), mission_id);
-            Ok(())
-        }
-        MissionCommand::Remove { issue_id } => {
-            let issue = ops::leave_mission(&project_root, &issue_id)?;
-            println!("Removed {} from its mission", issue.id);
-            Ok(())
-        }
-        MissionCommand::Link { args, note } => {
-            let (mission_id, url) = match args.as_slice() {
-                [url] => (session_mission_id()?, url.as_str()),
-                [mission_id, url] => (mission_id.clone(), url.as_str()),
-                _ => anyhow::bail!("expected `[mission-id] <url>`"),
-            };
-            let path = ops::add_mission_link(&project_root, &mission_id, url, note.as_deref())?;
-            println!("Saved link to {}", path.display());
-            Ok(())
-        }
-        MissionCommand::Show { mission_id } => {
-            let mission_id = match mission_id {
-                Some(id) => id,
-                None => session_mission_id()?,
-            };
-            println!("{}", ops::show_mission(&project_root, &mission_id)?);
-            Ok(())
-        }
-        MissionCommand::Handoff { mission_id } => {
-            let session_name = ops::request_mission_handoff(&project_root, &mission_id)?;
-            println!("Asked {session_name} to write a handoff. Restart it with `bork mission restart {mission_id}` once it replies HANDOFF READY.");
-            Ok(())
-        }
-        MissionCommand::Restart { mission_id } => {
-            let session_name = ops::restart_mission(&project_root, &mission_id)?;
-            println!("Restarted mission control in {session_name}");
-            Ok(())
-        }
-        MissionCommand::Notes { mission_id, state } => {
-            let on = state == "on";
-            let mission_id = ops::set_mission_notes(&project_root, &mission_id, on)?;
-            println!("Notes to {mission_id}'s mission control are {state}");
-            Ok(())
-        }
-    }
-}
-
-fn session_mission_id() -> anyhow::Result<String> {
-    session_issue_id().ok_or_else(|| {
-        anyhow::anyhow!("no mission id given and BORK_ISSUE_ID is not set; pass the mission id")
     })
 }
 
@@ -3883,7 +3650,7 @@ fn run_tui() -> anyhow::Result<()> {
             }
             if let Some(wake_rx) = shared.linear_wake_rx.take() {
                 // Filled before the first poll so it already looks them up.
-                sync_linear_lookup(&app, &shared.linear_lookup);
+                linear_start::sync_linear_lookup(&app, &shared.linear_lookup);
                 shared.linear_rx = Some(spawn_linear_worker(
                     shared.poll_suspended.clone(),
                     wake_rx,
@@ -4030,8 +3797,8 @@ fn run_tui() -> anyhow::Result<()> {
         if state_poll_counter >= STATE_POLL_TICKS {
             state_poll_counter = 0;
 
-            sync_linear_lookup(&app, &shared.linear_lookup);
-            deliver_mission_notes(&mut app);
+            linear_start::sync_linear_lookup(&app, &shared.linear_lookup);
+            missions::deliver_mission_notes(&mut app);
 
             // The 48h backup warning depends on the clock, not on a worker
             // report (the worker may be blocked on the backup lock).
