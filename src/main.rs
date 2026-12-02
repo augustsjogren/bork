@@ -1,3 +1,4 @@
+mod activity;
 mod agent_config;
 mod app;
 mod attention;

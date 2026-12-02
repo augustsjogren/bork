@@ -14,6 +14,24 @@ pub fn in_missions_lane(issue: &Issue) -> bool {
     issue.kind == IssueKind::Mission && issue.column != Column::Done
 }
 
+/// Stable partition: missions first, then own work, then review-imported
+/// cards, each group in board order. The board draws the review boundary.
+pub(crate) fn column_order(
+    mut items: Vec<(usize, &Issue)>,
+    is_stale: impl Fn(&Issue) -> bool,
+) -> Vec<(usize, &Issue)> {
+    items.sort_by_key(|(_, issue)| column_group(issue, is_stale(issue)));
+    items
+}
+
+pub(crate) fn column_group(issue: &Issue, stale: bool) -> (bool, bool, bool) {
+    (
+        issue.kind != IssueKind::Mission,
+        stale,
+        issue.is_review_import(),
+    )
+}
+
 impl Project {
     pub fn lane_order(&self) -> Vec<usize> {
         let mut lanes = Vec::with_capacity(LANE_COUNT);

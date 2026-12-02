@@ -1,4 +1,4 @@
-use crate::lanes::{in_missions_lane, LANE_COUNT};
+use crate::lanes::{column_group, column_order, in_missions_lane, LANE_COUNT};
 use crate::missions::in_mission_view;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -80,63 +80,6 @@ pub enum InputMode {
 /// as unknown and default them all to Keep. `existing` says which worktrees the
 /// poll saw, so stale entries still drop; keying that on branches instead would
 /// evict a worktree on a detached HEAD, which has no branch.
-/// Stable partition: missions first, then own work, then review-imported
-/// cards, each group in board order. The board draws the review boundary.
-fn column_order(
-    mut items: Vec<(usize, &Issue)>,
-    is_stale: impl Fn(&Issue) -> bool,
-) -> Vec<(usize, &Issue)> {
-    items.sort_by_key(|(_, issue)| column_group(issue, is_stale(issue)));
-    items
-}
-
-fn column_group(issue: &Issue, stale: bool) -> (bool, bool, bool) {
-    (
-        issue.kind != IssueKind::Mission,
-        stale,
-        issue.is_review_import(),
-    )
-}
-
-/// How long an In Progress card can go without agent or PR activity before it
-/// sinks to the bottom of its column.
-const STALE_AFTER_SECS: u64 = 3 * 86_400;
-
-/// Granularity of the saved `Issue::activity_at`, keeping state.json writes
-/// rare while staying far finer than `STALE_AFTER_SECS`.
-const ACTIVITY_SAVE_STEP_SECS: u64 = 3600;
-
-/// Seconds since the Unix epoch for a GitHub `updatedAt` such as
-/// `2026-11-30T14:05:09Z`. GitHub always answers in UTC with a `Z` suffix.
-fn parse_github_timestamp(text: &str) -> Option<u64> {
-    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
-    let mut date_parts = date.splitn(3, '-').map(str::parse::<i64>);
-    let (year, month, day) = (
-        date_parts.next()?.ok()?,
-        date_parts.next()?.ok()?,
-        date_parts.next()?.ok()?,
-    );
-    let mut time_parts = time.splitn(3, ':');
-    let hour: i64 = time_parts.next()?.parse().ok()?;
-    let minute: i64 = time_parts.next()?.parse().ok()?;
-    let second: f64 = time_parts.next()?.parse().ok()?;
-    let days = days_from_civil(year, month, day);
-    let secs = days * 86_400 + hour * 3600 + minute * 60 + second as i64;
-    u64::try_from(secs).ok()
-}
-
-/// Days from 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's
-/// `days_from_civil`).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let shifted_month = (month + 9) % 12;
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
 pub fn apply_git_poll(live: &mut LiveState, result: crate::external::git::GitPollResult) -> bool {
     let branches = result.branches;
     let existing = result.existing;
@@ -1527,66 +1470,6 @@ impl Project {
             .next()
     }
 
-    /// How long an In Progress card has gone without agent or PR activity,
-    /// once that passes `STALE_AFTER_SECS`. A card with neither an agent
-    /// status nor a PR has no activity to measure and never counts as stale.
-    pub fn idle_for(&self, issue: &Issue, now: u64) -> Option<u64> {
-        if issue.column != Column::InProgress || issue.kind.is_coordinator() {
-            return None;
-        }
-        let idle = now.saturating_sub(self.last_activity(issue)?);
-        (idle >= STALE_AFTER_SECS).then_some(idle)
-    }
-
-    fn last_activity(&self, issue: &Issue) -> Option<u64> {
-        issue.activity_at.max(self.observed_activity(issue))
-    }
-
-    /// Save each card's latest observed activity onto the card, so its idle
-    /// time outlives the session and PR data it came from. A card bork has
-    /// never stamped starts counting now. Saves only when activity moves by
-    /// more than `ACTIVITY_SAVE_STEP_SECS`, since a busy agent reports on
-    /// every tool call.
-    pub fn record_activity(&mut self, now: u64) {
-        // Before the first PR poll every PR looks silent; stamping then would
-        // mark a card with an old PR as active now.
-        if !self.live.pr_poll_done {
-            return;
-        }
-        let mut changed = false;
-        for idx in 0..self.issues.len() {
-            let observed = self.observed_activity(&self.issues[idx]);
-            let issue = &mut self.issues[idx];
-            let Some(stored) = issue.activity_at else {
-                issue.activity_at = Some(observed.unwrap_or(now));
-                changed = true;
-                continue;
-            };
-            if let Some(observed) = observed.filter(|&seen| seen > stored + ACTIVITY_SAVE_STEP_SECS)
-            {
-                issue.activity_at = Some(observed);
-                changed = true;
-            }
-        }
-        if changed {
-            self.mark_dirty();
-        }
-    }
-
-    fn observed_activity(&self, issue: &Issue) -> Option<u64> {
-        let session = issue.session_name(&self.config.project_name);
-        let agent = self
-            .live
-            .agent_statuses
-            .get(&session)
-            .map(|info| info.updated_at / 1000)
-            .filter(|&secs| secs > 0);
-        let pr = self
-            .pr_for(issue)
-            .and_then(|pr| parse_github_timestamp(&pr.updated_at));
-        agent.max(pr)
-    }
-
     pub fn pr_for(&self, issue: &Issue) -> Option<&PrStatus> {
         issue
             .github_pr_links
@@ -2187,32 +2070,6 @@ impl Project {
                     < MAX_CLEANUP_ATTEMPTS
             })
             .map(|(idx, _)| idx)
-            .collect()
-    }
-
-    /// Done cards past `done_card_ttl` that the background sweep should clear.
-    /// Anything still asking for attention, running a session, coordinating
-    /// other cards or picked out by hand stays.
-    pub fn done_cards_to_clear(&self, now: u64) -> Vec<Issue> {
-        let ttl = self.config.done_card_ttl;
-        if ttl == 0 {
-            return Vec::new();
-        }
-        self.issues
-            .iter()
-            .filter(|issue| {
-                issue.column == Column::Done
-                    && issue
-                        .done_at
-                        .is_some_and(|done_at| now.saturating_sub(done_at) >= ttl)
-                    && !issue.kind.is_coordinator()
-                    && !self.needs_you(issue)
-                    && !self.is_session_alive(&issue.session_name(&self.config.project_name))
-                    && !self.marked_issues.contains(&issue.id.to_lowercase())
-                    && !self.worktrees_in_flight.contains(&issue.id)
-                    && !self.live.done_clear_attempted.contains(&issue.id)
-            })
-            .cloned()
             .collect()
     }
 
@@ -4106,6 +3963,7 @@ mod tests {
     use crate::config::DEFAULT_DONE_SESSION_TTL;
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
 
+    mod activity;
     mod missions;
 
     fn test_config() -> AppConfig {
@@ -5548,156 +5406,6 @@ mod tests {
         assert_eq!(app.project().attention_count(), 1);
     }
 
-    /// As the current hooks write it: every status names what it's on.
-    #[test]
-    fn github_timestamps_parse_to_unix_seconds() {
-        assert_eq!(
-            parse_github_timestamp("2026-11-30T14:05:09Z"),
-            Some(1_796_047_509)
-        );
-        assert_eq!(
-            parse_github_timestamp("2000-02-29T00:00:00Z"),
-            Some(951_782_400)
-        );
-        assert_eq!(parse_github_timestamp(""), None);
-        assert_eq!(parse_github_timestamp("2026-11-30 14:05:09"), None);
-    }
-
-    const STALE_NOW: u64 = 1_796_047_509 + 10 * 86_400;
-
-    fn in_progress_with_agent_seen(app: &mut App, id: &str, secs_ago: u64) {
-        let session = format!("bork-{id}");
-        app.project_mut().live.agent_statuses.insert(
-            session,
-            AgentStatusInfo {
-                status: AgentStatus::Idle,
-                activity: None,
-                updated_at: (STALE_NOW - secs_ago) * 1000,
-            },
-        );
-    }
-
-    #[test]
-    fn an_in_progress_card_idle_for_days_is_stale() {
-        let mut app = test_app(vec![
-            test_issue("bork-1", Column::InProgress),
-            test_issue("bork-2", Column::InProgress),
-            test_issue("bork-3", Column::InProgress),
-        ]);
-        in_progress_with_agent_seen(&mut app, "bork-1", 4 * 86_400);
-        in_progress_with_agent_seen(&mut app, "bork-2", 3600);
-        let project = app.project();
-
-        assert_eq!(
-            project.idle_for(&project.issues[0], STALE_NOW),
-            Some(4 * 86_400)
-        );
-        assert_eq!(project.idle_for(&project.issues[1], STALE_NOW), None);
-        assert_eq!(project.idle_for(&project.issues[2], STALE_NOW), None);
-    }
-
-    #[test]
-    fn recent_pr_activity_keeps_a_card_fresh() {
-        let mut issue = test_issue("bork-1", Column::InProgress);
-        issue.github_pr_links.push(LinkedGithubPr {
-            number: 7,
-            imported: false,
-            import_source: None,
-        });
-        let mut app = test_app(vec![issue]);
-        in_progress_with_agent_seen(&mut app, "bork-1", 5 * 86_400);
-        let mut pr = test_pr(7, "feature");
-        pr.updated_at = "2026-12-09T14:05:09Z".to_string();
-        app.project_mut().live.pr_statuses_by_number.insert(7, pr);
-        let project = app.project();
-
-        assert_eq!(project.idle_for(&project.issues[0], STALE_NOW), None);
-    }
-
-    #[test]
-    fn only_in_progress_cards_go_stale() {
-        let mut app = test_app(vec![test_issue("bork-1", Column::CodeReview)]);
-        in_progress_with_agent_seen(&mut app, "bork-1", 30 * 86_400);
-        let project = app.project();
-
-        assert_eq!(project.idle_for(&project.issues[0], STALE_NOW), None);
-    }
-
-    #[test]
-    fn a_saved_activity_stamp_keeps_counting_after_the_session_is_gone() {
-        let mut issue = test_issue("bork-1", Column::InProgress);
-        issue.activity_at = Some(STALE_NOW - 5 * 86_400);
-        let app = test_app(vec![issue]);
-        let project = app.project();
-
-        assert_eq!(
-            project.idle_for(&project.issues[0], STALE_NOW),
-            Some(5 * 86_400)
-        );
-    }
-
-    #[test]
-    fn recording_stamps_unseen_cards_and_saves_only_big_steps() {
-        let mut fresh = test_issue("bork-1", Column::InProgress);
-        fresh.activity_at = None;
-        let mut busy = test_issue("bork-2", Column::InProgress);
-        busy.activity_at = Some(STALE_NOW - 7200);
-        let mut ticking = test_issue("bork-3", Column::InProgress);
-        ticking.activity_at = Some(STALE_NOW - 600);
-        let mut app = test_app(vec![fresh, busy, ticking]);
-        in_progress_with_agent_seen(&mut app, "bork-2", 0);
-        in_progress_with_agent_seen(&mut app, "bork-3", 0);
-        app.project_mut().live.pr_poll_done = true;
-
-        app.project_mut().record_activity(STALE_NOW);
-
-        let project = app.project();
-        let stamps: Vec<_> = project
-            .issues
-            .iter()
-            .map(|issue| issue.activity_at)
-            .collect();
-        assert_eq!(
-            stamps,
-            [Some(STALE_NOW), Some(STALE_NOW), Some(STALE_NOW - 600)]
-        );
-        assert!(project.state_dirty);
-    }
-
-    #[test]
-    fn recording_waits_for_the_first_pr_poll() {
-        let mut issue = test_issue("bork-1", Column::InProgress);
-        issue.activity_at = None;
-        let mut app = test_app(vec![issue]);
-        app.project_mut().live.pr_poll_done = false;
-
-        app.project_mut().record_activity(STALE_NOW);
-
-        assert_eq!(app.project().issues[0].activity_at, None);
-    }
-
-    #[test]
-    fn moving_a_card_counts_as_activity() {
-        let mut issue = test_issue("bork-1", Column::Todo);
-        issue.move_to_column(Column::InProgress, 42);
-
-        assert_eq!(issue.activity_at, Some(42));
-    }
-
-    #[test]
-    fn stale_cards_sort_below_active_ones() {
-        let issues = [
-            test_issue("bork-1", Column::InProgress),
-            test_issue("bork-2", Column::InProgress),
-        ];
-        let items: Vec<(usize, &Issue)> = issues.iter().enumerate().collect();
-
-        let ordered = column_order(items, |issue| issue.id == "bork-1");
-
-        let ids: Vec<&str> = ordered.iter().map(|(_, issue)| issue.id.as_str()).collect();
-        assert_eq!(ids, ["bork-2", "bork-1"]);
-    }
-
     fn set_agent_status(app: &mut App, session: &str, status: AgentStatus) {
         set_agent_status_info(app, session, status, Some("AskUserQuestion"));
     }
@@ -6785,16 +6493,6 @@ mod tests {
         let loaded: Issue = serde_json::from_value(encoded).unwrap();
 
         assert!(loaded.is_untouched_pr_import());
-    }
-
-    #[test]
-    fn a_recorded_activity_stamp_keeps_an_import_untouched() {
-        let app = stack_import_fixture(PrImportSource::ReviewRequested);
-        let mut issue = app.project().issues[1].clone();
-
-        issue.activity_at = Some(1_000);
-
-        assert!(issue.is_untouched_pr_import());
     }
 
     #[test]
@@ -7944,68 +7642,6 @@ mod tests {
         let mut issue = test_issue(id, Column::Done);
         issue.done_at = Some(done_at);
         issue
-    }
-
-    fn cleared_ids(app: &App, now: u64) -> Vec<String> {
-        app.project()
-            .done_cards_to_clear(now)
-            .into_iter()
-            .map(|issue| issue.id)
-            .collect()
-    }
-
-    #[test]
-    fn done_cards_past_the_ttl_are_cleared_and_fresh_ones_stay() {
-        let mut app = test_app(vec![
-            done_card("bork-1", 0),
-            done_card("bork-2", 2 * DAY + 1),
-            test_issue("bork-3", Column::CodeReview),
-        ]);
-        app.project_mut().config.done_card_ttl = 3 * DAY;
-
-        assert_eq!(cleared_ids(&app, 3 * DAY), vec!["bork-1"]);
-    }
-
-    #[test]
-    fn a_zero_done_card_ttl_keeps_every_done_card() {
-        let app = test_app(vec![done_card("bork-1", 0)]);
-
-        assert!(cleared_ids(&app, 100 * DAY).is_empty());
-    }
-
-    #[test]
-    fn done_cards_that_are_live_marked_or_coordinating_stay() {
-        let mut mission = done_card("bork-3", 0);
-        mission.kind = IssueKind::Mission;
-        let mut app = test_app(vec![
-            done_card("bork-1", 0),
-            done_card("bork-2", 0),
-            mission,
-            done_card("bork-4", 0),
-            done_card("bork-5", 0),
-        ]);
-        let project = app.project_mut();
-        project.config.done_card_ttl = DAY;
-        project
-            .live
-            .active_sessions
-            .insert("bork-bork-1".to_string());
-        project.marked_issues.insert("bork-2".to_string());
-        project
-            .live
-            .done_clear_attempted
-            .insert("bork-4".to_string());
-
-        assert_eq!(cleared_ids(&app, 2 * DAY), vec!["bork-5"]);
-    }
-
-    #[test]
-    fn a_done_review_asked_for_again_stays() {
-        let mut app = rerequested_review_in_done(true);
-        app.project_mut().config.done_card_ttl = DAY;
-        assert!(app.project().needs_you(&app.project().issues[0]));
-
-        assert!(cleared_ids(&app, 2 * DAY).is_empty());
     }
 
     #[test]
