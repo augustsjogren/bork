@@ -39,10 +39,11 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     };
     let title_style = styles::card_title_style(ctx.selected);
 
+    let heading = card_heading(ctx.issue);
     let id_text = if ctx.marked {
-        format!(" [x] {} ", ctx.issue.id)
+        format!(" [x] {heading} ")
     } else {
-        format!(" {} ", ctx.issue.id)
+        format!(" {heading} ")
     };
     // The full mission badge only when the id still fits beside it; narrow
     // cards get the sidebar's mission glyph so the id isn't truncated.
@@ -96,13 +97,14 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
 /// glyph.
 fn card_title_line(ctx: &CardContext, max_width: usize, title_style: Style) -> Line<'static> {
     const MISSION_MARK: &str = "\u{25c6} ";
+    let title = display_title(&ctx.issue.title);
     if ctx.issue.kind != IssueKind::Mission {
-        let title_text = styles::truncate(&ctx.issue.title, max_width);
+        let title_text = styles::truncate(title, max_width);
         return Line::from(highlight_spans(&title_text, ctx.search_query, title_style));
     }
 
     let mark_width = Span::raw(MISSION_MARK).width();
-    let title_text = styles::truncate(&ctx.issue.title, max_width.saturating_sub(mark_width));
+    let title_text = styles::truncate(title, max_width.saturating_sub(mark_width));
     let mut spans = vec![Span::styled(
         MISSION_MARK,
         styles::orchestrator_badge_style(),
@@ -318,6 +320,47 @@ fn comments_badge(count: u32) -> Option<Span<'static>> {
     ))
 }
 
+/// The card's border label: its Linear ticket when it has one, since that is
+/// the id used everywhere else, and the board id otherwise.
+fn card_heading(issue: &Issue) -> String {
+    match issue.linear_identifiers().split_first() {
+        Some((first, [])) => first.to_string(),
+        Some((first, rest)) => format!("{first} +{}", rest.len()),
+        None => issue.id.clone(),
+    }
+}
+
+/// The title without a leading `[TICKET]` and conventional-commit type, which
+/// PR-derived titles carry and the heading already covers.
+fn display_title(title: &str) -> &str {
+    let title = title.trim_start();
+    let title = strip_ticket_prefix(title).unwrap_or(title);
+    strip_commit_type(title).unwrap_or(title)
+}
+
+fn strip_ticket_prefix(title: &str) -> Option<&str> {
+    let (inside, rest) = title.strip_prefix('[')?.split_once(']')?;
+    crate::types::LinearIdentifier::parse(inside.trim())?;
+    Some(rest.trim_start())
+}
+
+fn strip_commit_type(title: &str) -> Option<&str> {
+    let (head, rest) = title.split_once(": ")?;
+    let head = head.strip_suffix('!').unwrap_or(head);
+    let kind = match head.split_once('(') {
+        Some((kind, scope)) => {
+            scope
+                .strip_suffix(')')
+                .filter(|scope| !scope.contains(['(', ')']))?;
+            kind
+        }
+        None => head,
+    };
+    let is_type = !kind.is_empty() && kind.chars().all(|c| c.is_ascii_lowercase());
+    let rest = rest.trim_start();
+    (is_type && !rest.is_empty()).then_some(rest)
+}
+
 fn format_bottom_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
     let issue = ctx.issue;
     let mut right = Vec::new();
@@ -343,8 +386,10 @@ fn format_bottom_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
     let comments = comments_badge(ctx.project.unresolved_comments(issue));
     let room = left_budget.saturating_sub(comments.as_ref().map_or(0, |badge| badge.width() + 1));
     let linear_style = Style::default().fg(Color::Blue);
-    if issue.has_linear() {
-        let identifiers = issue.linear_identifiers().join(", ");
+    let tickets = issue.linear_identifiers();
+    let extra_tickets = tickets.get(1..).unwrap_or_default();
+    if !extra_tickets.is_empty() {
+        let identifiers = extra_tickets.join(", ");
         push_chip(
             &mut left,
             format!("◈ {identifiers}"),
@@ -664,6 +709,57 @@ pub(crate) fn pr_spans(pr: &PrStatus) -> Vec<Span<'static>> {
 mod tests {
     use super::*;
     use ratatui::style::Color;
+
+    fn issue_with_tickets(tickets: &[&str]) -> Issue {
+        let mut issue = Issue::new(
+            "bork-1",
+            "Fix bug",
+            Column::InProgress,
+            crate::types::AgentKind::Claude,
+        );
+        issue.linear_links = tickets
+            .iter()
+            .map(|ticket| crate::types::LinkedLinear::from_identifier(ticket.to_string()))
+            .collect();
+        issue
+    }
+
+    #[test]
+    fn heading_shows_the_ticket_when_there_is_one() {
+        assert_eq!(card_heading(&issue_with_tickets(&[])), "bork-1");
+        assert_eq!(card_heading(&issue_with_tickets(&["ABC-12"])), "ABC-12");
+        assert_eq!(
+            card_heading(&issue_with_tickets(&["ABC-12", "ABC-13", "ENG-4"])),
+            "ABC-12 +2"
+        );
+    }
+
+    #[test]
+    fn display_title_drops_ticket_and_commit_type_prefixes() {
+        let cases = [
+            (
+                "[ABC-123] feat(parser): read nested lists",
+                "read nested lists",
+            ),
+            ("[ENG-123] refactor: move flags", "move flags"),
+            ("fix(upload)!: stop the retry loop", "stop the retry loop"),
+            ("feat: add the review queue", "add the review queue"),
+            ("[ABC-12] Blank settings page", "Blank settings page"),
+            (
+                "Blank settings page on small screens",
+                "Blank settings page on small screens",
+            ),
+            ("Plan: Q3-roadmap-2", "Plan: Q3-roadmap-2"),
+            (
+                "[draft] feat: keep the bracket",
+                "[draft] feat: keep the bracket",
+            ),
+            ("feat: ", "feat: "),
+        ];
+        for (title, shown) in cases {
+            assert_eq!(display_title(title), shown, "for {title:?}");
+        }
+    }
 
     #[test]
     fn a_chip_with_wide_characters_stays_within_its_room() {
