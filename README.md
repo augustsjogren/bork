@@ -468,6 +468,7 @@ teardown_script  = "docker compose down"             # run inside a worktree bef
 auto_import_reviews      = true                      # auto-create issues from PRs you're asked to review
 auto_import_authored_prs = true                      # auto-create issues from PRs you authored
 done_session_ttl = 300                               # seconds a Done tmux session lingers
+done_card_ttl    = 0                                 # seconds before a Done card is cleared (teardown, worktree removed, card deleted); 0 keeps them
 debug            = false                             # enable debug-only keybindings
 ```
 

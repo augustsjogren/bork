@@ -1688,6 +1688,7 @@ mod tests {
             base_branch: "main".to_string(),
             base_fetch_interval_secs: 900,
             done_session_ttl: 300,
+            done_card_ttl: 0,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,

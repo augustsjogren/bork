@@ -3480,6 +3480,24 @@ fn clear_done_card(
     result
 }
 
+/// The Done-TTL sweep's clear: like `d`, but a clear that stops short (a dirty
+/// worktree, a failing teardown) leaves the card in Done with a warning
+/// instead of prompting to force it.
+pub fn auto_clear_done_card(
+    config: &AppConfig,
+    project_id: &ProjectId,
+    issue: &Issue,
+) -> ActionResult {
+    let mut result = clear_done_card(config, project_id, issue, false);
+    if result.force_clear_offers.is_empty() {
+        return result;
+    }
+    result.force_clear_offers.clear();
+    result.message = format!("Kept {} in Done: {}", issue.id, result.message);
+    result.message_kind = MessageKind::Warning;
+    result
+}
+
 /// Apply a completed archive to the in-memory board: drop the worktree and
 /// move the issue to Done (stamping `done_at`). Mirrors `delete_issue_from_app`
 /// so state mutation happens on the main thread after the async teardown.
@@ -3899,6 +3917,7 @@ mod tests {
             base_branch: "main".to_string(),
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
+            done_card_ttl: 0,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,
@@ -7228,6 +7247,22 @@ mod tests {
     }
 
     #[test]
+    fn the_done_ttl_keeps_a_dirty_worktree_without_asking() {
+        let (root, config) = project_with_dirty_worktree();
+        let project_id = root.path().to_path_buf();
+        let mut issue = Issue::new("bork-1", "Dirty", Column::Done, config.agent_kind);
+        issue.worktree = Some("bork-1-slug".into());
+
+        let result = auto_clear_done_card(&config, &project_id, &issue);
+
+        assert!(result.issues_to_delete.is_empty());
+        assert!(result.force_clear_offers.is_empty());
+        assert_eq!(result.message_kind, MessageKind::Warning);
+        assert!(result.message.starts_with("Kept bork-1 in Done: "));
+        assert!(root.path().join("bork-1-slug").exists());
+    }
+
+    #[test]
     fn a_forced_clear_removes_the_worktree_and_deletes_the_card() {
         let (root, config) = project_with_dirty_worktree();
         let project_id = root.path().to_path_buf();
@@ -7958,6 +7993,7 @@ mod tests {
             base_branch: "main".to_string(),
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
+            done_card_ttl: 0,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,

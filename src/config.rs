@@ -45,6 +45,9 @@ pub struct AppConfig {
     pub base_branch: String,
     pub base_fetch_interval_secs: u64,
     pub done_session_ttl: u64,
+    /// Seconds a card stays in Done before bork clears it (teardown, worktree
+    /// removal, soft delete). 0 keeps Done cards until cleared by hand.
+    pub done_card_ttl: u64,
     pub debug: bool,
     /// Auto-create issues from PRs the user has been requested to review.
     pub auto_import_reviews: bool,
@@ -184,6 +187,7 @@ impl Default for AppConfig {
             base_branch: DEFAULT_BASE_BRANCH.to_string(),
             base_fetch_interval_secs: DEFAULT_BASE_FETCH_INTERVAL_SECS,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
+            done_card_ttl: 0,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,
@@ -309,6 +313,7 @@ pub struct PartialConfig {
     pub base_branch: Option<String>,
     pub base_fetch_interval_secs: Option<u64>,
     pub done_session_ttl: Option<u64>,
+    pub done_card_ttl: Option<u64>,
     pub debug: Option<bool>,
     pub auto_import_reviews: Option<bool>,
     pub auto_import_draft_prs: Option<bool>,
@@ -380,6 +385,7 @@ impl PartialConfig {
                 .base_fetch_interval_secs
                 .or(self.base_fetch_interval_secs),
             done_session_ttl: other.done_session_ttl.or(self.done_session_ttl),
+            done_card_ttl: other.done_card_ttl.or(self.done_card_ttl),
             debug: other.debug.or(self.debug),
             auto_import_reviews: other.auto_import_reviews.or(self.auto_import_reviews),
             auto_import_draft_prs: other.auto_import_draft_prs.or(self.auto_import_draft_prs),
@@ -446,6 +452,7 @@ fn materialize(merged: PartialConfig, project_root: &Path) -> AppConfig {
             .base_fetch_interval_secs
             .unwrap_or(DEFAULT_BASE_FETCH_INTERVAL_SECS),
         done_session_ttl: merged.done_session_ttl.unwrap_or(DEFAULT_DONE_SESSION_TTL),
+        done_card_ttl: merged.done_card_ttl.unwrap_or(0),
         debug: merged.debug.unwrap_or(false),
         auto_import_reviews: merged.auto_import_reviews.unwrap_or(true),
         auto_import_draft_prs: merged.auto_import_draft_prs.unwrap_or(false),
@@ -571,6 +578,7 @@ fn partial_from_table(table: &Table) -> PartialConfig {
         .and_then(|v| v.as_u64());
 
     let done_session_ttl = table.get("done_session_ttl").and_then(|v| v.as_u64());
+    let done_card_ttl = table.get("done_card_ttl").and_then(|v| v.as_u64());
     let debug = table.get("debug").and_then(|v| v.as_bool());
     let auto_import_reviews = table.get("auto_import_reviews").and_then(|v| v.as_bool());
     let auto_import_draft_prs = table.get("auto_import_draft_prs").and_then(|v| v.as_bool());
@@ -609,6 +617,7 @@ fn partial_from_table(table: &Table) -> PartialConfig {
         base_branch,
         base_fetch_interval_secs,
         done_session_ttl,
+        done_card_ttl,
         debug,
         auto_import_reviews,
         auto_import_draft_prs,
@@ -963,6 +972,15 @@ done_session_ttl = "600"
 "#,
         );
         assert_eq!(p.done_session_ttl, Some(600));
+    }
+
+    #[test]
+    fn done_card_ttl_defaults_to_off_and_reads_seconds() {
+        assert_eq!(parse_partial("").done_card_ttl, None);
+        assert_eq!(
+            parse_partial("done_card_ttl = 259200").done_card_ttl,
+            Some(259_200)
+        );
     }
 
     #[test]
