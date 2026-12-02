@@ -95,6 +95,7 @@ const SECTIONS: &[Section] = &[
         bindings: &[
             ("/", "Search"),
             ("!", "Only cards that need you"),
+            ("v", "Show or hide the Done column"),
             ("P", "Sync PRs"),
             ("Shift+B", "Back up now"),
             ("p", "Pull base branch in main checkout"),

@@ -469,6 +469,8 @@ auto_import_reviews      = true                      # auto-create issues from P
 auto_import_authored_prs = true                      # auto-create issues from PRs you authored
 done_session_ttl = 300                               # seconds a Done tmux session lingers
 done_card_ttl    = 0                                 # seconds before a Done card is cleared (teardown, worktree removed, card deleted); 0 keeps them
+show_done_column = true                              # show the Done column (`v` toggles it for the session)
+missions_column  = false                             # open missions get their own lane on the left
 debug            = false                             # enable debug-only keybindings
 ```
 

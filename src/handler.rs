@@ -935,6 +935,10 @@ fn handle_normal(
             app.toggle_attention_filter(ctx);
             PostAction::None
         }
+        Action::ToggleDoneColumn => {
+            app.toggle_done_column();
+            PostAction::None
+        }
         Action::TogglePopupWidth => {
             app.toggle_popup_width_mode();
             PostAction::None
@@ -3918,6 +3922,8 @@ mod tests {
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             done_card_ttl: 0,
+            show_done_column: true,
+            missions_column: false,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,
@@ -7994,6 +8000,8 @@ mod tests {
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             done_card_ttl: 0,
+            show_done_column: true,
+            missions_column: false,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,

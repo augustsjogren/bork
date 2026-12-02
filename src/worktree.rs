@@ -621,6 +621,8 @@ mod tests {
             base_fetch_interval_secs: 900,
             done_session_ttl: 300,
             done_card_ttl: 0,
+            show_done_column: true,
+            missions_column: false,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,
