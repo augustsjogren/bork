@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -132,12 +134,12 @@ fn card_title_line(ctx: &CardContext, max_width: usize, title_style: Style) -> L
     let title_style = title_style.add_modifier(Modifier::BOLD);
     let title = display_title(&ctx.issue.title);
     if ctx.issue.kind != IssueKind::Mission {
-        let title_text = styles::truncate(title, max_width);
+        let title_text = styles::truncate(&title, max_width);
         return Line::from(highlight_spans(&title_text, ctx.search_query, title_style));
     }
 
     let mark_width = Span::raw(MISSION_MARK).width();
-    let title_text = styles::truncate(title, max_width.saturating_sub(mark_width));
+    let title_text = styles::truncate(&title, max_width.saturating_sub(mark_width));
     let mut spans = vec![Span::styled(
         MISSION_MARK,
         styles::orchestrator_badge_style(),
@@ -364,11 +366,24 @@ fn card_heading(issue: &Issue) -> String {
 }
 
 /// The title without a leading `[TICKET]` and conventional-commit type, which
-/// PR-derived titles carry and the heading already covers.
-fn display_title(title: &str) -> &str {
+/// PR-derived titles carry and the heading already covers. A stripped title
+/// starts with a capital so it reads like a hand-written one.
+fn display_title(title: &str) -> Cow<'_, str> {
     let title = title.trim_start();
-    let title = strip_ticket_prefix(title).unwrap_or(title);
-    strip_commit_type(title).unwrap_or(title)
+    let without_ticket = strip_ticket_prefix(title).unwrap_or(title);
+    match strip_commit_type(without_ticket) {
+        Some(rest) => Cow::Owned(capitalize_first(rest)),
+        None if without_ticket.len() < title.len() => Cow::Owned(capitalize_first(without_ticket)),
+        None => Cow::Borrowed(title),
+    }
+}
+
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 fn strip_ticket_prefix(title: &str) -> Option<&str> {
@@ -772,11 +787,11 @@ mod tests {
         let cases = [
             (
                 "[ABC-123] feat(parser): read nested lists",
-                "read nested lists",
+                "Read nested lists",
             ),
-            ("[ENG-123] refactor: move flags", "move flags"),
-            ("fix(upload)!: stop the retry loop", "stop the retry loop"),
-            ("feat: add the review queue", "add the review queue"),
+            ("[ENG-123] refactor: move flags", "Move flags"),
+            ("fix(upload)!: stop the retry loop", "Stop the retry loop"),
+            ("feat: add the review queue", "Add the review queue"),
             ("[ABC-12] Blank settings page", "Blank settings page"),
             (
                 "Blank settings page on small screens",
@@ -788,6 +803,14 @@ mod tests {
                 "[draft] feat: keep the bracket",
             ),
             ("feat: ", "feat: "),
+            (
+                "[ABC-12] lowercase after the ticket",
+                "Lowercase after the ticket",
+            ),
+            (
+                "lowercase hand-written title",
+                "lowercase hand-written title",
+            ),
         ];
         for (title, shown) in cases {
             assert_eq!(display_title(title), shown, "for {title:?}");
