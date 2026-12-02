@@ -96,6 +96,7 @@ pub enum Action {
     ToggleMissionFilter,
     OpenMissionNotes,
     ToggleAttentionFilter,
+    ToggleDoneColumn,
     TogglePopupWidth,
     OpenLinkPicker,
     LinkPickerDown,

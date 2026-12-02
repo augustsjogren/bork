@@ -1,3 +1,4 @@
+use crate::lanes::MISSIONS_LANE;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -85,22 +86,23 @@ fn render_columns(
     is_focused_lane: bool,
     search_query: &str,
 ) {
-    let columns = Layout::horizontal([
-        Constraint::Percentage(25),
-        Constraint::Percentage(25),
-        Constraint::Percentage(25),
-        Constraint::Percentage(25),
-    ])
-    .spacing(COLUMN_GAP)
-    .split(area);
+    let lanes = project.lane_order();
+    let widths = lanes.iter().map(|&lane| {
+        if lane == MISSIONS_LANE {
+            Constraint::Fill(MISSIONS_LANE_WEIGHT)
+        } else {
+            Constraint::Fill(STATUS_LANE_WEIGHT)
+        }
+    });
+    let areas = Layout::horizontal(widths).spacing(COLUMN_GAP).split(area);
 
-    for (col_idx, column) in Column::ALL.iter().enumerate() {
-        let is_selected_col = is_focused_lane && col_idx == project.selected_column;
+    for (&lane, &lane_area) in lanes.iter().zip(areas.iter()) {
+        let is_selected_col = is_focused_lane && lane == project.selected_column;
         render_column(
             frame,
             project,
-            *column,
-            columns[col_idx],
+            lane,
+            lane_area,
             is_selected_col,
             card_size,
             search_query,
@@ -108,18 +110,30 @@ fn render_columns(
     }
 }
 
+/// Mission cards are compact, so their lane takes two parts of the width to
+/// each status column's three.
+const MISSIONS_LANE_WEIGHT: u16 = 2;
+const STATUS_LANE_WEIGHT: u16 = 3;
+
+fn lane_title(lane: usize) -> String {
+    match Column::from_index(lane) {
+        Some(column) => column.to_string(),
+        None => "Missions".to_string(),
+    }
+}
+
 fn render_column(
     frame: &mut Frame,
     project: &Project,
-    column: Column,
+    lane: usize,
     area: Rect,
     is_selected_col: bool,
     card_size: CardSize,
     search_query: &str,
 ) {
-    let issues = project.issues_in_column(column, search_query);
+    let issues = project.lane_issues(lane, search_query);
     let count = issues.len();
-    let selected_row = project.selected_row[column.index()];
+    let selected_row = project.selected_row[lane];
     let heights: Vec<u16> = issues
         .iter()
         .map(|(_, issue)| card::card_height(issue, card_size))
@@ -127,7 +141,7 @@ fn render_column(
 
     let border_style = styles::card_border_style(is_selected_col, false);
     let title_style = styles::column_header_style(is_selected_col);
-    let title = format!(" {} ({}) ", column, count);
+    let title = format!(" {} ({}) ", lane_title(lane), count);
 
     let block = Block::default()
         .borders(Borders::ALL)

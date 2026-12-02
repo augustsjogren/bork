@@ -13,6 +13,7 @@ mod handler;
 mod init;
 mod input;
 mod issue_plan;
+mod lanes;
 mod lock;
 mod mission_notes;
 mod ops;
@@ -1873,6 +1874,8 @@ const CONFIG_KEYS: &[(&str, ConfigKeyKind)] = &[
     ("debug", ConfigKeyKind::Bool),
     ("done_session_ttl", ConfigKeyKind::U64),
     ("done_card_ttl", ConfigKeyKind::U64),
+    ("show_done_column", ConfigKeyKind::Bool),
+    ("missions_column", ConfigKeyKind::Bool),
     ("keep_deleted_days", ConfigKeyKind::U64),
     ("agent_kind", ConfigKeyKind::Agent),
     ("agent_mode", ConfigKeyKind::Mode),
@@ -1935,6 +1938,8 @@ fn resolved_config_value(config: &config::AppConfig, key: &str) -> Option<String
         "debug" => Some(config.debug.to_string()),
         "done_session_ttl" => Some(config.done_session_ttl.to_string()),
         "done_card_ttl" => Some(config.done_card_ttl.to_string()),
+        "show_done_column" => Some(config.show_done_column.to_string()),
+        "missions_column" => Some(config.missions_column.to_string()),
         "keep_deleted_days" => Some(config.keep_deleted_days.to_string()),
         "agent_kind" => Some(config.agent_kind.to_string()),
         "agent_mode" => Some(

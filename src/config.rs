@@ -48,6 +48,11 @@ pub struct AppConfig {
     /// Seconds a card stays in Done before bork clears it (teardown, worktree
     /// removal, soft delete). 0 keeps Done cards until cleared by hand.
     pub done_card_ttl: u64,
+    /// Show the Done column; `v` toggles it for the session.
+    pub show_done_column: bool,
+    /// Lift open missions out of their status columns into a lane of their
+    /// own on the board's left.
+    pub missions_column: bool,
     pub debug: bool,
     /// Auto-create issues from PRs the user has been requested to review.
     pub auto_import_reviews: bool,
@@ -188,6 +193,8 @@ impl Default for AppConfig {
             base_fetch_interval_secs: DEFAULT_BASE_FETCH_INTERVAL_SECS,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             done_card_ttl: 0,
+            show_done_column: true,
+            missions_column: false,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,
@@ -314,6 +321,8 @@ pub struct PartialConfig {
     pub base_fetch_interval_secs: Option<u64>,
     pub done_session_ttl: Option<u64>,
     pub done_card_ttl: Option<u64>,
+    pub show_done_column: Option<bool>,
+    pub missions_column: Option<bool>,
     pub debug: Option<bool>,
     pub auto_import_reviews: Option<bool>,
     pub auto_import_draft_prs: Option<bool>,
@@ -386,6 +395,8 @@ impl PartialConfig {
                 .or(self.base_fetch_interval_secs),
             done_session_ttl: other.done_session_ttl.or(self.done_session_ttl),
             done_card_ttl: other.done_card_ttl.or(self.done_card_ttl),
+            show_done_column: other.show_done_column.or(self.show_done_column),
+            missions_column: other.missions_column.or(self.missions_column),
             debug: other.debug.or(self.debug),
             auto_import_reviews: other.auto_import_reviews.or(self.auto_import_reviews),
             auto_import_draft_prs: other.auto_import_draft_prs.or(self.auto_import_draft_prs),
@@ -453,6 +464,8 @@ fn materialize(merged: PartialConfig, project_root: &Path) -> AppConfig {
             .unwrap_or(DEFAULT_BASE_FETCH_INTERVAL_SECS),
         done_session_ttl: merged.done_session_ttl.unwrap_or(DEFAULT_DONE_SESSION_TTL),
         done_card_ttl: merged.done_card_ttl.unwrap_or(0),
+        show_done_column: merged.show_done_column.unwrap_or(true),
+        missions_column: merged.missions_column.unwrap_or(false),
         debug: merged.debug.unwrap_or(false),
         auto_import_reviews: merged.auto_import_reviews.unwrap_or(true),
         auto_import_draft_prs: merged.auto_import_draft_prs.unwrap_or(false),
@@ -579,6 +592,8 @@ fn partial_from_table(table: &Table) -> PartialConfig {
 
     let done_session_ttl = table.get("done_session_ttl").and_then(|v| v.as_u64());
     let done_card_ttl = table.get("done_card_ttl").and_then(|v| v.as_u64());
+    let show_done_column = table.get("show_done_column").and_then(|v| v.as_bool());
+    let missions_column = table.get("missions_column").and_then(|v| v.as_bool());
     let debug = table.get("debug").and_then(|v| v.as_bool());
     let auto_import_reviews = table.get("auto_import_reviews").and_then(|v| v.as_bool());
     let auto_import_draft_prs = table.get("auto_import_draft_prs").and_then(|v| v.as_bool());
@@ -618,6 +633,8 @@ fn partial_from_table(table: &Table) -> PartialConfig {
         base_fetch_interval_secs,
         done_session_ttl,
         done_card_ttl,
+        show_done_column,
+        missions_column,
         debug,
         auto_import_reviews,
         auto_import_draft_prs,

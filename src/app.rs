@@ -1,3 +1,4 @@
+use crate::lanes::{in_missions_lane, LANE_COUNT};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -310,7 +311,10 @@ pub struct Project {
     pub config: AppConfig,
     pub available_agents: Vec<AgentKind>,
     pub selected_column: usize,
-    pub selected_row: [usize; 4],
+    pub selected_row: [usize; LANE_COUNT],
+    /// Whether the board shows the Done column. Starts from
+    /// `config.show_done_column`; `v` flips it for the session.
+    pub show_done_column: bool,
     pub marked_issues: HashSet<String>,
     /// When set, the board shows only the connected component of links that
     /// contains this issue id (the anchor itself plus everything reachable
@@ -401,6 +405,7 @@ impl Project {
         let id = std::fs::canonicalize(&config.project_root)
             .unwrap_or_else(|_| config.project_root.clone());
         let last_config_mtime = crate::config::config_mtime(&config.project_root);
+        let show_done_column = config.show_done_column;
         let mut project = Project {
             id,
             label: None,
@@ -408,7 +413,8 @@ impl Project {
             config,
             available_agents: Vec::new(),
             selected_column: 0,
-            selected_row: [0; 4],
+            selected_row: [0; LANE_COUNT],
+            show_done_column,
             marked_issues: HashSet::new(),
             link_filter: None,
             mission_filter: None,
@@ -637,13 +643,24 @@ impl Project {
     }
 
     pub fn issues_in_column(&self, column: Column, query: &str) -> Vec<(usize, &Issue)> {
+        let lifted = |issue: &Issue| self.config.missions_column && in_missions_lane(issue);
+        self.issues_where(query, |issue| issue.column == column && !lifted(issue))
+    }
+
+    /// The cards `include` picks that pass the board's search and filters, in
+    /// column order.
+    pub(crate) fn issues_where(
+        &self,
+        query: &str,
+        include: impl Fn(&Issue) -> bool,
+    ) -> Vec<(usize, &Issue)> {
         let query = query.to_lowercase();
         let matches: Vec<(usize, &Issue)> = self
             .issues
             .iter()
             .enumerate()
             .filter(|(_, issue)| {
-                issue.column == column && (query.is_empty() || self.issue_matches(issue, &query))
+                include(issue) && (query.is_empty() || self.issue_matches(issue, &query))
             })
             .filter(|(_, issue)| !self.attention_filter || self.needs_you(issue))
             .filter(|(_, issue)| {
@@ -734,15 +751,13 @@ impl Project {
     }
 
     pub fn selected_issue(&self, query: &str) -> Option<&Issue> {
-        let column = Column::from_index(self.selected_column)?;
-        let items = self.issues_in_column(column, query);
+        let items = self.lane_issues(self.selected_column, query);
         let row = self.selected_row[self.selected_column];
         items.get(row).map(|(_, issue)| *issue)
     }
 
     pub fn selected_issue_index(&self, query: &str) -> Option<usize> {
-        let column = Column::from_index(self.selected_column)?;
-        let items = self.issues_in_column(column, query);
+        let items = self.lane_issues(self.selected_column, query);
         let row = self.selected_row[self.selected_column];
         items.get(row).map(|(idx, _)| *idx)
     }
@@ -755,10 +770,7 @@ impl Project {
     }
 
     pub fn move_selection_down(&mut self, query: &str) {
-        let Some(column) = Column::from_index(self.selected_column) else {
-            return;
-        };
-        let count = self.issues_in_column(column, query).len();
+        let count = self.lane_issues(self.selected_column, query).len();
         let row = &mut self.selected_row[self.selected_column];
         if count > 0 && *row < count - 1 {
             *row += 1;
@@ -766,15 +778,15 @@ impl Project {
     }
 
     pub fn jump_column_left(&mut self, query: &str) {
-        if self.selected_column > 0 {
-            self.selected_column -= 1;
+        if let Some(lane) = self.neighbour_lane(self.selected_column, -1) {
+            self.selected_column = lane;
             self.clamp_row(query);
         }
     }
 
     pub fn jump_column_right(&mut self, query: &str) {
-        if self.selected_column < 3 {
-            self.selected_column += 1;
+        if let Some(lane) = self.neighbour_lane(self.selected_column, 1) {
+            self.selected_column = lane;
             self.clamp_row(query);
         }
     }
@@ -784,13 +796,13 @@ impl Project {
         if row > 0 {
             self.selected_row[self.selected_column] = row - 1;
         } else {
-            let mut col = self.selected_column;
-            while col > 0 {
-                col -= 1;
-                let count = self.column_count(col, query);
+            let mut lane = self.selected_column;
+            while let Some(left) = self.neighbour_lane(lane, -1) {
+                lane = left;
+                let count = self.column_count(lane, query);
                 if count > 0 {
-                    self.selected_column = col;
-                    self.selected_row[col] = count - 1;
+                    self.selected_column = lane;
+                    self.selected_row[lane] = count - 1;
                     return;
                 }
             }
@@ -798,33 +810,27 @@ impl Project {
     }
 
     pub fn focus_right(&mut self, query: &str) {
-        let Some(column) = Column::from_index(self.selected_column) else {
-            return;
-        };
-        let count = self.issues_in_column(column, query).len();
+        let count = self.lane_issues(self.selected_column, query).len();
         let row = self.selected_row[self.selected_column];
 
         if count > 0 && row < count - 1 {
             self.selected_row[self.selected_column] = row + 1;
         } else {
-            let mut col = self.selected_column;
-            while col < 3 {
-                col += 1;
-                let count = self.column_count(col, query);
+            let mut lane = self.selected_column;
+            while let Some(right) = self.neighbour_lane(lane, 1) {
+                lane = right;
+                let count = self.column_count(lane, query);
                 if count > 0 {
-                    self.selected_column = col;
-                    self.selected_row[col] = 0;
+                    self.selected_column = lane;
+                    self.selected_row[lane] = 0;
                     return;
                 }
             }
         }
     }
 
-    fn column_count(&self, col_index: usize, query: &str) -> usize {
-        match Column::from_index(col_index) {
-            Some(c) => self.issues_in_column(c, query).len(),
-            None => 0,
-        }
+    fn column_count(&self, lane: usize, query: &str) -> usize {
+        self.lane_issues(lane, query).len()
     }
 
     pub fn scroll_to_top(&mut self) {
@@ -832,10 +838,7 @@ impl Project {
     }
 
     pub fn scroll_to_bottom(&mut self, query: &str) {
-        let Some(column) = Column::from_index(self.selected_column) else {
-            return;
-        };
-        let count = self.issues_in_column(column, query).len();
+        let count = self.lane_issues(self.selected_column, query).len();
         if count > 0 {
             self.selected_row[self.selected_column] = count - 1;
         }
@@ -2410,11 +2413,10 @@ impl Project {
         let selected = self.selected_issue(query).map(|issue| issue.id.clone());
         let result = change(self);
 
-        let row = Column::from_index(self.selected_column).and_then(|column| {
-            self.issues_in_column(column, query)
-                .iter()
-                .position(|(_, issue)| Some(&issue.id) == selected.as_ref())
-        });
+        let row = self
+            .lane_issues(self.selected_column, query)
+            .iter()
+            .position(|(_, issue)| Some(&issue.id) == selected.as_ref());
         if let Some(row) = row {
             self.selected_row[self.selected_column] = row;
         }
@@ -2424,23 +2426,24 @@ impl Project {
 
     /// Move the cursor to the card with `id`, if the board shows it.
     pub fn select_issue(&mut self, id: &str, query: &str) -> bool {
-        for column in Column::ALL {
-            let rows = self.issues_in_column(column, query);
+        for lane in self.lane_order() {
+            let rows = self.lane_issues(lane, query);
             let Some(row) = rows
                 .iter()
                 .position(|(_, issue)| issue.id.eq_ignore_ascii_case(id))
             else {
                 continue;
             };
-            self.selected_column = column.index();
-            self.selected_row[column.index()] = row;
+            self.selected_column = lane;
+            self.selected_row[lane] = row;
             return true;
         }
         false
     }
 
     pub fn clamp_all_rows(&mut self, query: &str) {
-        for col in 0..4 {
+        self.keep_selected_lane_visible();
+        for col in 0..LANE_COUNT {
             let count = self.column_count(col, query);
             if count == 0 {
                 self.selected_row[col] = 0;
@@ -2451,10 +2454,7 @@ impl Project {
     }
 
     fn clamp_row(&mut self, query: &str) {
-        let Some(column) = Column::from_index(self.selected_column) else {
-            return;
-        };
-        let count = self.issues_in_column(column, query).len();
+        let count = self.lane_issues(self.selected_column, query).len();
         let row = &mut self.selected_row[self.selected_column];
         if count == 0 {
             *row = 0;
@@ -2464,7 +2464,7 @@ impl Project {
     }
 
     fn focus_first_match(&mut self, query: &str) {
-        for col in 0..4 {
+        for col in self.lane_order() {
             if self.column_count(col, query) > 0 {
                 self.selected_column = col;
                 self.selected_row[col] = 0;
@@ -4082,6 +4082,30 @@ impl App {
     /// Toggle the board filter to cards that need you on every visible
     /// swimlane. Refuses to switch on when nothing visible needs you: an
     /// empty board reads as data loss.
+    /// Show or hide the Done column on every visible swimlane, following the
+    /// focused board so lanes never disagree, and save the choice to the
+    /// global config so the next session opens the same way.
+    pub fn toggle_done_column(&mut self) {
+        let query = self.search_query.clone();
+        let show = !self.project().show_done_column;
+        for id in self.visible_swimlanes() {
+            if let Some(project) = self.find_project_mut(&id) {
+                if project.show_done_column != show {
+                    project.toggle_done_column(&query);
+                }
+            }
+        }
+        let project_root = self.project().config.project_root.clone();
+        if let Err(error) = crate::config::set_config_value(
+            &project_root,
+            true,
+            "show_done_column",
+            &show.to_string(),
+        ) {
+            self.set_warning(format!("Couldn't save the Done column choice: {error}"));
+        }
+    }
+
     pub fn toggle_attention_filter(&mut self, _ctx: &ActionContext) {
         if self.attention_filter_active() {
             self.set_attention_filter(false);
@@ -4267,6 +4291,8 @@ mod tests {
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             done_card_ttl: 0,
+            show_done_column: true,
+            missions_column: false,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,
@@ -10362,6 +10388,8 @@ mod tests {
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             done_card_ttl: 0,
+            show_done_column: true,
+            missions_column: false,
             debug: false,
             auto_import_reviews: true,
             auto_import_draft_prs: false,
