@@ -271,6 +271,7 @@ pub fn launch_session_with(
             session_dir,
         });
     }
+    ensure_launch_dir(&cwd)?;
 
     let status_dir = config::agent_status_dir(&config.project_root);
     let handoff = handoff::Handoff::prepare(&status_dir, issue, options)?;
@@ -594,6 +595,18 @@ fn launch_dir(issue: &Issue, config: &AppConfig) -> Option<String> {
         .strip_prefix(&config.project_root)
         .ok()
         .map(|dir| dir.to_string_lossy().into_owned())
+}
+
+/// tmux starts a session whose directory is gone in `$HOME` without a word,
+/// and the agent would then work there.
+fn ensure_launch_dir(cwd: &Path) -> Result<(), AppError> {
+    if cwd.is_dir() {
+        return Ok(());
+    }
+    Err(AppError::Launch(format!(
+        "{} doesn't exist; recreate the worktree or release it from the card before launching",
+        cwd.display()
+    )))
 }
 
 /// Kill an issue's tmux session and remove its transient hook/prompt files.
@@ -1710,6 +1723,19 @@ mod tests {
             status_dir,
             TEST_PROMPT_PATH,
         )
+    }
+
+    #[test]
+    fn launch_refuses_a_directory_that_is_gone() {
+        let root = tempfile::TempDir::new().unwrap();
+        assert!(ensure_launch_dir(root.path()).is_ok());
+
+        let gone = root.path().join("bork-1-removed");
+        let err = ensure_launch_dir(&gone).unwrap_err();
+        assert!(
+            err.to_string().contains("bork-1-removed doesn't exist"),
+            "{err}"
+        );
     }
 
     // --- OpenCode ---
