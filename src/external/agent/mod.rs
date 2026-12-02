@@ -423,24 +423,26 @@ struct Prepared {
 pub fn exec_launch(project_root: &Path, issue_id: &str) -> anyhow::Result<()> {
     let config = config::load_config_from(project_root);
     let status_dir = config::agent_status_dir(project_root);
+    let state = config::load_state(project_root);
 
     let (claim, issue, options) = match handoff::Claim::take(&status_dir, issue_id) {
         Some((claim, issue, options)) => (Some(claim), issue, options),
         None => {
-            let state = config::load_state(project_root);
             let issue = state
                 .issues
-                .into_iter()
+                .iter()
                 .find(|i| i.id.eq_ignore_ascii_case(issue_id))
+                .cloned()
                 .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
             (None, issue, LaunchOptions::default())
         }
     };
+    let mission = crate::ops::mission_of(&state.issues, &issue);
 
     // The agent runs through `/bin/sh -c`, so a missing binary would only
     // surface as the shell's "command not found" after reporting success.
     let prepared = match ensure_agent_installed(&issue, crate::agent_config::command_exists)
-        .and_then(|()| prepare_launch(&issue, &config, &status_dir, options))
+        .and_then(|()| prepare_launch(&issue, mission, &config, &status_dir, options))
     {
         Ok(prepared) => prepared,
         Err(e) => {
@@ -482,6 +484,7 @@ pub fn exec_launch(project_root: &Path, issue_id: &str) -> anyhow::Result<()> {
 
 fn prepare_launch(
     issue: &Issue,
+    mission: Option<&Issue>,
     config: &AppConfig,
     status_dir: &Path,
     options: LaunchOptions,
@@ -512,6 +515,7 @@ fn prepare_launch(
 
     let (agent_cmd, session_id, prompt_contents) = build_agent_cmd(
         issue,
+        mission,
         resume_session,
         config,
         &cwd,
@@ -674,8 +678,10 @@ fn write_prompt_file(path: &Path, contents: &str) -> Result<(), AppError> {
 /// Claude pre-assigns fresh IDs; resume commands return the stored ID.
 /// `prompt_contents` is `Some` for fresh sessions (staged to a file by the
 /// caller) and `None` for resume sessions, which carry no prompt.
+#[allow(clippy::too_many_arguments)]
 fn build_agent_cmd(
     issue: &Issue,
+    mission: Option<&Issue>,
     resume_session: Option<&str>,
     config: &AppConfig,
     launch_dir: &Path,
@@ -740,6 +746,9 @@ fn build_agent_cmd(
         }
         if issue.kind == IssueKind::Mission {
             prompt.push_str(&mission_context(&issue.id));
+        }
+        if let Some(mission) = mission {
+            prompt.push_str(&member_mission_context(mission, &config.project_root));
         }
         if issue.kind.is_coordinator() && issue.has_linear() {
             prompt.push_str(LINEAR_TICKET_UPDATES);
@@ -996,6 +1005,36 @@ Save links, never copies of thread or document content. \
 The board appends notes about your cards (column moves, failing checks, new and merged PRs, agents waiting or finishing a long run) to {plans}/{mission_id}/{notes}, and a line starting with [bork] points you there. Whenever the user talks to you, read anything new in it first; record what matters in your plan and tell the user, and don't act on the notes unless the user asks. \
 The board also keeps {plans}/{mission_id}/{cards} current: every card in the mission with its column, PR and what it needs. Read it for the cards' state instead of keeping your own list of cards in the plan."
     )
+}
+
+/// What a card in a mission needs to know about it: the mission, its scope
+/// and where mission control keeps the shared plan and links. The path is
+/// absolute because members run in their own worktrees.
+fn member_mission_context(mission: &Issue, project_root: &Path) -> String {
+    let dir = crate::backup::issue_plan_dir(project_root, &mission.id);
+    let plan = crate::backup::PLAN_NAME;
+    let links = crate::backup::MISSION_LINKS_NAME;
+
+    let mut context = format!(
+        "\n\nThis issue is part of mission {} \"{}\".",
+        mission.id, mission.title
+    );
+    if let Some(scope) = mission
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|scope| !scope.is_empty())
+    {
+        context.push_str("\n\nMission scope:\n");
+        context.push_str(scope);
+    }
+    context.push_str(&format!(
+        "\n\nThe mission's shared context lives in {}: before starting, read {plan} (goal, breakdown, decisions) and {links} (Slack threads, docs, dashboards), and run `bork mission show {}` to see the other cards. \
+Mission control maintains these files; read them, never edit them.",
+        dir.display(),
+        mission.id
+    ));
+    context
 }
 
 const LINEAR_TICKET_UPDATES: &str =
@@ -1666,6 +1705,7 @@ mod tests {
     ) -> (String, Option<String>, Option<String>) {
         build_agent_cmd(
             issue,
+            None,
             issue.current_session_id(),
             config,
             &config.project_root,
@@ -1784,6 +1824,56 @@ mod tests {
         let prompt = prompt.unwrap();
         assert!(prompt.contains("Mission rules"));
         assert!(!prompt.contains("Orchestrator rules"));
+    }
+
+    fn member_prompt(mission_scope: Option<&str>) -> String {
+        let issue = test_issue(AgentKind::Claude, AgentMode::Build);
+        let mut mission = Issue::new(
+            "bork-7",
+            "Speed up uploads",
+            crate::types::Column::InProgress,
+            AgentKind::Claude,
+        );
+        mission.kind = crate::types::IssueKind::Mission;
+        mission.prompt = mission_scope.map(str::to_string);
+        let config = test_config();
+        let (_, _, prompt) = build_agent_cmd(
+            &issue,
+            Some(&mission),
+            None,
+            &config,
+            &config.project_root,
+            "bork-bork-1",
+            "/tmp/status",
+            TEST_PROMPT_PATH,
+        );
+        prompt.unwrap()
+    }
+
+    #[test]
+    fn member_prompt_points_at_the_missions_shared_context() {
+        let prompt = member_prompt(Some("Cut p95 upload time in half"));
+        assert!(prompt.contains("part of mission bork-7 \"Speed up uploads\""));
+        assert!(prompt.contains("Mission scope:\nCut p95 upload time in half"));
+        assert!(prompt.contains("/tmp/test/plans/bork-7: before starting, read planning.md"));
+        assert!(prompt.contains("links.md"));
+        assert!(prompt.contains("bork mission show bork-7"));
+        assert!(prompt.contains("never edit them"));
+        assert!(!prompt.contains("You are mission control"));
+    }
+
+    #[test]
+    fn member_prompt_leaves_out_a_blank_scope() {
+        let prompt = member_prompt(Some("  "));
+        assert!(prompt.contains("part of mission bork-7"));
+        assert!(!prompt.contains("Mission scope:"));
+    }
+
+    #[test]
+    fn card_outside_a_mission_gets_no_mission_context() {
+        let issue = test_issue(AgentKind::Claude, AgentMode::Build);
+        let (_, _, prompt) = agent_cmd(&issue, &test_config(), "bork-bork-1", "/tmp/status");
+        assert!(!prompt.unwrap().contains("part of mission"));
     }
 
     #[test]
@@ -2171,6 +2261,7 @@ mod tests {
         let (cmd, sid, prompt) = build_agent_cmd(
             &issue,
             None,
+            None,
             &config,
             &config.project_root,
             "bork-bork-1",
@@ -2546,7 +2637,8 @@ mod tests {
         let config = setup_config(root.path(), "touch setup-done");
         let issue = issue_in_worktree(root.path());
 
-        let prepared = prepare_launch(&issue, &config, &status, LaunchOptions::default()).unwrap();
+        let prepared =
+            prepare_launch(&issue, None, &config, &status, LaunchOptions::default()).unwrap();
         assert!(prepared.setup_ran);
         assert!(root.path().join("bork-1/setup-done").exists());
         assert!(prepared.agent_cmd.contains("claude --name"));
@@ -2629,7 +2721,8 @@ mod tests {
 
         let status = root.path().join("status");
 
-        let err = prepare_launch(&issue, &config, &status, LaunchOptions::default()).unwrap_err();
+        let err =
+            prepare_launch(&issue, None, &config, &status, LaunchOptions::default()).unwrap_err();
         assert!(err.to_string().contains("status 7"), "{err}");
         assert!(!prompt_file_path(&status, "bork-bork-1").exists());
     }
@@ -2654,6 +2747,7 @@ mod tests {
 
         let prepared = prepare_launch(
             &issue,
+            None,
             &config,
             &root.path().join("status"),
             LaunchOptions::default(),
@@ -2675,6 +2769,7 @@ mod tests {
 
         let prepared = prepare_launch(
             &issue,
+            None,
             &config,
             &root.path().join("status"),
             LaunchOptions::default(),
