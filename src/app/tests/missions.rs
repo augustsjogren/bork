@@ -1,3 +1,4 @@
+use super::fork::set_status;
 use super::*;
 
 /// Mission `bork-1` with member `bork-2` in To Do, mission control's
