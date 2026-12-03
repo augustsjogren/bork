@@ -22,6 +22,8 @@ mod missions;
 use missions::{restart_mission_in_app, toggle_selected_mission};
 mod linear_start;
 use linear_start::spawn_pending_linear_starts;
+mod pr_blockers;
+use pr_blockers::fix_pr_blockers;
 mod review_session;
 use review_session::{is_fresh_review, start_review_session};
 
@@ -944,6 +946,7 @@ fn handle_normal(
             app.toggle_mission_filter(ctx);
             PostAction::None
         }
+        Action::FixPrBlockers => fix_pr_blockers(app, ctx, ch),
         Action::OpenMissionNotes => {
             app.open_mission_notes(ctx);
             PostAction::None
@@ -3675,6 +3678,7 @@ mod tests {
     mod activity;
     mod fork;
     mod missions;
+    mod pr_blockers;
     mod review_session;
 
     fn test_config() -> AppConfig {

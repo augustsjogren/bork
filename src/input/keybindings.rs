@@ -143,6 +143,7 @@ fn map_normal_key(key: KeyEvent, swimlane_count: usize) -> Action {
 
         KeyCode::Char('f') => Action::ToggleLinkFilter,
         KeyCode::Char('F') => Action::ToggleMissionFilter,
+        KeyCode::Char('b') => Action::FixPrBlockers,
         KeyCode::Char('N') => Action::OpenMissionNotes,
         KeyCode::Char('!') => Action::ToggleAttentionFilter,
         KeyCode::Char('v') => Action::ToggleDoneColumn,
@@ -572,6 +573,10 @@ mod tests {
         assert_eq!(
             map_normal_key(key(KeyCode::Char('N')), 1),
             Action::OpenMissionNotes
+        );
+        assert_eq!(
+            map_normal_key(key(KeyCode::Char('b')), 1),
+            Action::FixPrBlockers
         );
         assert_eq!(
             map_normal_key(key(KeyCode::Char('c')), 1),

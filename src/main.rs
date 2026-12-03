@@ -20,6 +20,7 @@ mod lock;
 mod mission_notes;
 mod missions;
 mod ops;
+mod pr_blockers;
 mod prune;
 mod review_import;
 mod stack;
