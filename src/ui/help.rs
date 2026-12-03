@@ -67,6 +67,7 @@ const SECTIONS: &[Section] = &[
             ("x", "Kill session"),
             ("M", "Put card in a mission / hand off a mission"),
             ("N", "Mission notes"),
+            ("b", "Send PR blockers to the agent"),
         ],
     },
     Section {

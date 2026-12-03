@@ -94,6 +94,7 @@ pub enum Action {
     LinearPickerCycleFilter,
     ToggleLinkFilter,
     ToggleMissionFilter,
+    FixPrBlockers,
     OpenMissionNotes,
     ToggleAttentionFilter,
     ToggleDoneColumn,
