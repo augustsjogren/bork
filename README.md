@@ -506,7 +506,7 @@ bork can host agent sessions in [Rex](https://www.superlogical.com/rex) instead 
 multiplexer = "auto"   # "tmux" (default), "rex", or "auto": Rex when bork runs in a Rex terminal outside tmux
 ```
 
-With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper, each card's agent gets its own Rex session, and opening a card switches the Rex app to that session. bork records the board's session in `~/.config/bork/rex-board-session`; bind a key in `~/.config/rex/init.lua` to switch back:
+With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper, each card's agent gets its own Rex session with a tab named after the issue, and opening a card switches the Rex app to that session. bork records the board's session in `~/.config/bork/rex-board-session`; bind a key in `~/.config/rex/init.lua` to switch back:
 
 ```lua
 local bork_board_file = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/bork/rex-board-session"

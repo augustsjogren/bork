@@ -357,7 +357,7 @@ fn comments_badge(count: u32) -> Option<Span<'static>> {
 
 /// The card's border label: its Linear ticket when it has one, since that is
 /// the id used everywhere else, and the board id otherwise.
-fn card_heading(issue: &Issue) -> String {
+pub(crate) fn card_heading(issue: &Issue) -> String {
     match issue.linear_identifiers().split_first() {
         Some((first, [])) => first.to_string(),
         Some((first, rest)) => format!("{first} +{}", rest.len()),
@@ -368,7 +368,7 @@ fn card_heading(issue: &Issue) -> String {
 /// The title without a leading `[TICKET]` and conventional-commit type, which
 /// PR-derived titles carry and the heading already covers. A stripped title
 /// starts with a capital so it reads like a hand-written one.
-fn display_title(title: &str) -> Cow<'_, str> {
+pub(crate) fn display_title(title: &str) -> Cow<'_, str> {
     let title = title.trim_start();
     let without_ticket = strip_ticket_prefix(title).unwrap_or(title);
     match strip_commit_type(without_ticket) {

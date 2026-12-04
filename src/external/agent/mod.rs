@@ -298,7 +298,12 @@ pub fn launch_session_with(
     )?;
     // tmux otherwise names the window after the running command, which for a
     // versioned install (Claude Code's `versions/2.1.322`) is the version.
-    let _ = mux::rename_window(&session_name, provider.display_name());
+    // Rex shows windows as tabs, where the issue says more than the agent.
+    let window_name = match mux::backend() {
+        mux::Backend::Tmux => provider.display_name().to_string(),
+        mux::Backend::Rex => agent_tab_name(issue, provider.display_name()),
+    };
+    let _ = mux::rename_window(&session_name, &window_name);
     let started = start_in_session(&session_name, &launch_cmd, &handoff);
     let (session_id, setup_ran, replaced_lost_session) = match started {
         Ok(started) => started,
@@ -329,6 +334,25 @@ pub fn launch_session_with(
         replaced_lost_session,
         session_dir,
     })
+}
+
+/// Longest Rex tab name, in characters, before the title is cut.
+const MAX_TAB_NAME_CHARS: usize = 48;
+
+/// The agent's Rex tab name, matching its card: the card's heading (its
+/// Linear ticket, or the board id without one) and its displayed title. The
+/// agent's name when the issue has no title.
+fn agent_tab_name(issue: &Issue, agent_name: &str) -> String {
+    let title = crate::ui::card::display_title(issue.title.trim()).into_owned();
+    if title.is_empty() {
+        return agent_name.to_string();
+    }
+    let name = format!("{} {title}", crate::ui::card::card_heading(issue));
+    if name.chars().count() <= MAX_TAB_NAME_CHARS {
+        return name;
+    }
+    let cut: String = name.chars().take(MAX_TAB_NAME_CHARS - 1).collect();
+    format!("{}…", cut.trim_end())
 }
 
 /// How much of a failed launch's pane goes into `.bork/errors.log`.
@@ -1795,6 +1819,33 @@ mod tests {
                 agent_kind,
             )
         }
+    }
+
+    #[test]
+    fn rex_tabs_are_named_after_the_issue() {
+        let issue = test_issue(AgentKind::Claude, AgentMode::Plan);
+        assert_eq!(agent_tab_name(&issue, "Claude"), "bork-1 Fix bug");
+
+        let mut untitled = issue.clone();
+        untitled.title = "  ".into();
+        assert_eq!(agent_tab_name(&untitled, "Claude"), "Claude");
+
+        let mut ticketed = issue.clone();
+        ticketed.title = "[ABC-12] fix(ocr): drop the old chain".into();
+        ticketed.linear_links = vec![crate::types::LinkedLinear::from_identifier(
+            "ABC-12".to_string(),
+        )];
+        assert_eq!(
+            agent_tab_name(&ticketed, "Claude"),
+            "ABC-12 Drop the old chain"
+        );
+
+        let mut long = issue;
+        long.title = "Remove the old Agent PDF OCR chain and its feature flag everywhere".into();
+        let name = agent_tab_name(&long, "Claude");
+        assert_eq!(name.chars().count(), MAX_TAB_NAME_CHARS);
+        assert!(name.starts_with("bork-1 Remove the old"));
+        assert!(name.ends_with('…'));
     }
 
     /// `test_issue` with a session stored for its own agent, ready to resume.
