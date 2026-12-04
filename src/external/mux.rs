@@ -54,6 +54,13 @@ pub fn open_rex_session(session: &str) -> Result<(), AppError> {
     rex::open_session(session)
 }
 
+pub use rex::SidebarEntry;
+
+/// Arrange the Rex sidebar to mirror the board. Only for the Rex backend.
+pub fn arrange_rex_sidebar(entries: &[SidebarEntry]) -> Result<(), AppError> {
+    rex::arrange_sidebar(entries)
+}
+
 pub fn session_exists(name: &str) -> bool {
     match backend() {
         Backend::Tmux => tmux::session_exists(name),

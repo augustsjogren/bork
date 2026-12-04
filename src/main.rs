@@ -3376,6 +3376,11 @@ fn run_tui() -> anyhow::Result<()> {
     // other archives (`bork backup --project`) are ignored.
     let mut last_full_backup_record = backup::full_backup_record();
 
+    // The Rex sidebar layout last applied, and whether a thread is applying
+    // one now. Rex backend only.
+    let mut applied_sidebar: Vec<external::mux::SidebarEntry> = Vec::new();
+    let arranging_sidebar = Arc::new(AtomicBool::new(false));
+
     // --- Main event loop ---
     loop {
         needs_redraw |= handler::show_queued_force_archive(&mut app);
@@ -3763,6 +3768,10 @@ fn run_tui() -> anyhow::Result<()> {
                     needs_redraw = true;
                 }
             }
+        }
+
+        if external::mux::backend() == external::mux::Backend::Rex {
+            arrange_rex_sidebar(&app, &mut applied_sidebar, &arranging_sidebar);
         }
 
         // --- Shared: port data (distributed to all projects) ---
@@ -4181,6 +4190,57 @@ impl Drop for SuspendGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
     }
+}
+
+/// Mirror the board in Rex's sidebar: each project's agent sessions in
+/// column order, with Done collapsed. Applied in a background thread, and
+/// only when the layout changes, so a user's own sidebar tweaks stick
+/// until the board moves.
+fn arrange_rex_sidebar(
+    app: &App,
+    applied: &mut Vec<external::mux::SidebarEntry>,
+    arranging: &Arc<AtomicBool>,
+) {
+    let wanted = sidebar_entries(app);
+    if wanted == *applied || arranging.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    *applied = wanted.clone();
+    let arranging = Arc::clone(arranging);
+    let project_root = app.project().config.project_root.clone();
+    thread::spawn(move || {
+        if let Err(e) = external::mux::arrange_rex_sidebar(&wanted) {
+            config::append_error_log(&project_root, &[format!("Rex sidebar not arranged: {e}")]);
+        }
+        arranging.store(false, Ordering::Release);
+    });
+}
+
+fn sidebar_entries(app: &App) -> Vec<external::mux::SidebarEntry> {
+    let mut entries = Vec::new();
+    for project in &app.projects {
+        let project_name = &project.config.project_name;
+        let mut cards: Vec<(usize, String, bool)> = project
+            .issues
+            .iter()
+            .filter_map(|issue| {
+                let session = issue.session_name(project_name);
+                if !project.live.active_sessions.contains(&session) {
+                    return None;
+                }
+                let column = Column::ALL.iter().position(|c| *c == issue.column)?;
+                Some((column, session, issue.column == Column::Done))
+            })
+            .collect();
+        // Stable, so cards keep the board's order within a column.
+        cards.sort_by_key(|(column, _, _)| *column);
+        entries.extend(
+            cards
+                .into_iter()
+                .map(|(_, session, collapsed)| external::mux::SidebarEntry { session, collapsed }),
+        );
+    }
+    entries
 }
 
 /// Show an agent session: a tmux popup over the board, or the session
