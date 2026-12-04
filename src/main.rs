@@ -3217,16 +3217,23 @@ fn run_tui() -> anyhow::Result<()> {
     }
 
     // Tmux auto-wrap: use a dedicated session name that can't collide with project names
-    match external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION)? {
-        external::tmux::EnsureResult::AlreadyInside => {}
-        external::tmux::EnsureResult::Wrapped { exit_code } => {
-            std::process::exit(exit_code);
+    // Rex hosts the board directly; only tmux needs the wrapper session.
+    if external::mux::backend() == external::mux::Backend::Tmux {
+        match external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION)? {
+            external::tmux::EnsureResult::AlreadyInside => {}
+            external::tmux::EnsureResult::Wrapped { exit_code } => {
+                std::process::exit(exit_code);
+            }
         }
     }
 
     // --- Single-instance lock (global, not per-project) ---
     let lock_root = global_config::global_config_dir();
     lock::acquire_lock(&lock_root)?;
+
+    if external::mux::backend() == external::mux::Backend::Rex {
+        external::rex::record_board_session(&lock_root);
+    }
 
     // --- Panic hook ---
     let panic_lock_root = lock_root.clone();
@@ -3429,16 +3436,18 @@ fn run_tui() -> anyhow::Result<()> {
                                 if app.project().state_dirty {
                                     flush_project_state(app.project_mut());
                                 }
-                                open_tmux_popup(
+                                let failure = open_tmux_popup(
                                     &mut terminal,
+                                    app.project(),
                                     &session_name,
                                     &popup_title,
-                                    app.project().display_name(),
                                     &shared.poll_suspended,
                                     app.popup_width_mode,
-                                    app.project().config.popup_max_width_cols,
                                 )?;
                                 app.message = None;
+                                if let Some(failure) = failure {
+                                    app.set_error(failure);
+                                }
                             }
                             PostAction::Launch {
                                 launches,
@@ -3666,16 +3675,18 @@ fn run_tui() -> anyhow::Result<()> {
         if let Some((session_name, popup_title)) = pending_popup_session.take() {
             // Flush state before yielding terminal to tmux popup (could last a long time)
             flush_project_state(app.project_mut());
-            open_tmux_popup(
+            let failure = open_tmux_popup(
                 &mut terminal,
+                app.project(),
                 &session_name,
                 &popup_title,
-                app.project().display_name(),
                 &shared.poll_suspended,
                 app.popup_width_mode,
-                app.project().config.popup_max_width_cols,
             )?;
             app.message = None;
+            if let Some(failure) = failure {
+                app.set_error(failure);
+            }
             needs_redraw = true;
         }
 
@@ -4172,32 +4183,48 @@ impl Drop for SuspendGuard<'_> {
     }
 }
 
+/// Show an agent session: a tmux popup over the board, or the session
+/// itself in the Rex app. Returns an error to show on the board when Rex
+/// couldn't switch.
 fn open_tmux_popup(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    project: &Project,
     session_name: &str,
     title: &str,
-    display_name: &str,
     suspended: &AtomicBool,
     popup_width_mode: external::tmux::PopupWidthMode,
-    popup_max_width_cols: u64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
+    // Rex shows the agent's session full-window; the board keeps the
+    // terminal, so there is nothing to hand over.
+    if external::mux::backend() == external::mux::Backend::Rex {
+        let failure = external::mux::open_rex_session(session_name)
+            .err()
+            .map(|e| format!("Couldn't show {session_name} in Rex: {e}"));
+        return Ok(failure);
+    }
+
     let _guard = SuspendGuard::new(suspended);
     pop_kitty_flags(terminal.backend_mut());
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
 
-    let _ = external::tmux::open_popup(session_name, title, popup_width_mode, popup_max_width_cols);
+    let _ = external::tmux::open_popup(
+        session_name,
+        title,
+        popup_width_mode,
+        project.config.popup_max_width_cols,
+    );
 
     enable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
         EnterAlternateScreen,
-        SetTitle(format!("bork: {}", display_name))
+        SetTitle(format!("bork: {}", project.display_name()))
     )?;
     push_kitty_flags(terminal.backend_mut());
     terminal.clear()?;
 
-    Ok(())
+    Ok(None)
 }
 
 fn open_external_editor(

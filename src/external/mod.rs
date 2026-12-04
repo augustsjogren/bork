@@ -7,6 +7,7 @@ pub mod linear;
 pub mod mux;
 pub mod ports;
 pub mod process;
+pub mod rex;
 pub mod tmux;
 pub mod tuicr;
 

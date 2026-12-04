@@ -497,6 +497,43 @@ bork config set agent_kind claude --global # write to ~/.config/bork/config.toml
 
 A running TUI picks up project config changes within ~2 seconds. Restart bork after changing global defaults or the agent picker list.
 
+### Rex Terminal (experimental)
+
+bork can host agent sessions in [Rex](https://www.superlogical.com/rex) instead of tmux. Set it in the global config only, since it depends on the terminal app rather than the project:
+
+```toml
+# ~/.config/bork/config.toml
+multiplexer = "auto"   # "tmux" (default), "rex", or "auto": Rex when bork runs in a Rex terminal outside tmux
+```
+
+With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper, each card's agent gets its own Rex session, and opening a card switches the Rex app to that session. bork records the board's session in `~/.config/bork/rex-board-session`; bind a key in `~/.config/rex/init.lua` to switch back:
+
+```lua
+local bork_board_file = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/bork/rex-board-session"
+
+rex.action{
+  name  = "bork_board",
+  title = "Back to bork Board",
+  run   = function(ctx, args)
+    local f = io.open(bork_board_file, "r")
+    local board = f and f:read("*l")
+    if f then f:close() end
+    if board and board ~= "" and ctx.session_id and ctx.session_id ~= board then
+      rex.client.queue("session.select", { session_id = board })
+      return
+    end
+    -- On the board, pass Ctrl+q (0x11) through to bork.
+    if ctx.block_id then
+      rex.block.call("com.superlogical.terminal", "write", { block_id = ctx.block_id, data = "\17" })
+    end
+  end,
+}
+
+rex.bind("ctrl+q", "bork_board")
+```
+
+Requirements and limits: the `rex` CLI must be on `PATH`, and Rex.app needs Remote Control turned on (Settings → General) so bork can switch it to a card's session; sessions started under tmux aren't visible to a Rex board (and the other way round); and mission nudges are typed even while you watch the agent, because Rex doesn't report which session an app shows.
+
 ### Worktree Setup & Teardown Scripts
 
 Fresh git worktrees are bare checkouts: no installed dependencies, no untracked config like `.env`. `setup_script` fixes that. When an agent session is launched for an issue with a worktree, the script runs inside that worktree first, chained with `&&` so the agent only starts if setup succeeds. Output is visible in the agent's tmux window. Bork waits for the script's exit status before recording setup as complete. A failed or interrupted setup is reported as an error and is retried when the session is recreated. Once setup succeeds, subsequent launches for that worktree skip it.

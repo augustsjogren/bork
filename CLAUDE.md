@@ -85,7 +85,8 @@ src/
 │   └── keybindings.rs # KeyEvent → Action mapping (vim-style, per input mode)
 ├── external/
 │   ├── mod.rs
-│   ├── mux.rs        # Multiplexer facade: callers use this, not tmux.rs (forwards to tmux for now)
+│   ├── mux.rs        # Multiplexer facade: callers use this, not tmux.rs; picks tmux or Rex once per process (`multiplexer` global setting)
+│   ├── rex.rs        # Rex backend: sessions via the `rex` CLI, one Lua snapshot per query, card opening via session.select
 │   ├── tmux.rs       # Tmux session management
 │   ├── agent/        # Agent session launcher + provider registry
 │   │   ├── mod.rs    # Generic launcher, AgentProvider trait, AgentKind→provider dispatch, shared helpers
