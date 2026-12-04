@@ -85,6 +85,7 @@ src/
 │   └── keybindings.rs # KeyEvent → Action mapping (vim-style, per input mode)
 ├── external/
 │   ├── mod.rs
+│   ├── mux.rs        # Multiplexer facade: callers use this, not tmux.rs (forwards to tmux for now)
 │   ├── tmux.rs       # Tmux session management
 │   ├── agent/        # Agent session launcher + provider registry
 │   │   ├── mod.rs    # Generic launcher, AgentProvider trait, AgentKind→provider dispatch, shared helpers

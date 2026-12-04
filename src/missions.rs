@@ -290,7 +290,7 @@ pub fn request_mission_handoff(project_root: &Path, mission_id: &str) -> anyhow:
     let config = config::load_config_from(project_root);
     let mission = require_mission(&state.issues, mission_id)?;
     let session_name = mission.session_name(&config.project_name);
-    if !crate::external::tmux::session_exists(&session_name) {
+    if !crate::external::mux::session_exists(&session_name) {
         anyhow::bail!("{} has no running session to hand off", mission.id);
     }
 
@@ -302,18 +302,18 @@ pub fn request_mission_handoff(project_root: &Path, mission_id: &str) -> anyhow:
 /// the agent itself: at a shell prompt it would run as a command, and in an
 /// approval menu its keys would pick options, so both are refused.
 pub fn type_into_agent(project_root: &Path, session_name: &str, text: &str) -> anyhow::Result<()> {
-    use crate::external::tmux;
+    use crate::external::mux;
 
-    let pane = tmux::agent_pane(session_name);
-    match tmux::pane_current_command(&pane) {
-        Some(command) if !tmux::is_shell(&command) => {}
+    let pane = mux::agent_pane(session_name);
+    match mux::pane_current_command(&pane) {
+        Some(command) if !mux::is_shell(&command) => {}
         _ => anyhow::bail!("no agent is running in {session_name}"),
     }
     if agent_waits_for_approval(project_root, session_name) {
         anyhow::bail!("the agent in {session_name} is waiting for an approval; answer it first");
     }
 
-    tmux::type_line(&pane, text)?;
+    mux::type_line(&pane, text)?;
     Ok(())
 }
 
@@ -361,7 +361,7 @@ pub fn restart_mission(project_root: &Path, mission_id: &str) -> anyhow::Result<
     // The restart kills the mission's session, which would take a command
     // run from any of its windows down before the fresh launch.
     let session_name = mission.session_name(&config.project_name);
-    if crate::external::tmux::current_session().as_deref() == Some(session_name.as_str()) {
+    if crate::external::mux::current_session().as_deref() == Some(session_name.as_str()) {
         anyhow::bail!(
             "run `bork mission restart` from outside {}'s own session, e.g. from the board",
             mission.id
@@ -647,7 +647,7 @@ pub(crate) fn deliver_mission_notes(app: &mut crate::app::App) {
                 }
             }
             for nudge in &due.nudges {
-                if crate::external::tmux::session_attached(&nudge.session_name) {
+                if crate::external::mux::session_attached(&nudge.session_name) {
                     continue;
                 }
                 let text = crate::mission_notes::nudge_text(&nudge.mission_id);

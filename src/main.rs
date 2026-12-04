@@ -161,7 +161,7 @@ fn spawn_tmux_session_worker(
 
     thread::spawn(move || loop {
         wait_while_suspended(&suspended);
-        let sessions = external::tmux::list_sessions();
+        let sessions = external::mux::list_sessions();
         if tx.send(sessions).is_err() {
             break;
         }

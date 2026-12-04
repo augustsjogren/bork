@@ -117,22 +117,22 @@ fn announce(app: &mut App, starting: &[String], skipped: &[String]) {
 /// Block until the agent in `session_name` is running and its screen has
 /// settled, so typed input reaches its prompt instead of a booting TUI.
 fn wait_for_agent(session_name: &str) -> anyhow::Result<()> {
-    use crate::external::tmux;
+    use crate::external::mux;
 
-    let pane = tmux::agent_pane(session_name);
+    let pane = mux::agent_pane(session_name);
     let deadline = Instant::now() + AGENT_START_TIMEOUT;
     let mut last_screen = String::new();
     let mut unchanged = 0;
     while Instant::now() < deadline {
         thread::sleep(AGENT_POLL_INTERVAL);
         // `bork issue launch` runs setup in the pane before it execs the agent.
-        let agent_running = tmux::pane_current_command(&pane)
-            .is_some_and(|command| !tmux::is_shell(&command) && command != "bork");
+        let agent_running = mux::pane_current_command(&pane)
+            .is_some_and(|command| !mux::is_shell(&command) && command != "bork");
         if !agent_running {
             unchanged = 0;
             continue;
         }
-        let screen = tmux::capture_pane_history(&pane, 0);
+        let screen = mux::capture_pane_history(&pane, 0);
         if !screen.is_empty() && screen == last_screen {
             unchanged += 1;
             if unchanged >= SETTLED_POLLS {
