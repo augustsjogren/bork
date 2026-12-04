@@ -68,6 +68,16 @@ bork issue show bork-1
 bork issue show bork-1 --json
 ```
 
+### Follow and nudge a running agent
+
+```bash
+bork issue capture bork-1              # last 100 lines of its agent pane
+bork issue capture bork-1 --lines 30
+bork issue send bork-1 "also cover the error path"
+```
+
+Both work with either terminal backend (tmux or Rex), so use them instead of `tmux capture-pane` or `tmux send-keys`. `send` refuses when no agent is running or the agent is waiting for an approval.
+
 ### Update an issue
 
 ```bash

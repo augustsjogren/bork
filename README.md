@@ -141,6 +141,8 @@ bork --help
 | `bork issue create <title>` | Create a new issue |
 | `bork issue start <title>` | Create an issue, create a worktree, and start its agent |
 | `bork issue show <id>` | Show issue details |
+| `bork issue capture <id>` | Print the end of an issue's agent pane (`--lines`, default 100) |
+| `bork issue send <id> <text>` | Type a line into an issue's running agent and press Enter |
 | `bork issue update <id>` | Update issue fields |
 | `bork issue move <id> <column>` | Move an issue to a column |
 | `bork issue archive <id>` | Kill session, run teardown, remove worktree, move to Done |
@@ -228,6 +230,8 @@ bork issue list --json                    # machine-readable output
 bork issue move bork-3 code-review
 bork issue update bork-3 --title "Fix OAuth flow"
 bork issue show bork-3
+bork issue capture bork-3 --lines 50      # what its agent shows right now
+bork issue send bork-3 "also cover the error path"  # nudge its agent
 bork issue reset-session bork-3           # next launch starts a new agent session
 bork issue update bork-3 --session <id>   # next launch resumes an existing agent session
 bork issue archive bork-3                 # cleanup when work is merged
