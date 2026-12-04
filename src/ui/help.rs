@@ -104,7 +104,7 @@ const SECTIONS: &[Section] = &[
             ("o", "Open PR (picker if several)"),
             ("O", "Open all PRs"),
             ("s", "Expand stack or PRs"),
-            ("i", "Open in Linear"),
+            ("i", "Open Linear & GitHub issues"),
             ("I", "Import from Linear"),
             ("w", "Assign worktree"),
             ("X", "Detach worktree (keep card)"),

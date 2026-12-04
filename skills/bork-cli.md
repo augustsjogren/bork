@@ -185,6 +185,26 @@ bork integration attach-pr 42          # inside an agent session: uses BORK_ISSU
 
 This sets the PR number on the issue so the TUI can display PR status (checks, reviews, etc.). Always run it right after you open a PR for an issue, including stacked or follow-up PRs.
 
+### Link a GitHub issue (not a PR)
+
+```bash
+bork integration attach-gh bork-1 74
+bork integration attach-gh 74          # inside an agent session: uses BORK_ISSUE_ID
+bork integration detach-gh bork-1 74
+bork integration clear-gh bork-1
+```
+
+```bash
+bork issue start "Title" --prompt "..." --gh 74   # link at start
+bork issue create "Title" --gh 74                 # link on create
+```
+
+The number is validated against the project's GitHub repo (a PR number is rejected). Cards show a `GH #74` chip; when every linked issue is closed the chip dims — a marker only, it never moves the card. The closed state refreshes every 2 minutes. The agent's launch prompt lists the linked issues with their URLs.
+
+`i` on the board opens every linked Linear ticket and GitHub issue of the marked cards in the browser.
+
+In the TUI, the import picker (`I`) has an **Issues** tab listing the repo's open GitHub issues; Enter imports the selected issue as a Todo card with the link attached (equivalent to `bork issue create "<issue title>" --gh <number>`). `Ctrl+R` refreshes the list.
+
 ## Backups
 
 ### Back up

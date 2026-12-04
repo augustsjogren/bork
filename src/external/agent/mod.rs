@@ -12,7 +12,8 @@ use crate::error::AppError;
 use crate::external::process::{self, BORK_ISSUE_ID_VAR, BORK_SESSION_VAR, BORK_STATUS_DIR_VAR};
 use crate::external::{github, mux};
 use crate::types::{
-    AgentKind, AgentMode, Issue, IssueKind, LinkedGithubPr, LinkedLinear, PrImportSource,
+    AgentKind, AgentMode, Issue, IssueKind, LinkedGithubIssue, LinkedGithubPr, LinkedLinear,
+    PrImportSource,
 };
 
 mod claude;
@@ -735,7 +736,9 @@ fn build_agent_cmd(
             issue.prompt.as_deref(),
             &issue.linear_links,
             &issue.github_pr_links,
+            &issue.github_issue_links,
             |number| github::pr_url(&main_worktree, number),
+            |number| github::issue_url(&main_worktree, number),
         );
         prompt.push_str("\n\nBork project: ");
         prompt.push_str(&config.project_name);
@@ -1064,6 +1067,7 @@ If an issue you start covers one of its tickets, pass `--linear <TICKET-ID>` to 
 /// `pr_url_resolver` is called once per linked PR to fetch its canonical URL.
 /// If it returns `None` (e.g. `gh` not available, non-GitHub remote), the PR
 /// is rendered as `#{number}` with no URL.
+#[allow(clippy::too_many_arguments)]
 fn build_prompt(
     id: &str,
     title: &str,
@@ -1071,7 +1075,9 @@ fn build_prompt(
     user_prompt: Option<&str>,
     linear_links: &[LinkedLinear],
     github_pr_links: &[LinkedGithubPr],
+    github_issue_links: &[LinkedGithubIssue],
     pr_url_resolver: impl Fn(u32) -> Option<String>,
+    issue_url_resolver: impl Fn(u32) -> Option<String>,
 ) -> String {
     let mut prompt = format!("You are working on {}: {}. {}", id, title, default_prompt);
 
@@ -1094,6 +1100,16 @@ fn build_prompt(
         "GitHub PR",
         "GitHub PRs",
         |link| match pr_url_resolver(link.number) {
+            Some(url) => format!("#{} - {}", link.number, url),
+            None => format!("#{}", link.number),
+        },
+    );
+    append_section(
+        &mut prompt,
+        github_issue_links,
+        "GitHub issue",
+        "GitHub issues",
+        |link| match issue_url_resolver(link.number) {
             Some(url) => format!("#{} - {}", link.number, url),
             None => format!("#{}", link.number),
         },
@@ -1165,6 +1181,14 @@ mod tests {
         }
     }
 
+    fn gh_issue(number: u32, closed: bool) -> LinkedGithubIssue {
+        LinkedGithubIssue {
+            number,
+            imported: false,
+            closed,
+        }
+    }
+
     /// PR URL resolver that always returns None (simulates no `gh` available).
     fn no_pr_url(_: u32) -> Option<String> {
         None
@@ -1173,6 +1197,16 @@ mod tests {
     /// PR URL resolver that always returns a stable test URL.
     fn test_pr_url(number: u32) -> Option<String> {
         Some(format!("https://github.com/test/repo/pull/{}", number))
+    }
+
+    /// Issue URL resolver that always returns None (simulates no `gh`).
+    fn no_issue_url(_: u32) -> Option<String> {
+        None
+    }
+
+    /// Issue URL resolver that always returns a stable test URL.
+    fn test_issue_url(number: u32) -> Option<String> {
+        Some(format!("https://github.com/test/repo/issues/{}", number))
     }
 
     // --- ensure_agent_installed ---
@@ -1283,7 +1317,9 @@ mod tests {
             None,
             &[],
             &[],
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert_eq!(
             result,
@@ -1300,7 +1336,9 @@ mod tests {
             Some("Focus on unit tests"),
             &[],
             &[],
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert_eq!(
             result,
@@ -1317,7 +1355,9 @@ mod tests {
             Some(""),
             &[],
             &[],
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert_eq!(
             result,
@@ -1334,7 +1374,9 @@ mod tests {
             Some("   \n  "),
             &[],
             &[],
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert_eq!(
             result,
@@ -1351,7 +1393,9 @@ mod tests {
             Some("  do the thing  "),
             &[],
             &[],
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert!(result.ends_with("\n\ndo the thing"));
     }
@@ -1365,7 +1409,9 @@ mod tests {
             None,
             &[],
             &[],
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert!(result.starts_with("You are working on bork-6: New feature."));
         assert!(result.contains("source code is in main/"));
@@ -1381,12 +1427,69 @@ mod tests {
             Some("Install deps"),
             &[],
             &[],
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert_eq!(
             result,
             "You are working on proj-1: Setup. Read README.md first.\n\nInstall deps"
         );
+    }
+
+    #[test]
+    fn build_prompt_with_single_github_issue_and_url() {
+        let links = [gh_issue(74, false)];
+        let result = build_prompt(
+            "bork-1",
+            "Synced lyrics",
+            TEST_DEFAULT,
+            None,
+            &[],
+            &[],
+            &links,
+            no_pr_url,
+            test_issue_url,
+        );
+        assert_eq!(
+            result,
+            "You are working on bork-1: Synced lyrics. The source code is in main/.\n\nThis issue has a GitHub issue: #74 - https://github.com/test/repo/issues/74"
+        );
+    }
+
+    #[test]
+    fn build_prompt_with_github_issue_without_url() {
+        let links = [gh_issue(74, false)];
+        let result = build_prompt(
+            "bork-1",
+            "Synced lyrics",
+            TEST_DEFAULT,
+            None,
+            &[],
+            &[],
+            &links,
+            no_pr_url,
+            no_issue_url,
+        );
+        assert!(result.ends_with("This issue has a GitHub issue: #74"));
+    }
+
+    #[test]
+    fn build_prompt_with_multiple_github_issues_uses_plural() {
+        let links = [gh_issue(73, false), gh_issue(74, true)];
+        let result = build_prompt(
+            "bork-1",
+            "Batch",
+            TEST_DEFAULT,
+            None,
+            &[],
+            &[],
+            &links,
+            no_pr_url,
+            test_issue_url,
+        );
+        assert!(result.contains("This issue has GitHub issues:\n- #73"));
+        assert!(result.contains("- #74 - https://github.com/test/repo/issues/74"));
     }
 
     #[test]
@@ -1399,7 +1502,9 @@ mod tests {
             None,
             &links,
             &[],
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert_eq!(
             result,
@@ -1417,7 +1522,9 @@ mod tests {
             None,
             &links,
             &[],
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert!(result.ends_with("\n\nThis issue has a Linear ticket: VIL-123"));
         assert!(!result.contains("VIL-123 -"));
@@ -1436,7 +1543,9 @@ mod tests {
             None,
             &links,
             &[],
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert!(result.contains(
             "\n\nThis issue has Linear tickets:\n- VIL-1 - https://linear.app/team/issue/VIL-1\n- VIL-2 - https://linear.app/team/issue/VIL-2"
@@ -1453,7 +1562,9 @@ mod tests {
             None,
             &[],
             &prs,
+            &[],
             test_pr_url,
+            test_issue_url,
         );
         assert_eq!(
             result,
@@ -1471,7 +1582,9 @@ mod tests {
             None,
             &[],
             &prs,
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert_eq!(
             result,
@@ -1489,7 +1602,9 @@ mod tests {
             None,
             &[],
             &prs,
+            &[],
             test_pr_url,
+            test_issue_url,
         );
         assert!(result.contains(
             "\n\nThis issue has GitHub PRs:\n- #1 - https://github.com/test/repo/pull/1\n- #2 - https://github.com/test/repo/pull/2\n- #3 - https://github.com/test/repo/pull/3"
@@ -1506,7 +1621,9 @@ mod tests {
             None,
             &[],
             &prs,
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert!(result.contains("\n\nThis issue has GitHub PRs:\n- #1\n- #2\n- #3"));
         assert!(!result.contains("github.com"));
@@ -1523,7 +1640,17 @@ mod tests {
                 None
             }
         };
-        let result = build_prompt("bork-1", "Mixed", TEST_DEFAULT, None, &[], &prs, resolver);
+        let result = build_prompt(
+            "bork-1",
+            "Mixed",
+            TEST_DEFAULT,
+            None,
+            &[],
+            &prs,
+            &[],
+            resolver,
+            resolver,
+        );
         assert!(result.contains("- #1 - https://github.com/test/repo/pull/1"));
         assert!(result.contains("- #2\n") || result.ends_with("- #2"));
     }
@@ -1539,7 +1666,9 @@ mod tests {
             None,
             &links,
             &prs,
+            &[],
             test_pr_url,
+            test_issue_url,
         );
         assert_eq!(
             result,
@@ -1558,7 +1687,9 @@ mod tests {
             Some("Focus on OAuth"),
             &links,
             &prs,
+            &[],
             test_pr_url,
+            test_issue_url,
         );
         assert!(result.contains("The source code is in main/."));
         assert!(result.contains(
@@ -1578,7 +1709,9 @@ mod tests {
             None,
             &[],
             &[],
+            &[],
             no_pr_url,
+            no_issue_url,
         );
         assert!(!result.contains("Linear"));
         assert!(!result.contains("GitHub PR"));

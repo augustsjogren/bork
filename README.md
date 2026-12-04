@@ -65,6 +65,7 @@ Press `n` to create an issue, `Enter` to launch an agent session. You're up and 
 - **Session resumption** &mdash; Closing a tmux popup and reopening it continues the same conversation, not a fresh one
 - **Real-time status monitoring** &mdash; See agent state on each card (Idle, Busy, Waiting, Error)
 - **GitHub PR status** &mdash; Background polling shows checks, review status, and diff stats on cards
+- **GitHub issue links** &mdash; Attach GitHub issues (not PRs) to cards with `--gh <number>` / `attach-gh`; the closed state dims the card's chip every 2 minutes
 - **Dev server detection** &mdash; Automatically detects listening TCP ports per session and shows a 🔌 indicator on the card
 - **Git worktree tracking** &mdash; Live staged/unstaged change counts and branch names
 - **Tmux integration** &mdash; Auto-wraps in tmux, sessions open as 90% screen popups
@@ -159,6 +160,9 @@ bork --help
 | `bork integration attach-linear-project <id> <url-or-slug>` | Link a Linear project to an orchestrator or mission issue (can attach multiple) |
 | `bork integration detach-linear-project <id> <url-or-slug>` | Unlink a Linear project from an issue |
 | `bork integration attach-pr [id] <number>` | Link a GitHub PR to an issue (can attach multiple; `id` defaults to `BORK_ISSUE_ID` inside an agent session) |
+| `bork integration attach-gh [id] <number>` | Link a GitHub issue (not a PR) to an issue (can attach multiple; `id` defaults to `BORK_ISSUE_ID` inside an agent session). The number is validated against the repo, and the closed state shows as a dimmed marker on the card |
+| `bork integration detach-gh <id> <number>` | Unlink a GitHub issue from an issue |
+| `bork integration clear-gh <id>` | Remove all GitHub issue links from an issue |
 | `bork config list` | Show all resolved config values |
 | `bork config get <key>` | Print a resolved config value |
 | `bork config set <key> <value>` | Set a config value (`--global` for the global file) |
@@ -623,6 +627,10 @@ Results and retry timing are cached in `.bork/github-cache.json`, so reopening B
 
 You can link multiple GitHub PRs to a single bork issue, either via the TUI dialog (multi-select picker) or the CLI (`bork integration attach-pr`). Cards show all linked PR numbers.
 
+GitHub **issues** (not PRs) can be linked the same way: `bork issue start --gh <number>`, `bork issue create --gh <number>` or `bork integration attach-gh [id] <number>`. A linked issue renders as a `GH #74` chip on the card; when every linked issue is closed the chip dims — a marker only, the card never moves columns on its own. The closed state is re-read every 2 minutes while the board runs. The agent's launch prompt lists the linked issues with their URLs, mirroring the Linear tickets section.
+
+The import picker (`I`) also has an **Issues** tab listing the repo's open GitHub issues: pick one to import it as a fresh Todo card with the issue linked (`imported` marks the picker as the source). The list loads while the picker is open and refreshes with `Ctrl+R`.
+
 Each card shows PR status when a matching PR is found:
 
 | Element | Meaning |
@@ -714,7 +722,7 @@ With a key set, bork polls your assigned issues and open projects every 45 secon
 - **Import issues** &mdash; Press `I` to open a fuzzy-search picker of your assigned Linear issues. Imported issues use the Linear identifier as the bork issue ID (e.g. `BORK-14` becomes `bork-14`).
 - **Attach issues to a card** &mdash; In the issue dialog, the Linear field opens a multi-select picker; Enter toggles selection, Backspace removes the last item. `bork integration attach-linear <issue-id> <identifier>` does the same from the CLI, and one card can hold several Linear issues.
 - **Linear projects on missions** &mdash; The picker's Projects tab imports a Linear project as a mission named after it. On a mission, the dialog's Projects field attaches more. The mission's prompt lists its projects and tells it to read their description, documents, milestones and tickets for context, and to link a ticket with `bork issue start --linear <ticket>` when an issue it starts covers one. Only missions carry projects; switching an issue to another kind drops them.
-- **Open in Linear** &mdash; Press `i` to open all linked Linear issues in your browser.
+- **Open in Linear & GitHub** &mdash; Press `i` to open all linked Linear issues and GitHub issues of the marked cards in your browser.
 - **State refresh** &mdash; Linear issue state is re-read on each poll cycle, and imported issues follow their Linear title. Nothing is written back to Linear.
 
 Unlike GitHub PRs, Linear issues are never auto-imported — the poll only fills

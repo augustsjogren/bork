@@ -12,8 +12,8 @@ use crate::external::{agent, browser, github, linear, mux, tuicr};
 use crate::global_config::ReloadResult;
 use crate::input::Action;
 use crate::types::{
-    AgentKind, Column, DeletedIssue, Issue, IssueDraft, IssueKind, LinkedGithubPr, LinkedLinear,
-    PrImportSource, PrState,
+    AgentKind, Column, DeletedIssue, GithubIssueSummary, Issue, IssueDraft, IssueKind,
+    LinkedGithubIssue, LinkedGithubPr, LinkedLinear, PrImportSource, PrState,
 };
 use crate::undo::{self, Change, ColumnSnapshot, UndoEntry, UNDO_WINDOW};
 use crate::worktree::{ForceRequired, Removal};
@@ -1367,10 +1367,13 @@ fn handle_normal(
 
         Action::OpenLinear => {
             let project = app.context_project(ctx);
+            let main_worktree = project.config.main_dir();
             let issues = project.target_issues(&q);
             let mut links: Vec<(String, String)> = Vec::new();
             let mut skipped = 0;
             let mut unresolved: Option<&str> = None;
+            let mut gh_unresolved: Vec<u32> = Vec::new();
+            let mut gh_count = 0usize;
             for issue in &issues {
                 if issue.linear_links.is_empty() {
                     skipped += 1;
@@ -1384,8 +1387,33 @@ fn handle_normal(
                         links.push((link.identifier.clone(), url));
                     }
                 }
+                // GitHub issue URLs come from the cached repo identity, so
+                // they resolve without a network call; None means no gh (or
+                // no GitHub remote).
+                for link in &issue.github_issue_links {
+                    gh_count += 1;
+                    match crate::external::github::issue_url(&main_worktree, link.number) {
+                        Some(url) => {
+                            if !links.iter().any(|(_, existing)| *existing == url) {
+                                links.push((format!("#{}", link.number), url));
+                            }
+                        }
+                        None => gh_unresolved.push(link.number),
+                    }
+                }
             }
             if links.is_empty() {
+                if gh_count > 0 && gh_unresolved.len() == gh_count {
+                    app.set_warning(format!(
+                        "Could not resolve GitHub issue URL(s) for {} (is gh available?)",
+                        gh_unresolved
+                            .iter()
+                            .map(|n| format!("#{n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                    return PostAction::None;
+                }
                 if let Some(identifier) = unresolved {
                     app.set_warning(format!(
                         "No Linear URL known for {identifier}; re-attach it from the picker"
@@ -1399,13 +1427,27 @@ fn handle_normal(
                 }
                 return PostAction::None;
             }
+            let only_github =
+                unresolved.is_none() && links.iter().all(|(label, _)| label.starts_with('#'));
+            let (noun, loading) = if only_github {
+                ("GitHub issue", "Opening GitHub issues...")
+            } else if gh_count > 0 {
+                ("link", "Opening issues...")
+            } else {
+                ("Linear issue", "Opening Linear...")
+            };
+            let skipped_noun = if gh_count > 0 {
+                "issue link"
+            } else {
+                "Linear link"
+            };
             spawn_open_links(
                 app,
                 ch,
-                "Linear issue",
-                "Opening Linear...",
+                noun,
+                loading,
                 links,
-                skipped_note(skipped, "Linear link"),
+                skipped_note(skipped, skipped_noun),
             );
             PostAction::None
         }
@@ -1973,6 +2015,7 @@ fn handle_linear_picker(
                 ImportSource::Linear => app.filtered_linear_issues().len(),
                 ImportSource::LinearProject => app.filtered_linear_projects().len(),
                 ImportSource::GitHub => app.filtered_github_prs().len(),
+                ImportSource::GitHubIssue => app.filtered_github_issues().len(),
             };
             if let Some(ref mut picker) = app.linear_picker {
                 if count > 0 && picker.selected < count - 1 {
@@ -2013,6 +2056,7 @@ fn handle_linear_picker(
             (_, ImportSource::Linear) => import_linear_issue(app, ctx, action_tx),
             (_, ImportSource::LinearProject) => import_linear_project(app, ctx),
             (_, ImportSource::GitHub) => import_github_pr(app, ctx),
+            (_, ImportSource::GitHubIssue) => import_github_issue(app, ctx),
         },
         Action::LinearPickerRefresh => match app.picker_tab {
             ImportSource::Linear | ImportSource::LinearProject => {
@@ -2022,6 +2066,10 @@ fn handle_linear_picker(
             ImportSource::GitHub => {
                 let _ = pr_wake_tx.send(crate::github_poll::Wake::Refresh);
                 app.set_message("Refreshing GitHub PRs...");
+            }
+            ImportSource::GitHubIssue => {
+                let _ = pr_wake_tx.send(crate::github_poll::Wake::Refresh);
+                app.set_message("Refreshing GitHub issues...");
             }
         },
         _ => {}
@@ -2318,6 +2366,66 @@ fn import_github_pr(app: &mut App, ctx: &ActionContext) {
     p.mark_dirty();
 
     app.set_message(format!("Imported PR #{}", pr.number));
+    app.close_linear_picker();
+}
+
+/// Import a GitHub issue as a fresh Todo card. Matches the Linear import:
+/// title from the issue, the launch prompt links it via URL (the body stays
+/// on GitHub), and `imported` marks the link as picker-created.
+fn import_github_issue(app: &mut App, ctx: &ActionContext) {
+    let filtered = app.filtered_github_issues();
+    let selected_idx = app.linear_picker.as_ref().map(|p| p.selected).unwrap_or(0);
+
+    let gh_issue = match filtered.get(selected_idx) {
+        Some(issue) => *issue,
+        None => return,
+    };
+    let gh_issue = GithubIssueSummary {
+        number: gh_issue.number,
+        title: gh_issue.title.clone(),
+        body: gh_issue.body.clone(),
+    };
+
+    let proj_id = ctx.project_id.clone();
+    let Some(project) = app.find_project(&proj_id) else {
+        app.set_warning("Project no longer available");
+        app.close_linear_picker();
+        return;
+    };
+
+    if project
+        .issues
+        .iter()
+        .any(|i| i.has_gh_issue(gh_issue.number))
+    {
+        app.set_warning(format!(
+            "Issue #{} is already on the board",
+            gh_issue.number
+        ));
+        app.close_linear_picker();
+        return;
+    }
+
+    let issue = Issue {
+        github_issue_links: vec![LinkedGithubIssue {
+            number: gh_issue.number,
+            imported: true,
+            closed: false,
+        }],
+        ..Issue::new(
+            project.next_issue_id(),
+            gh_issue.title.clone(),
+            Column::Todo,
+            project.default_agent(),
+        )
+    };
+
+    push_imported_todo(
+        app,
+        &proj_id,
+        issue,
+        format!("Imported GitHub issue #{}", gh_issue.number),
+    );
     app.close_linear_picker();
 }
 
@@ -3774,6 +3882,91 @@ mod tests {
         project.live.pr_poll_done = true;
         app.picker_tab = ImportSource::GitHub;
         app
+    }
+
+    #[test]
+    fn import_github_issue_creates_todo_card_with_link() {
+        let mut app = test_app();
+        app.project_mut().github_available = true;
+        app.project_mut().live.gh_issue_list = vec![
+            GithubIssueSummary {
+                number: 74,
+                title: "Synced lyrics".into(),
+                body: "long body".into(),
+            },
+            GithubIssueSummary {
+                number: 73,
+                title: "Random seed".into(),
+                body: String::new(),
+            },
+        ];
+        let ctx = app.action_context();
+        app.open_import_picker(&ctx);
+        app.picker_tab = ImportSource::GitHubIssue;
+        assert_eq!(
+            app.filtered_github_issues()
+                .iter()
+                .map(|i| i.number)
+                .collect::<Vec<_>>(),
+            vec![74, 73]
+        );
+
+        act(&mut app, Action::LinearPickerSelect);
+
+        let project = app.project();
+        assert_eq!(project.issues.len(), 1);
+        let card = &project.issues[0];
+        assert_eq!(card.title, "Synced lyrics");
+        assert_eq!(card.column, Column::Todo);
+        assert_eq!(card.gh_issue_numbers(), vec![74]);
+        assert!(card.github_issue_links[0].imported);
+        assert!(!card.github_issue_links[0].closed);
+        // Prompt stays empty: the launch prompt links the issue by URL.
+        assert!(card.prompt.is_none());
+        assert!(app.linear_picker.is_none());
+
+        // Picking it again warns instead of duplicating.
+        app.open_import_picker(&ctx);
+        app.picker_tab = ImportSource::GitHubIssue;
+        app.linear_picker.as_mut().unwrap().selected = 0;
+        act(&mut app, Action::LinearPickerSelect);
+        assert_eq!(app.project().issues.len(), 1);
+    }
+
+    #[test]
+    fn github_issue_picker_filters_by_search() {
+        let mut app = test_app();
+        app.project_mut().github_available = true;
+        app.project_mut().live.gh_issue_list = vec![
+            GithubIssueSummary {
+                number: 74,
+                title: "Synced lyrics".into(),
+                body: String::new(),
+            },
+            GithubIssueSummary {
+                number: 80,
+                title: "CarPlay support".into(),
+                body: String::new(),
+            },
+        ];
+        let ctx = app.action_context();
+        app.open_import_picker(&ctx);
+        app.linear_picker.as_mut().unwrap().search = "carplay".into();
+        assert_eq!(
+            app.filtered_github_issues()
+                .iter()
+                .map(|i| i.number)
+                .collect::<Vec<_>>(),
+            vec![80]
+        );
+        app.linear_picker.as_mut().unwrap().search = "80".into();
+        assert_eq!(
+            app.filtered_github_issues()
+                .iter()
+                .map(|i| i.number)
+                .collect::<Vec<_>>(),
+            vec![80]
+        );
     }
 
     #[test]

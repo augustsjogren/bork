@@ -831,6 +831,25 @@ pub fn show_issue(project_root: &Path, issue_id: &str, json: bool) -> anyhow::Re
             .collect();
         let _ = writeln!(out, "PR:       {}", nums.join(", "));
     }
+    if !issue.github_issue_links.is_empty() {
+        let mut gh_issues: Vec<String> = issue
+            .gh_issue_numbers()
+            .iter()
+            .map(|n| format!("#{}", n))
+            .collect();
+        // Mark closed issues in the same line: `#74 (closed)`.
+        for (num, text) in issue
+            .github_issue_links
+            .iter()
+            .filter(|l| l.closed)
+            .map(|l| (l.number, format!("#{} (closed)", l.number)))
+        {
+            if let Some(slot) = gh_issues.iter_mut().find(|s| **s == format!("#{}", num)) {
+                *slot = text;
+            }
+        }
+        let _ = writeln!(out, "GitHub:   {}", gh_issues.join(", "));
+    }
     if let Some(number) = issue.github_stack {
         let _ = writeln!(out, "Stack:    #{number}");
     }
@@ -894,6 +913,70 @@ fn attach_linear_locked(
     Ok(updated)
 }
 
+/// Normalize a card or GitHub issue title for title matching: lowercase,
+/// collapse whitespace, drop everything outside letters, digits and `+`.
+/// `Stable Random seed (Flow + Crate)` and `stable random seed flow + crate`
+/// then compare equal.
+fn normalized_title(title: &str) -> String {
+    title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '+')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Link each GitHub-issue-less card to the repo's open GitHub issue with the
+/// same title (normalized comparison, exact match only). Dry run returns the
+/// pairs without writing.
+pub fn attach_github_issues_from_titles(
+    project_root: &Path,
+    dry_run: bool,
+) -> anyhow::Result<Vec<(String, u32)>> {
+    let gh_issues = crate::external::github::fetch_open_issues(&project_root.join("main"))
+        .map_err(anyhow::Error::msg)?;
+    let by_title: std::collections::HashMap<String, u32> = gh_issues
+        .into_iter()
+        .map(|issue| (normalized_title(&issue.title), issue.number))
+        .collect();
+    attach_github_issues_from_title_map(project_root, by_title, dry_run)
+}
+
+/// The matcher behind [`attach_github_issues_from_titles`], split out so the
+/// matching logic is testable without `gh`.
+pub fn attach_github_issues_from_title_map(
+    project_root: &Path,
+    by_title: std::collections::HashMap<String, u32>,
+    dry_run: bool,
+) -> anyhow::Result<Vec<(String, u32)>> {
+    let mut state = config::load_state(project_root);
+    let mut attached = Vec::new();
+    for issue in &mut state.issues {
+        if !issue.github_issue_links.is_empty() {
+            continue;
+        }
+        let Some(&number) = by_title.get(&normalized_title(&issue.title)) else {
+            continue;
+        };
+        attached.push((issue.id.clone(), number));
+        if dry_run {
+            continue;
+        }
+        issue
+            .github_issue_links
+            .push(crate::types::LinkedGithubIssue {
+                number,
+                imported: true,
+                closed: false,
+            });
+    }
+
+    if !dry_run && !attached.is_empty() {
+        config::save_state(&state, project_root)?;
+    }
+    Ok(attached)
+}
+
 pub fn attach_pr(project_root: &Path, issue_id: &str, pr_number: u32) -> anyhow::Result<Issue> {
     let mut state = config::load_state(project_root);
 
@@ -916,6 +999,100 @@ pub fn attach_pr(project_root: &Path, issue_id: &str, pr_number: u32) -> anyhow:
             import_source: None,
         });
     }
+
+    let updated = issue.clone();
+    config::save_state(&state, project_root)?;
+
+    Ok(updated)
+}
+
+/// Link a GitHub issue (not a PR) to a card. The number is validated
+/// against the project's GitHub repo first, so a typo or a PR number fails
+/// here instead of living on the card as a dead link. The closed state is
+/// recorded at attach time; the background worker keeps the marker fresh.
+pub fn attach_github_issue(
+    project_root: &Path,
+    issue_id: &str,
+    number: u32,
+) -> anyhow::Result<Issue> {
+    let (closed, _title) = crate::external::github::fetch_issue(&project_root.join("main"), number)
+        .map_err(anyhow::Error::msg)?;
+    attach_github_issue_link(
+        project_root,
+        issue_id,
+        crate::types::LinkedGithubIssue {
+            number,
+            imported: false,
+            closed,
+        },
+    )
+}
+
+/// Attach without the gh lookup, for callers that already know the closed
+/// state (tests, the state worker's own bookkeeping).
+pub fn attach_github_issue_link(
+    project_root: &Path,
+    issue_id: &str,
+    link: crate::types::LinkedGithubIssue,
+) -> anyhow::Result<Issue> {
+    let mut state = config::load_state(project_root);
+
+    let idx = find_issue_index(&state.issues, issue_id)
+        .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
+
+    let issue = &mut state.issues[idx];
+
+    if !issue.has_gh_issue(link.number) {
+        issue.github_issue_links.push(link);
+    } else {
+        // Re-attaching refreshes the marker instead of erroring.
+        if let Some(existing) = issue
+            .github_issue_links
+            .iter_mut()
+            .find(|l| l.number == link.number)
+        {
+            existing.closed = link.closed;
+        }
+    }
+
+    let updated = issue.clone();
+    config::save_state(&state, project_root)?;
+
+    Ok(updated)
+}
+
+pub fn detach_github_issue(
+    project_root: &Path,
+    issue_id: &str,
+    number: u32,
+) -> anyhow::Result<Issue> {
+    let mut state = config::load_state(project_root);
+
+    let idx = find_issue_index(&state.issues, issue_id)
+        .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
+
+    let issue = &mut state.issues[idx];
+
+    let before = issue.github_issue_links.len();
+    issue.github_issue_links.retain(|l| l.number != number);
+    if issue.github_issue_links.len() == before {
+        anyhow::bail!("Issue '{}' has no GitHub issue #{}", issue.id, number);
+    }
+
+    let updated = issue.clone();
+    config::save_state(&state, project_root)?;
+
+    Ok(updated)
+}
+
+pub fn clear_github_issues(project_root: &Path, issue_id: &str) -> anyhow::Result<Issue> {
+    let mut state = config::load_state(project_root);
+
+    let idx = find_issue_index(&state.issues, issue_id)
+        .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
+
+    let issue = &mut state.issues[idx];
+    issue.github_issue_links.clear();
 
     let updated = issue.clone();
     config::save_state(&state, project_root)?;
@@ -1191,6 +1368,14 @@ mod tests {
         .unwrap();
         fs::write(bork_dir.join("state.json"), r#"{"issues":[]}"#).unwrap();
         dir
+    }
+
+    /// Rename a card directly in state, for tests that need a title.
+    fn rename_issue(project_root: &Path, issue_id: &str, title: &str) {
+        let mut state = config::load_state(project_root);
+        let issue = state.issues.iter_mut().find(|i| i.id == issue_id).unwrap();
+        issue.title = title.to_string();
+        config::save_state(&state, project_root).unwrap();
     }
 
     fn config_with_mode(agent_mode: Option<AgentMode>) -> config::AppConfig {
@@ -2715,6 +2900,171 @@ mod tests {
         assert_eq!(card["title"], "Palette card");
         assert!(card["column"].is_string());
         assert_eq!(card["github_pr_links"][0]["number"], 42);
+    }
+
+    #[test]
+    fn normalized_title_ignores_case_and_punctuation() {
+        assert_eq!(
+            normalized_title("Stable Random seed across launches (Flow + Crate)"),
+            normalized_title("stable random seed across launches flow + crate")
+        );
+        assert_eq!(normalized_title("  Multiple   spaces  "), "multiple spaces");
+    }
+
+    #[test]
+    fn attach_gh_from_titles_matches_and_marks_imported() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1", "test-2", "test-3"]);
+        let mut by_title = std::collections::HashMap::new();
+        by_title.insert(
+            normalized_title("Synced lyrics (OpenSubsonic getLyricsBySongId)"),
+            74,
+        );
+        by_title.insert(normalized_title("CarPlay support"), 80);
+        rename_issue(
+            root,
+            "test-1",
+            "Synced lyrics (OpenSubsonic getLyricsBySongId)",
+        );
+        rename_issue(root, "test-2", "CarPlay Support!!");
+        rename_issue(root, "test-3", "No matching issue");
+
+        let attached = attach_github_issues_from_title_map(root, by_title.clone(), false).unwrap();
+
+        assert_eq!(
+            attached,
+            vec![("test-1".to_string(), 74), ("test-2".to_string(), 80)]
+        );
+        let state = config::load_state(root);
+        let one = state.issues.iter().find(|i| i.id == "test-1").unwrap();
+        assert_eq!(one.gh_issue_numbers(), vec![74]);
+        assert!(one.github_issue_links[0].imported);
+        assert!(!one.github_issue_links[0].closed);
+        let three = state.issues.iter().find(|i| i.id == "test-3").unwrap();
+        assert!(three.github_issue_links.is_empty());
+
+        // Already-linked cards are skipped on a second pass.
+        let again = attach_github_issues_from_title_map(root, by_title.clone(), true).unwrap();
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn attach_gh_from_titles_dry_run_writes_nothing() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1"]);
+        rename_issue(root, "test-1", "CarPlay support");
+        let mut by_title = std::collections::HashMap::new();
+        by_title.insert(normalized_title("CarPlay support"), 80);
+
+        let attached = attach_github_issues_from_title_map(root, by_title.clone(), true).unwrap();
+        assert_eq!(attached, vec![("test-1".to_string(), 80)]);
+        let state = config::load_state(root);
+        assert!(state.issues[0].github_issue_links.is_empty());
+    }
+
+    #[test]
+    fn attach_gh_issue_deduplicates_and_refreshes_marker() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1"]);
+
+        let first = attach_github_issue_link(
+            root,
+            "test-1",
+            crate::types::LinkedGithubIssue {
+                number: 74,
+                imported: false,
+                closed: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(first.gh_issue_numbers(), vec![74]);
+
+        let second = attach_github_issue_link(
+            root,
+            "test-1",
+            crate::types::LinkedGithubIssue {
+                number: 74,
+                imported: false,
+                closed: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(second.github_issue_links.len(), 1);
+        assert!(second.github_issue_links[0].closed);
+    }
+
+    #[test]
+    fn detach_gh_issue_removes_matching_link() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1"]);
+        attach_github_issue_link(
+            root,
+            "test-1",
+            crate::types::LinkedGithubIssue {
+                number: 41,
+                imported: false,
+                closed: false,
+            },
+        )
+        .unwrap();
+        attach_github_issue_link(
+            root,
+            "test-1",
+            crate::types::LinkedGithubIssue {
+                number: 42,
+                imported: false,
+                closed: false,
+            },
+        )
+        .unwrap();
+
+        let updated = detach_github_issue(root, "test-1", 41).unwrap();
+
+        assert_eq!(updated.gh_issue_numbers(), vec![42]);
+    }
+
+    #[test]
+    fn detach_gh_issue_errors_when_not_linked() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1"]);
+
+        assert!(detach_github_issue(root, "test-1", 42).is_err());
+    }
+
+    #[test]
+    fn clear_gh_issues_removes_all_links() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1"]);
+        attach_github_issue_link(
+            root,
+            "test-1",
+            crate::types::LinkedGithubIssue {
+                number: 41,
+                imported: false,
+                closed: false,
+            },
+        )
+        .unwrap();
+        attach_github_issue_link(
+            root,
+            "test-1",
+            crate::types::LinkedGithubIssue {
+                number: 42,
+                imported: false,
+                closed: true,
+            },
+        )
+        .unwrap();
+
+        let updated = clear_github_issues(root, "test-1").unwrap();
+
+        assert!(updated.github_issue_links.is_empty());
     }
 
     #[test]
