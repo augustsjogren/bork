@@ -473,6 +473,29 @@ pub struct LinkedGithubPr {
     pub import_source: Option<PrImportSource>,
 }
 
+/// A GitHub issue as listed in the import picker: number, title, and a
+/// truncated body for future prompt use. PRs never appear here — the
+/// GraphQL `issues` connection only holds real issues.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GithubIssueSummary {
+    pub number: u32,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+/// A GitHub issue (not a PR) tied to a bork card. Attached with
+/// `--gh <number>` or `bork integration attach-gh`. The closed state is a
+/// marker only: the card never moves columns on its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkedGithubIssue {
+    pub number: u32,
+    #[serde(default)]
+    pub imported: bool,
+    #[serde(default)]
+    pub closed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StackReviewImport {
     pub stack_number: u32,
@@ -616,6 +639,8 @@ pub struct Issue {
     pub linear_projects: Vec<LinkedLinearProject>,
     #[serde(default)]
     pub github_pr_links: Vec<LinkedGithubPr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub github_issue_links: Vec<LinkedGithubIssue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_stack: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -720,6 +745,7 @@ impl Issue {
             linear_links: Vec::new(),
             linear_projects: Vec::new(),
             github_pr_links: Vec::new(),
+            github_issue_links: Vec::new(),
             github_stack: None,
             pr_import_baseline: None,
             stack_review_import: None,
@@ -1057,6 +1083,17 @@ impl Issue {
 
     pub fn pr_numbers(&self) -> Vec<u32> {
         self.github_pr_links.iter().map(|l| l.number).collect()
+    }
+
+    /// GitHub issue (not PR) numbers linked to this card, ascending.
+    pub fn gh_issue_numbers(&self) -> Vec<u32> {
+        let mut numbers: Vec<u32> = self.github_issue_links.iter().map(|l| l.number).collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
+    pub fn has_gh_issue(&self, number: u32) -> bool {
+        self.github_issue_links.iter().any(|l| l.number == number)
     }
 
     pub fn linear_identifiers(&self) -> Vec<&str> {

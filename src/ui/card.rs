@@ -463,6 +463,22 @@ fn format_bottom_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
             room,
         );
     }
+    if !issue.github_issue_links.is_empty() {
+        let numbers = issue.gh_issue_numbers();
+        let text = numbers
+            .iter()
+            .map(|n| format!("#{}", n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Marker only: a fully closed set dims, it never moves the card.
+        let all_closed = issue.github_issue_links.iter().all(|l| l.closed);
+        let style = if all_closed {
+            styles::dim_style()
+        } else {
+            linear_style
+        };
+        push_chip(&mut left, format!("GH {text}"), style, MIN_CHIP_WIDTH, room);
+    }
     if let Some(title) = mission_title(ctx) {
         let style = styles::orchestrator_badge_style();
         push_chip(

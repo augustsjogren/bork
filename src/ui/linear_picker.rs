@@ -38,6 +38,7 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
         (LinearPickerContext::Attach, ImportSource::Linear) => " Attach Linear Issues ",
         (LinearPickerContext::Attach, ImportSource::LinearProject) => " Attach Linear Projects ",
         (_, ImportSource::GitHub) => " Import GitHub PR ",
+        (_, ImportSource::GitHubIssue) => " Import GitHub Issues ",
         (_, ImportSource::LinearProject) => " Import Linear Project ",
         (_, ImportSource::Linear) => " Import Linear Issue ",
     };
@@ -132,9 +133,18 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
             field_width,
             visible_count,
         ),
+        ImportSource::GitHubIssue => render_github_issue_list(
+            frame,
+            app,
+            picker,
+            list_start_y,
+            inner,
+            field_width,
+            visible_count,
+        ),
     }
 
-    if app.picker_tab == ImportSource::GitHub {
+    if app.picker_tab == ImportSource::GitHub || app.picker_tab == ImportSource::GitHubIssue {
         let hint = if app.active_project().live.gh_missing {
             ""
         } else if let Some((
@@ -155,8 +165,10 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
     }
     let footer_y = inner.y + inner.height - 1;
     let footer_area = Rect::new(inner.x + 1, footer_y, inner.width - 2, 1);
-    let loading =
-        app.picker_tab == ImportSource::GitHub && app.active_project().live.github_fetching();
+    let loading = matches!(
+        app.picker_tab,
+        ImportSource::GitHub | ImportSource::GitHubIssue
+    ) && app.active_project().live.github_fetching();
     let mut content_area = footer_area;
     if loading {
         content_area.width = content_area
@@ -168,6 +180,7 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
         ImportSource::Linear => app.filtered_linear_issues().len(),
         ImportSource::LinearProject => app.filtered_linear_projects().len(),
         ImportSource::GitHub => app.filtered_github_prs().len(),
+        ImportSource::GitHubIssue => app.filtered_github_issues().len(),
     };
 
     let footer = picker_footer(
@@ -641,6 +654,88 @@ fn render_github_list(
 
             frame.render_widget(Paragraph::new(line), row_area);
         }
+    }
+}
+
+fn render_github_issue_list(
+    frame: &mut Frame,
+    app: &App,
+    picker: &crate::app::LinearPickerState,
+    list_start_y: u16,
+    inner: Rect,
+    field_width: usize,
+    visible_count: usize,
+) {
+    let filtered = app.filtered_github_issues();
+    let count = filtered.len();
+
+    let linked_numbers: HashSet<u32> = app
+        .active_project()
+        .issues
+        .iter()
+        .flat_map(|i| i.gh_issue_numbers())
+        .collect();
+
+    let scroll = scroll_offset(picker.selected, visible_count);
+
+    if count == 0 {
+        let msg = if app.active_project().live.gh_issue_list.is_empty() {
+            "No open issues loaded"
+        } else {
+            "No matching issues"
+        };
+        render_empty_message(frame, msg, inner, list_start_y);
+        return;
+    }
+
+    for i in 0..visible_count {
+        let idx = scroll + i;
+        if idx >= count {
+            break;
+        }
+
+        let gh_issue = filtered[idx];
+        let is_selected = idx == picker.selected;
+        let is_linked = linked_numbers.contains(&gh_issue.number);
+        let y = list_start_y + i as u16;
+        let row_area = Rect::new(inner.x + 1, y, inner.width - 2, 1);
+
+        let pointer = if is_selected { "\u{25b8} " } else { "  " };
+        let pointer_style = if is_selected {
+            Style::default()
+                .fg(styles::ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+
+        let number_str = format!("#{}", gh_issue.number);
+        let status_str = if is_linked { "\u{2713} " } else { "  " };
+        let status_suffix = if is_linked {
+            " \u{25cf} on board".to_string()
+        } else {
+            String::new()
+        };
+
+        let overhead = 2 + status_str.len() + number_str.len() + status_suffix.len();
+        let title_budget = field_width.saturating_sub(overhead);
+        let title = styles::truncate(&gh_issue.title, title_budget);
+
+        let title_style = if is_linked {
+            styles::dim_style()
+        } else {
+            Style::default().fg(styles::TEXT)
+        };
+
+        let line = Line::from(vec![
+            Span::styled(pointer, pointer_style),
+            Span::styled(status_str, styles::dim_style()),
+            Span::styled(number_str, styles::dim_style()),
+            Span::raw(" "),
+            Span::styled(title.to_string(), title_style),
+            Span::styled(status_suffix, styles::dim_style()),
+        ]);
+        frame.render_widget(Paragraph::new(line), row_area);
     }
 }
 

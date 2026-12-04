@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::Project;
 use crate::external::github;
-use crate::types::{Column, GithubStack, PrState, PrStatus};
+use crate::types::{Column, GithubIssueSummary, GithubStack, PrState, PrStatus};
 use crate::PrPollResult;
 
 const REVIEW_INTERVAL: u64 = 60;
@@ -114,6 +114,7 @@ pub struct Cache {
     reviews: Stamp,
     authored: Stamp,
     picker_prs: Stamp,
+    picker_issues: Stamp,
     picker_stacks: Stamp,
     done_batch: Stamp,
     retry_after: u64,
@@ -321,6 +322,7 @@ pub enum Request {
     Reviews,
     Authored,
     PickerPrs,
+    PickerIssues,
     PickerStacks,
     Stack(u32),
     Statuses(Vec<u32>),
@@ -331,6 +333,7 @@ pub enum Request {
 pub struct Response {
     pub cancelled: bool,
     prs: Vec<PrStatus>,
+    issues: Vec<GithubIssueSummary>,
     stacks: Option<Vec<GithubStack>>,
     unsupported: bool,
     github_user: Option<String>,
@@ -351,6 +354,9 @@ pub fn fetch(path: &Path, request: &Request) -> Response {
         }),
         Request::Authored => github::fetch_user_prs(path).map(|prs| response.prs = prs),
         Request::PickerPrs => github::fetch_prs(path).map(|prs| response.prs = prs),
+        Request::PickerIssues => {
+            github::fetch_open_issues(path).map(|issues| response.issues = issues)
+        }
         Request::PickerStacks => github::fetch_stacks(path).map(|stacks| {
             response.unsupported = stacks.is_none();
             response.stacks = stacks;
@@ -430,6 +436,12 @@ pub fn poll(
                 cache.picker_prs.finish(now, success);
                 if success {
                     cache.picker_numbers = response.prs.iter().map(|p| p.number).collect();
+                }
+            }
+            Request::PickerIssues => {
+                cache.picker_issues.finish(now, success);
+                if success {
+                    cache.result.gh_issue_list = response.issues.clone();
                 }
             }
             Request::PickerStacks => {
@@ -586,6 +598,9 @@ pub fn poll(
     if targets.picker {
         if cache.picker_prs.due(now, DISCOVERY_INTERVAL, force) {
             run(cache, Request::PickerPrs);
+        }
+        if cache.picker_issues.due(now, DISCOVERY_INTERVAL, force) {
+            run(cache, Request::PickerIssues);
         }
         if cache.picker_stacks.due(now, DISCOVERY_INTERVAL, force) {
             run(cache, Request::PickerStacks);
@@ -1304,13 +1319,21 @@ mod tests {
         };
         assert_eq!(
             cycle(&mut cache, &targets, 1000, false),
-            vec![Request::PickerPrs, Request::PickerStacks]
+            vec![
+                Request::PickerPrs,
+                Request::PickerIssues,
+                Request::PickerStacks
+            ]
         );
         assert!(cycle(&mut cache, &targets, 1010, false).is_empty());
         assert!(cycle(&mut cache, &Targets::default(), 1400, false).is_empty());
         assert_eq!(
             cycle(&mut cache, &targets, 1400, false),
-            vec![Request::PickerPrs, Request::PickerStacks]
+            vec![
+                Request::PickerPrs,
+                Request::PickerIssues,
+                Request::PickerStacks
+            ]
         );
     }
 

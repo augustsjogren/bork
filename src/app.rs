@@ -27,9 +27,9 @@ use crate::mission_notes::MissionNotes;
 use crate::prune::{PruneAction, PruneCandidate};
 use crate::types::{
     cloud_card_status, AgentKind, AgentStatus, AgentStatusInfo, ChecksStatus, CloudAgent,
-    CloudRunInfo, Column, DeletedIssue, GithubStack, Issue, IssueKind, LinkedGithubPr,
-    LinkedLinear, MergeBlocker, PrImportBaseline, PrImportSource, PrState, PrStatus,
-    ReviewDecision, WorktreeStatus,
+    CloudRunInfo, Column, DeletedIssue, GithubIssueSummary, GithubStack, Issue, IssueKind,
+    LinkedGithubPr, LinkedLinear, MergeBlocker, PrImportBaseline, PrImportSource, PrState,
+    PrStatus, ReviewDecision, WorktreeStatus,
 };
 use crate::undo::UndoEntry;
 use crate::worktree::ForceRequired;
@@ -151,6 +151,9 @@ pub struct LiveState {
     /// Stack members whose stack card is blocked by an existing card; imported individually.
     pub review_stack_fallback: HashSet<u32>,
     pub github_user: Option<String>,
+    /// The repo's open GitHub issues, fetched while the picker's Issues tab
+    /// is open. Import-only display data, never persisted.
+    pub gh_issue_list: Vec<GithubIssueSummary>,
     pub tuicr_drafts: crate::external::tuicr::DraftComments,
     /// Main checkout's position behind `origin/<base_branch>`, from the git
     /// poll. `None` until known (or when the remote branch does not exist).
@@ -2101,6 +2104,24 @@ impl Project {
         prs
     }
 
+    /// The picker's GitHub Issues rows: the repo's open issues, filtered by
+    /// the search text, newest first.
+    pub fn filtered_github_issues<'a>(
+        &'a self,
+        picker: &LinearPickerState,
+    ) -> Vec<&'a GithubIssueSummary> {
+        let query = picker.search.to_lowercase();
+        self.live
+            .gh_issue_list
+            .iter()
+            .filter(|issue| {
+                query.is_empty()
+                    || issue.number.to_string().contains(&query)
+                    || issue.title.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
     pub fn next_issue_id(&self) -> String {
         self.next_issue_id_after(0)
     }
@@ -2474,6 +2495,7 @@ pub enum ImportSource {
     Linear,
     LinearProject,
     GitHub,
+    GitHubIssue,
 }
 
 impl ImportSource {
@@ -2482,6 +2504,7 @@ impl ImportSource {
             Self::Linear => "Linear",
             Self::LinearProject => "Projects",
             Self::GitHub => "GitHub",
+            Self::GitHubIssue => "Issues",
         }
     }
 }
@@ -2569,6 +2592,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         linear_links: _,
         linear_projects: _,
         github_pr_links: _,
+        github_issue_links: _,
         github_stack: _,
         pr_import_baseline: _,
         stack_review_import: _,
@@ -2622,6 +2646,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(linear_links);
     merge_field!(linear_projects);
     merge_field!(github_pr_links);
+    merge_field!(github_issue_links);
     merge_field!(github_stack);
     merge_field!(pr_import_baseline);
     merge_field!(stack_review_import);
@@ -3486,6 +3511,12 @@ impl App {
         }
         if project.can_browse_github() {
             tabs.push(ImportSource::GitHub);
+            // Issues import is pick-from-scratch work, so the tab is only in
+            // the import context; attaching a GitHub issue goes through the
+            // CLI (`bork integration attach-gh`).
+            if context == LinearPickerContext::Import {
+                tabs.push(ImportSource::GitHubIssue);
+            }
         }
         tabs
     }
@@ -3514,6 +3545,13 @@ impl App {
             }
         }
         prs
+    }
+
+    pub fn filtered_github_issues(&self) -> Vec<&GithubIssueSummary> {
+        let Some(picker) = &self.linear_picker else {
+            return Vec::new();
+        };
+        self.active_project().filtered_github_issues(picker)
     }
 
     pub fn focus_github_picker_pr(&mut self, number: u32) {

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
 use crate::types::{
-    ChecksStatus, GithubStack, GithubStackPullRequest, MergeBlocker, MergeQueueState, PrState,
-    PrStatus, ReviewDecision, StackPosition,
+    ChecksStatus, GithubIssueSummary, GithubStack, GithubStackPullRequest, MergeBlocker,
+    MergeQueueState, PrState, PrStatus, ReviewDecision, StackPosition,
 };
 
 #[derive(Clone)]
@@ -1215,6 +1215,157 @@ pub fn pr_url(main_worktree: &Path, pr_number: u32) -> Option<String> {
 
 fn format_pr_url(owner: &str, name: &str, pr_number: u32) -> String {
     format!("https://github.com/{}/{}/pull/{}", owner, name, pr_number)
+}
+
+/// The canonical github.com URL for an issue. Uses the cached repo identity,
+/// so this is effectively free after the first call.
+pub fn issue_url(main_worktree: &Path, number: u32) -> Option<String> {
+    let repo = get_repo_identity(main_worktree).ok()?;
+    Some(format!(
+        "https://github.com/{}/{}/issues/{}",
+        repo.owner, repo.name, number
+    ))
+}
+
+/// The fields one GraphQL issue alias reads. Numbers were validated as
+/// issues at attach time, so no PR filtering is needed here.
+fn issue_fields(alias: &str, number: u32) -> String {
+    format!("{alias}: issue(number: {number}) {{ number state }}")
+}
+
+fn parse_graphql_issue_state(value: &serde_json::Value) -> Option<bool> {
+    match value.get("state")?.as_str()? {
+        "CLOSED" | "MERGED" => Some(true),
+        "OPEN" => Some(false),
+        _ => None,
+    }
+}
+
+/// Fetch one issue for attachment: `(is_closed, title)`. REST returns PRs
+/// under the same number namespace as issues, so the `pull_request` key is
+/// how a PR gets rejected. Errors name the problem so `attach-gh` can reject
+/// a bad number before it lands on a card.
+pub fn fetch_issue(main_worktree: &Path, number: u32) -> Result<(bool, String), String> {
+    let repo = get_repo_identity(main_worktree)?;
+    let output = crate::external::gh_command()
+        .args([
+            "api",
+            &format!("repos/{}/{}/issues/{}", repo.owner, repo.name, number),
+        ])
+        .current_dir(main_worktree)
+        .output();
+    let stdout = checked_gh_output(output)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout).map_err(|e| format!("Invalid GitHub response: {e}"))?;
+    if value.get("pull_request").is_some() {
+        return Err(format!("#{number} is a pull request, not an issue"));
+    }
+    let Some(title) = value.get("title").and_then(|t| t.as_str()) else {
+        return Err(format!("Issue #{number} not found"));
+    };
+    let closed = match value["state"].as_str() {
+        Some("closed") => true,
+        Some("open") => false,
+        _ => return Err(format!("Issue #{number} has an unexpected state")),
+    };
+    Ok((closed, title.to_string()))
+}
+
+/// The repo's open issues, newest first, for the import picker. Bodies are
+/// capped so a huge issue body cannot bloat the cache file.
+const GH_ISSUE_BODY_CAP: usize = 2000;
+
+pub fn fetch_open_issues(main_worktree: &Path) -> Result<Vec<GithubIssueSummary>, String> {
+    let repo = get_repo_identity(main_worktree)?;
+    let query = r#"query($owner: String!, $repo: String!) {
+        repository(owner: $owner, name: $repo) {
+            issues(states: [OPEN], first: 50, orderBy: {field: CREATED_AT, direction: DESC}) {
+                nodes { number title body }
+            }
+        }
+    }"#;
+    let output = crate::external::gh_command()
+        .args([
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={query}"),
+            "-f",
+            &format!("owner={}", repo.owner),
+            "-f",
+            &format!("repo={}", repo.name),
+        ])
+        .current_dir(main_worktree)
+        .output();
+    let stdout = checked_gh_output(output)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout).map_err(|e| format!("Invalid GitHub response: {e}"))?;
+    let nodes = &value["data"]["repository"]["issues"]["nodes"];
+    let mut issues = Vec::new();
+    if let Some(items) = nodes.as_array() {
+        for node in items {
+            let Some(number) = node["number"].as_u64() else {
+                continue;
+            };
+            issues.push(GithubIssueSummary {
+                number: number as u32,
+                title: node["title"].as_str().unwrap_or_default().to_string(),
+                body: node["body"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(GH_ISSUE_BODY_CAP)
+                    .collect(),
+            });
+        }
+    }
+    Ok(issues)
+}
+
+/// Batched closed-state lookup for the issues a project has linked. Returns
+/// `number -> closed` for every number that resolved; missing numbers are
+/// simply absent (deleted issues stay as they are on the card).
+pub fn fetch_issue_states(
+    main_worktree: &Path,
+    numbers: &[u32],
+) -> Result<HashMap<u32, bool>, String> {
+    let mut states = HashMap::new();
+    for chunk in numbers.chunks(50) {
+        let repo = get_repo_identity(main_worktree)?;
+        let fields = chunk
+            .iter()
+            .map(|number| issue_fields(&format!("i{number}"), *number))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let query = format!(
+            "query($owner: String!, $repo: String!) {{ repository(owner: $owner, name: $repo) {{ {fields} }} }}"
+        );
+        let output = crate::external::gh_command()
+            .args([
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={query}"),
+                "-f",
+                &format!("owner={}", repo.owner),
+                "-f",
+                &format!("repo={}", repo.name),
+            ])
+            .current_dir(main_worktree)
+            .output();
+        let stdout = checked_gh_output(output)?;
+        let value: serde_json::Value =
+            serde_json::from_str(&stdout).map_err(|e| format!("Invalid GitHub response: {e}"))?;
+        let repository = &value["data"]["repository"];
+        for number in chunk {
+            if let Some(closed) =
+                parse_graphql_issue_state(&repository[format!("i{number}").as_str()])
+            {
+                states.insert(*number, closed);
+            }
+        }
+    }
+    Ok(states)
 }
 
 pub fn index_by_branch(prs: Vec<PrStatus>) -> HashMap<String, PrStatus> {

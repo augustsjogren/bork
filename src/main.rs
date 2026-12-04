@@ -73,7 +73,7 @@ use types::{AgentKind, AgentMode, AgentStatusInfo, Column, IssueKind};
 use external::git::{GitPollResult, GitPoller, GitStatusPool, PollClass};
 use external::linear::LinearPollResult;
 use external::ports::PortPollResult;
-use types::{GithubStack, PrStatus};
+use types::{GithubIssueSummary, GithubStack, PrStatus};
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -94,6 +94,7 @@ struct PrPollResult {
     review_stacks: Option<HashMap<u32, Option<u32>>>,
     changes_requested_prs: Vec<u32>,
     reviewed_prs: Vec<u32>,
+    gh_issue_list: Vec<GithubIssueSummary>,
     github_user: Option<String>,
     loading_more: bool,
     error: Option<String>,
@@ -121,6 +122,9 @@ const PORT_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const LINEAR_POLL_INTERVAL: Duration = Duration::from_secs(45);
 const TUICR_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const PR_POLL_INTERVAL: Duration = Duration::from_secs(60);
+/// Closed-state marker for linked GitHub issues. A cheaper call than the PR
+/// poll and only a display hint, so it can run slower.
+const GH_ISSUE_POLL_INTERVAL: Duration = Duration::from_secs(120);
 /// PR polling for projects that are neither focused nor a swimlane. Only
 /// feeds the sidebar's needs-you dot, so it can run slower.
 const BACKGROUND_PR_POLL_INTERVAL: Duration = Duration::from_secs(180);
@@ -957,6 +961,10 @@ enum IssueCommand {
         /// Issue kind (agentic, todo, orchestrator, mission)
         #[arg(long, value_parser = parse_issue_kind)]
         kind: Option<IssueKind>,
+
+        /// GitHub issue number to link to the new issue
+        #[arg(long)]
+        gh: Option<u32>,
     },
 
     /// Create an issue, create a worktree, and start its agent session
@@ -1007,6 +1015,10 @@ enum IssueCommand {
         /// Linear ticket to link before the agent starts (e.g. VIL-123)
         #[arg(long)]
         linear: Option<String>,
+
+        /// GitHub issue number to link before the agent starts
+        #[arg(long)]
+        gh: Option<u32>,
 
         /// Mission to add the new issue to. Defaults to the spawning issue
         /// when a mission runs this from its agent session.
@@ -1149,6 +1161,14 @@ enum IntegrationCommand {
         dry_run: bool,
     },
 
+    /// Link each GitHub-issue-less card to the repo's open GitHub issue with
+    /// the same title (normalized comparison)
+    AttachGhFromTitles {
+        /// Print what would be linked without changing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Link a GitHub PR to an issue. The issue ID can be left out inside an
     /// agent session, where it defaults to `BORK_ISSUE_ID`.
     #[command(override_usage = "bork integration attach-pr [ISSUE_ID] <PR_NUMBER>")]
@@ -1174,6 +1194,30 @@ enum IntegrationCommand {
 
         /// GitHub PR number
         pr_number: u32,
+    },
+
+    /// Link a GitHub issue (not a PR) to an issue. The issue ID can be left
+    /// out inside an agent session, where it defaults to `BORK_ISSUE_ID`.
+    #[command(override_usage = "bork integration attach-gh [ISSUE_ID] <GH_NUMBER>")]
+    AttachGh {
+        /// Optional issue ID (e.g. bork-1), then the GitHub issue number
+        #[arg(num_args = 1..=2, value_names = ["ISSUE_ID", "GH_NUMBER"], required = true)]
+        args: Vec<String>,
+    },
+
+    /// Unlink a GitHub issue from an issue
+    DetachGh {
+        /// Issue ID (e.g. bork-1)
+        issue_id: String,
+
+        /// GitHub issue number
+        gh_number: u32,
+    },
+
+    /// Remove all GitHub issue links from an issue
+    ClearGh {
+        /// Issue ID (e.g. bork-1)
+        issue_id: String,
     },
 
     /// Link a Linear project to an orchestrator or mission issue
@@ -1889,6 +1933,7 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             model,
             prompt,
             kind,
+            gh,
         } => {
             let issue = ops::create_issue(
                 &project_root,
@@ -1902,6 +1947,10 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     kind,
                 },
             )?;
+            let issue = match gh {
+                Some(number) => ops::attach_github_issue(&project_root, &issue.id, number)?,
+                None => issue,
+            };
             println!("Created {}: \"{}\"", issue.id, issue.title);
             Ok(())
         }
@@ -1917,6 +1966,7 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             project,
             link,
             linear,
+            gh,
             mission,
         } => {
             let project_root = resolve_start_project_root(project.as_deref())?;
@@ -1933,6 +1983,7 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     base_branch: base,
                     link,
                     linear,
+                    gh,
                     mission,
                 },
             )?;
@@ -2126,6 +2177,8 @@ struct StartIssueOptions {
     link: Option<String>,
     /// Linear ticket identifier to link before launch.
     linear: Option<String>,
+    /// GitHub issue number to link before launch.
+    gh: Option<u32>,
     /// Mission to add the new issue to. Falls back to `BORK_ISSUE_ID` when
     /// that issue is a mission.
     mission: Option<String>,
@@ -2199,6 +2252,11 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
     // Linked before launch so the ticket lands in the agent's prompt.
     if let Some(identifier) = opts.linear.as_deref() {
         issue = ops::attach_linear(project_root, &issue.id, linear_link(identifier))?;
+    }
+    // Same timing as Linear: linked before launch so the issue lands in the
+    // agent's prompt.
+    if let Some(number) = opts.gh {
+        issue = ops::attach_github_issue(project_root, &issue.id, number)?;
     }
 
     let worktree_dir = if opts.no_worktree {
@@ -2362,6 +2420,15 @@ fn run_integration_command(command: IntegrationCommand) -> anyhow::Result<()> {
             println!("{verb} {} issue(s)", attached.len());
             Ok(())
         }
+        IntegrationCommand::AttachGhFromTitles { dry_run } => {
+            let attached = ops::attach_github_issues_from_titles(&project_root, dry_run)?;
+            let verb = if dry_run { "Would link" } else { "Linked" };
+            for (issue_id, number) in &attached {
+                println!("{verb} {issue_id} to GitHub issue #{number}");
+            }
+            println!("{verb} {} card(s)", attached.len());
+            Ok(())
+        }
         IntegrationCommand::AttachLinearProject { issue_id, project } => {
             let found = external::linear::fetch_project(&project)?;
             let issue = ops::attach_linear_project(&project_root, &issue_id, found.to_link(false))?;
@@ -2380,6 +2447,12 @@ fn run_integration_command(command: IntegrationCommand) -> anyhow::Result<()> {
             let (issue_id, pr_number) = resolve_attach_pr_args(&args, session_issue_id())?;
             let issue = ops::attach_pr(&project_root, &issue_id, pr_number)?;
             println!("Linked {} to PR #{}", issue.id, pr_number);
+            Ok(())
+        }
+        IntegrationCommand::AttachGh { args } => {
+            let (issue_id, gh_number) = resolve_attach_pr_args(&args, session_issue_id())?;
+            let issue = ops::attach_github_issue(&project_root, &issue_id, gh_number)?;
+            println!("Linked {} to GitHub issue #{}", issue.id, gh_number);
             Ok(())
         }
         IntegrationCommand::DetachLinear {
@@ -2410,6 +2483,19 @@ fn run_integration_command(command: IntegrationCommand) -> anyhow::Result<()> {
         IntegrationCommand::ClearPr { issue_id } => {
             let issue = ops::clear_pr(&project_root, &issue_id)?;
             println!("Removed all PR links from {}", issue.id);
+            Ok(())
+        }
+        IntegrationCommand::DetachGh {
+            issue_id,
+            gh_number,
+        } => {
+            let issue = ops::detach_github_issue(&project_root, &issue_id, gh_number)?;
+            println!("Unlinked GitHub issue #{} from {}", gh_number, issue.id);
+            Ok(())
+        }
+        IntegrationCommand::ClearGh { issue_id } => {
+            let issue = ops::clear_github_issues(&project_root, &issue_id)?;
+            println!("Removed all GitHub issue links from {}", issue.id);
             Ok(())
         }
         IntegrationCommand::Link { issue_a, issue_b } => {
@@ -2454,6 +2540,9 @@ struct ProjectWorkers {
     pr_rx: mpsc::Receiver<PrPollResult>,
     pr_wake_tx: mpsc::Sender<github_poll::Wake>,
     linked_prs: Arc<Mutex<github_poll::Targets>>,
+    gh_issue_rx: mpsc::Receiver<Vec<(u32, bool)>>,
+    gh_issue_wake_tx: mpsc::Sender<()>,
+    gh_issue_numbers: Arc<Mutex<Vec<u32>>>,
 }
 
 fn spawn_shared_workers() -> SharedWorkers {
@@ -2594,11 +2683,20 @@ fn spawn_project_workers(
     let main_worktree = project_root.join("main");
     let linked_prs = Arc::new(Mutex::new(github_poll::Targets::for_project(project)));
     let pr_rx = spawn_pr_poll_worker(
-        main_worktree,
+        main_worktree.clone(),
         linked_prs.clone(),
         suspended.clone(),
         pr_wake_rx,
         PR_POLL_INTERVAL,
+    );
+
+    let gh_issue_numbers = Arc::new(Mutex::new(gh_issue_numbers_for(project)));
+    let (gh_issue_wake_tx, gh_issue_wake_rx) = mpsc::channel::<()>();
+    let gh_issue_rx = spawn_github_issue_worker(
+        main_worktree,
+        gh_issue_numbers.clone(),
+        suspended.clone(),
+        gh_issue_wake_rx,
     );
 
     ProjectWorkers {
@@ -2610,7 +2708,89 @@ fn spawn_project_workers(
         pr_rx,
         pr_wake_tx,
         linked_prs,
+        gh_issue_rx,
+        gh_issue_wake_tx,
+        gh_issue_numbers,
     }
+}
+
+/// All GitHub issue numbers linked to any card in `project`, ascending and
+/// deduplicated. Empty when none are linked, which skips the poll entirely.
+fn gh_issue_numbers_for(project: &app::Project) -> Vec<u32> {
+    let mut numbers: Vec<u32> = project
+        .issues
+        .iter()
+        .flat_map(|issue| issue.gh_issue_numbers())
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
+/// Polls the closed state of the GitHub issues linked to one project's
+/// cards. Marker-only: results dim the chip, they never move columns.
+/// Stays idle (an empty result per tick) while nothing is linked.
+fn spawn_github_issue_worker(
+    main_worktree: PathBuf,
+    numbers: Arc<Mutex<Vec<u32>>>,
+    suspended: Arc<AtomicBool>,
+    wake_rx: mpsc::Receiver<()>,
+) -> mpsc::Receiver<Vec<(u32, bool)>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || loop {
+        wait_while_suspended(&suspended);
+        let wanted = numbers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let result = if wanted.is_empty() {
+            Vec::new()
+        } else {
+            external::github::fetch_issue_states(&main_worktree, &wanted)
+                .unwrap_or_default()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        if tx.send(result).is_err() {
+            break;
+        }
+        if !sleep_with_wake(&wake_rx, GH_ISSUE_POLL_INTERVAL) {
+            break;
+        }
+    });
+    rx
+}
+
+/// Apply one closed-state poll to the project's linked GitHub issues.
+/// Marker-only: flips `closed` on the links and persists the card, it never
+/// touches columns. Returns whether anything changed.
+fn apply_github_issue_states(project: &mut app::Project, states: Vec<(u32, bool)>) -> bool {
+    if apply_gh_issue_states(&mut project.issues, states) {
+        project.mark_dirty();
+        true
+    } else {
+        false
+    }
+}
+
+/// Pure link update behind [`apply_github_issue_states`], testable without a
+/// `Project`. Unknown numbers are ignored (deleted issues stay as they are).
+fn apply_gh_issue_states(issues: &mut [types::Issue], states: Vec<(u32, bool)>) -> bool {
+    if states.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for issue in issues.iter_mut() {
+        for link in &mut issue.github_issue_links {
+            if let Some((_, closed)) = states.iter().find(|(number, _)| *number == link.number) {
+                if link.closed != *closed {
+                    link.closed = *closed;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2653,7 +2833,8 @@ fn apply_pr_result(project: &mut app::Project, pr_result: PrPollResult) -> PrApp
         || live.review_requested_prs != pr_result.review_requested_prs
         || live.review_stacks != pr_result.review_stacks
         || live.changes_requested_prs != pr_result.changes_requested_prs
-        || live.reviewed_prs != pr_result.reviewed_prs;
+        || live.reviewed_prs != pr_result.reviewed_prs
+        || live.gh_issue_list != pr_result.gh_issue_list;
     let mut user_changed = false;
     if pr_result.github_user.is_some() && live.github_user != pr_result.github_user {
         live.github_user = pr_result.github_user;
@@ -2684,6 +2865,7 @@ fn apply_pr_result(project: &mut app::Project, pr_result: PrPollResult) -> PrApp
     live.review_stacks = pr_result.review_stacks;
     live.changes_requested_prs = pr_result.changes_requested_prs;
     live.reviewed_prs = pr_result.reviewed_prs;
+    live.gh_issue_list = pr_result.gh_issue_list;
     live.pr_poll_done = true;
     PrApplied::DataChanged
 }
@@ -2729,6 +2911,27 @@ fn drain_project_workers(
         let _ = workers.pr_wake_tx.send(github_poll::Wake::TargetsChanged);
     }
     drop(linked_prs);
+
+    // Linked GitHub issues: keep the worker's number list current so an
+    // attach shows its closed state on the next poll.
+    let gh_wanted = gh_issue_numbers_for(project);
+    {
+        let mut numbers = workers
+            .gh_issue_numbers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if *numbers != gh_wanted {
+            *numbers = gh_wanted;
+            let _ = workers.gh_issue_wake_tx.send(());
+        }
+    }
+
+    // --- GitHub issue closed-state markers ---
+    while let Ok(states) = workers.gh_issue_rx.try_recv() {
+        if apply_github_issue_states(project, states) {
+            needs_redraw = true;
+        }
+    }
 
     // --- Auto-kill Done sessions past TTL ---
     // Runs for every worker-owning project (focused + swimlanes). Attempts are
@@ -3539,8 +3742,11 @@ fn run_tui() -> anyhow::Result<()> {
             .unwrap_or_default()
             .as_secs();
         let picker_project = (app.input_mode == InputMode::LinearPicker
-            && app.picker_tab == app::ImportSource::GitHub)
-            .then(|| app.active_project_id());
+            && matches!(
+                app.picker_tab,
+                app::ImportSource::GitHub | app::ImportSource::GitHubIssue
+            ))
+        .then(|| app.active_project_id());
         let picker = picker_project.as_ref() == Some(&app.focused_project);
         let mut protected_imports = app.launches_in_flight.clone();
         if let Some(id) = app
@@ -4072,6 +4278,55 @@ mod tests {
     }
 
     use super::*;
+
+    fn test_issue_with_gh_links(numbers: &[(u32, bool)]) -> types::Issue {
+        let mut issue = types::Issue::new("test-1", "t", Column::Todo, AgentKind::OpenCode);
+        for (number, closed) in numbers {
+            issue.github_issue_links.push(types::LinkedGithubIssue {
+                number: *number,
+                imported: false,
+                closed: *closed,
+            });
+        }
+        issue
+    }
+
+    #[test]
+    fn gh_issue_states_flip_the_marker_only() {
+        let mut issues = vec![test_issue_with_gh_links(&[(73, false), (74, false)])];
+
+        assert!(apply_gh_issue_states(
+            &mut issues,
+            vec![(73, false), (74, true), (99, true)]
+        ));
+        assert!(!issues[0].github_issue_links[0].closed);
+        assert!(issues[0].github_issue_links[1].closed);
+
+        // No-op poll is not a change.
+        assert!(!apply_gh_issue_states(
+            &mut issues,
+            vec![(73, false), (74, true)]
+        ));
+    }
+
+    #[test]
+    fn gh_issue_numbers_for_collapses_linked_numbers() {
+        let mut project_issues = vec![
+            test_issue_with_gh_links(&[(74, false)]),
+            test_issue_with_gh_links(&[(73, false), (74, true)]),
+        ];
+        let numbers = {
+            let mut nums: Vec<u32> = project_issues
+                .iter()
+                .flat_map(|issue| issue.gh_issue_numbers())
+                .collect();
+            nums.sort_unstable();
+            nums.dedup();
+            nums
+        };
+        assert_eq!(numbers, vec![73, 74]);
+        let _ = &mut project_issues;
+    }
 
     #[test]
     fn project_flag_resolves_by_name_or_label() {
