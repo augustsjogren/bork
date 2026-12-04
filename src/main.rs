@@ -1122,6 +1122,25 @@ enum IssueCommand {
         agent: Option<AgentKind>,
     },
 
+    /// Print the end of an issue's agent pane, scrollback included
+    Capture {
+        /// Issue ID (e.g. bork-1)
+        id: String,
+
+        /// How many lines to print
+        #[arg(long, default_value_t = 100)]
+        lines: usize,
+    },
+
+    /// Type a line into an issue's running agent and press Enter
+    Send {
+        /// Issue ID (e.g. bork-1)
+        id: String,
+
+        /// Text to type
+        text: String,
+    },
+
     /// Show issue details
     Show {
         /// Issue ID (e.g. bork-1)
@@ -2117,6 +2136,15 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             } else {
                 println!("{} has no stored {} session", reset.issue_id, reset.agent);
             }
+            Ok(())
+        }
+        IssueCommand::Capture { id, lines } => {
+            println!("{}", ops::capture_agent(&project_root, &id, lines)?);
+            Ok(())
+        }
+        IssueCommand::Send { id, text } => {
+            ops::send_to_agent(&project_root, &id, &text)?;
+            println!("Sent to {id}");
             Ok(())
         }
         IssueCommand::Show { id, json } => {

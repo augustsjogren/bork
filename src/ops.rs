@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::agent_config;
 use crate::config;
-use crate::external::agent;
+use crate::external::{agent, mux};
 use crate::types::{
     AgentKind, AgentMode, Column, DeletedIssue, Issue, IssueDraft, IssueKind, CLOUD_KIND_LOCKED,
 };
@@ -505,6 +505,33 @@ pub struct SessionReset {
 /// Forget the stored session for `agent` (default: the issue's agent) so the
 /// next launch starts fresh. Kills the live session when it runs that agent,
 /// since re-attaching it would keep the old conversation going.
+/// The last `lines` lines of an issue's agent pane, scrollback included.
+/// Works on either multiplexer, so agents can follow each other without
+/// calling tmux or rex themselves.
+pub fn capture_agent(project_root: &Path, issue_id: &str, lines: usize) -> anyhow::Result<String> {
+    let session = running_session(project_root, issue_id)?;
+    Ok(mux::capture_pane_history(&mux::agent_pane(&session), lines))
+}
+
+/// Type `text` into an issue's running agent and press Enter.
+pub fn send_to_agent(project_root: &Path, issue_id: &str, text: &str) -> anyhow::Result<()> {
+    let session = running_session(project_root, issue_id)?;
+    type_into_agent(project_root, &session, text)
+}
+
+/// The issue's session name, if that session is running.
+fn running_session(project_root: &Path, issue_id: &str) -> anyhow::Result<String> {
+    let state = config::load_state(project_root);
+    let idx = find_issue_index(&state.issues, issue_id)
+        .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
+    let config = config::load_config_from(project_root);
+    let session = state.issues[idx].session_name(&config.project_name);
+    if !mux::session_exists(&session) {
+        anyhow::bail!("{} has no running session", state.issues[idx].id);
+    }
+    Ok(session)
+}
+
 pub fn reset_session(
     project_root: &Path,
     issue_id: &str,
@@ -2101,6 +2128,28 @@ mod tests {
                 .map(String::as_str),
             Some("ses_dead")
         );
+    }
+
+    #[test]
+    fn capture_and_send_need_a_running_session() {
+        let dir = setup_project();
+        let root = dir.path();
+        create_issue(
+            root,
+            CreateOptions {
+                title: "Idle card".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = config::load_state(root).issues[0].id.clone();
+
+        let capture = capture_agent(root, &id, 10).unwrap_err().to_string();
+        assert!(capture.contains("has no running session"), "{capture}");
+        let send = send_to_agent(root, &id, "hi").unwrap_err().to_string();
+        assert!(send.contains("has no running session"), "{send}");
+        let missing = capture_agent(root, "nope-1", 10).unwrap_err().to_string();
+        assert!(missing.contains("not found"), "{missing}");
     }
 
     #[test]
