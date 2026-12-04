@@ -46,17 +46,23 @@ fn a_card_whose_pr_is_green_gets_no_prompt() {
 }
 
 #[test]
-fn a_blocked_card_without_a_session_is_asked_to_start_first() {
+fn a_blocked_card_without_a_session_is_started_to_receive_the_prompt() {
     let mut app = app_with_pr_cards(&[("bork-1", ChecksStatus::Failure)]);
+    let ctx = app.action_context();
 
-    act(&mut app, Action::FixPrBlockers);
+    let post = handle_action(&mut app, Action::FixPrBlockers, &ctx, &test_channels());
 
+    assert!(matches!(
+        post,
+        PostAction::Launch {
+            open_popup: false,
+            ..
+        }
+    ));
+    assert!(app.launches_in_flight.contains("bork-1"));
     assert_eq!(
         message(&app),
-        Some((
-            "bork-1 has no session; start it first",
-            MessageKind::Warning
-        ))
+        Some(("Starting bork-1 to send its PR blockers", MessageKind::Info))
     );
 }
 
@@ -73,7 +79,7 @@ fn every_marked_card_is_checked_on_its_own() {
     assert_eq!(
         message(&app),
         Some((
-            "bork-1 has no session; start it first; bork-2 has nothing blocking",
+            "Starting bork-1 to send its PR blockers; bork-2 has nothing blocking",
             MessageKind::Warning
         ))
     );
