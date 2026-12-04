@@ -689,6 +689,57 @@ pub fn open_session(session: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// An `OSC 7501` program-status report marking record `id` blocked, which
+/// Rex shows on the board's tab and session. Writing it to the board's own
+/// terminal is enough; Rex drops blocked records when bork exits.
+pub fn blocked_status(id: &str, title: &str, message: &str) -> String {
+    format!(
+        "\x1b]7501;state=blocked:app=bork:id={}:title={}:msg={}\x1b\\",
+        status_id(id),
+        base64(title),
+        base64(message)
+    )
+}
+
+/// An `OSC 7501` report removing record `id`.
+pub fn clear_status(id: &str) -> String {
+    format!("\x1b]7501;state=clear:id={}\x1b\\", status_id(id))
+}
+
+/// Record ids allow only `[A-Za-z0-9_.,+/=-]`.
+fn status_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "_.,+/=-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Standard base64 with padding, which `OSC 7501` uses for text.
+fn base64(text: &str) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, byte)| n | u32::from(*byte) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// An agent session's place in the Rex sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarEntry {
@@ -966,6 +1017,27 @@ mod tests {
             [("agent-1", None), ("agent-2", None)]
         );
         assert!(plan_moves(&["agent-1"], "board", &["agent-1"]).is_empty());
+    }
+
+    #[test]
+    fn base64_matches_the_standard_alphabet_and_padding() {
+        assert_eq!(base64(""), "");
+        assert_eq!(base64("f"), "Zg==");
+        assert_eq!(base64("fo"), "Zm8=");
+        assert_eq!(base64("foo"), "Zm9v");
+        assert_eq!(base64("Agent is waiting ✓"), "QWdlbnQgaXMgd2FpdGluZyDinJM=");
+    }
+
+    #[test]
+    fn status_reports_follow_osc_7501() {
+        assert_eq!(
+            blocked_status("proj/x 1", "f", "fo"),
+            "\x1b]7501;state=blocked:app=bork:id=proj/x_1:title=Zg==:msg=Zm8=\x1b\\"
+        );
+        assert_eq!(
+            clear_status("proj/x-1"),
+            "\x1b]7501;state=clear:id=proj/x-1\x1b\\"
+        );
     }
 
     #[test]

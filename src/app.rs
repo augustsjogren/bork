@@ -1421,7 +1421,7 @@ impl Project {
 
     /// Like `unresolved_comments`, but leaves out threads where you spoke
     /// last (`PrStatus::threads_awaiting_you`).
-    fn comments_awaiting_you(&self, issue: &Issue) -> u32 {
+    pub(crate) fn comments_awaiting_you(&self, issue: &Issue) -> u32 {
         self.comment_count(issue, PrStatus::threads_awaiting_you)
     }
 

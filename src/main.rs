@@ -47,7 +47,7 @@ use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crossterm::{
@@ -3380,6 +3380,9 @@ fn run_tui() -> anyhow::Result<()> {
     // one now. Rex backend only.
     let mut applied_sidebar: Vec<external::mux::SidebarEntry> = Vec::new();
     let arranging_sidebar = Arc::new(AtomicBool::new(false));
+    // Needs-you records reported to Rex, by record id: (title, message).
+    let mut reported_status: HashMap<String, (String, String)> = HashMap::new();
+    let mut status_checked_at = Instant::now();
 
     // --- Main event loop ---
     loop {
@@ -3772,6 +3775,11 @@ fn run_tui() -> anyhow::Result<()> {
 
         if external::mux::backend() == external::mux::Backend::Rex {
             arrange_rex_sidebar(&app, &mut applied_sidebar, &arranging_sidebar);
+            // Needs-you looks at every card, so once a second is plenty.
+            if status_checked_at.elapsed() >= Duration::from_secs(1) {
+                status_checked_at = Instant::now();
+                report_rex_status(terminal.backend_mut(), &app, &mut reported_status);
+            }
         }
 
         // --- Shared: port data (distributed to all projects) ---
@@ -4243,6 +4251,92 @@ fn sidebar_entries(app: &App) -> Vec<external::mux::SidebarEntry> {
     entries
 }
 
+/// Report every card that needs you to Rex as a blocked `OSC 7501` record
+/// on the board's terminal, so Rex marks the board's tab and session and
+/// can notify. Writes only what changed since the last report.
+fn report_rex_status(
+    out: &mut impl io::Write,
+    app: &App,
+    reported: &mut HashMap<String, (String, String)>,
+) {
+    let wanted = needs_you_records(app);
+    if wanted == *reported {
+        return;
+    }
+    let sequences = status_changes(reported, &wanted);
+    // Best effort: a failed write is retried on the next change.
+    if out
+        .write_all(sequences.as_bytes())
+        .and_then(|()| out.flush())
+        .is_ok()
+    {
+        *reported = wanted;
+    }
+}
+
+/// The `OSC 7501` reports that turn `reported` into `wanted`: clears for
+/// records that went away, reports for new or changed ones.
+fn status_changes(
+    reported: &HashMap<String, (String, String)>,
+    wanted: &HashMap<String, (String, String)>,
+) -> String {
+    let mut sequences = String::new();
+    for id in reported.keys().filter(|id| !wanted.contains_key(*id)) {
+        sequences.push_str(&external::rex::clear_status(id));
+    }
+    for (id, (title, message)) in wanted {
+        if reported.get(id) != Some(&(title.clone(), message.clone())) {
+            sequences.push_str(&external::rex::blocked_status(id, title, message));
+        }
+    }
+    sequences
+}
+
+/// `<project>/<issue id>` -> (card heading and title, why it needs you).
+fn needs_you_records(app: &App) -> HashMap<String, (String, String)> {
+    let mut records = HashMap::new();
+    for project in &app.projects {
+        for issue in &project.issues {
+            let Some(message) = needs_you_message(project, issue) else {
+                continue;
+            };
+            let title = format!(
+                "{} {}",
+                ui::card::card_heading(issue),
+                ui::card::display_title(issue.title.trim())
+            );
+            let id = format!("{}/{}", project.config.project_name, issue.id);
+            records.insert(id, (title, message.to_string()));
+        }
+    }
+    records
+}
+
+fn needs_you_message(project: &Project, issue: &types::Issue) -> Option<&'static str> {
+    use attention::Attention;
+    let attention = project
+        .attention_for(issue)
+        .filter(|attention| attention.needs_you());
+    let Some(attention) = attention else {
+        return (project.comments_awaiting_you(issue) > 0)
+            .then_some("Comments are waiting for you");
+    };
+    Some(match attention {
+        Attention::ReadyToMerge => "PR is ready to merge",
+        Attention::ChecksFailing => "PR checks are failing",
+        Attention::ChangesRequested => "Changes requested on the PR",
+        Attention::ChecksAndChanges => "Changes requested and PR checks failing",
+        Attention::NeedsRebase => "PR needs a rebase",
+        Attention::NeedsUpdate => "PR is behind its base",
+        Attention::Blocked => "PR merge is blocked",
+        Attention::Queue(_) => "PR left the merge queue",
+        Attention::ReviewReady => "Agent review is ready to read",
+        Attention::ReReview => "PR asks for another review",
+        Attention::AgentBlocked => "Agent is waiting for you",
+        Attention::AgentError => "Agent reported an error",
+    })
+}
+
 /// Show an agent session: a tmux popup over the board, or the session
 /// itself in the Rex app. Returns an error to show on the board when Rex
 /// couldn't switch.
@@ -4441,6 +4535,27 @@ mod tests {
         };
         assert_eq!(numbers, vec![73, 74]);
         let _ = &mut project_issues;
+    }
+
+    #[test]
+    fn rex_status_reports_only_what_changed() {
+        let record = |title: &str, message: &str| (title.to_string(), message.to_string());
+        let reported = HashMap::from([
+            ("p/gone".to_string(), record("A", "x")),
+            ("p/same".to_string(), record("B", "y")),
+            ("p/changed".to_string(), record("C", "old")),
+        ]);
+        let wanted = HashMap::from([
+            ("p/same".to_string(), record("B", "y")),
+            ("p/changed".to_string(), record("C", "new")),
+            ("p/new".to_string(), record("D", "z")),
+        ]);
+        let sequences = status_changes(&reported, &wanted);
+        assert!(sequences.contains(&external::rex::clear_status("p/gone")));
+        assert!(sequences.contains(&external::rex::blocked_status("p/changed", "C", "new")));
+        assert!(sequences.contains(&external::rex::blocked_status("p/new", "D", "z")));
+        assert!(!sequences.contains("id=p/same"));
+        assert!(status_changes(&wanted, &wanted).is_empty());
     }
 
     #[test]

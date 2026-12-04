@@ -532,6 +532,8 @@ rex.action{
 rex.bind("ctrl+q", "bork_board")
 ```
 
+The board also keeps Rex's sidebar in step: its agent sessions sit right after the board's session in column order, with Done collapsed. Cards that need you (failing checks, requested changes, a waiting agent) are reported to Rex as blocked tasks on the board's tab with `OSC 7501`, so Rex marks the board in its session picker and tab header.
+
 Requirements and limits: the `rex` CLI must be on `PATH`, and Rex.app needs Remote Control turned on (Settings → General) so bork can switch it to a card's session; sessions started under tmux aren't visible to a Rex board (and the other way round); and mission nudges are typed even while you watch the agent, because Rex doesn't report which session an app shows.
 
 ### Worktree Setup & Teardown Scripts
