@@ -213,7 +213,7 @@ Bork ships with hooks that report agent status (Idle, Busy, Waiting, Error) back
 - **Pi**: Installs a status extension to `~/.pi/agent/extensions/bork-status.ts`
 - **Cursor**: Installs nothing, on purpose. `cursor-agent` never fires a `stop` event, so there is no Idle signal, and hooks that only ever write Busy would leave every Cursor card stuck on Busy (bork never expires an old status). With no status file, bork shows a live Cursor session as Idle instead.
 
-`bork install` also deploys the `worktree` and `bork-cli` skills into the project at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others).
+`bork install` also deploys the `worktree` and `bork-cli` skills into the project at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others). When `rex` is on `PATH`, it adds the [Rex Ctrl+q binding](#rex-terminal-experimental) to Rex's `init.lua` as well.
 
 These are installed automatically by `bork init`. Use `bork install` / `bork uninstall` to manage them manually.
 
@@ -506,7 +506,7 @@ bork can host agent sessions in [Rex](https://www.superlogical.com/rex) instead 
 multiplexer = "auto"   # "tmux" (default), "rex", or "auto": Rex when bork runs in a Rex terminal outside tmux
 ```
 
-With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper, each card's agent gets its own Rex session with a tab named after the issue, and opening a card switches the Rex app to that session. bork records the board's session in `~/.config/bork/rex-board-session`; bind a key in `~/.config/rex/init.lua` to switch back:
+With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper, each card's agent gets its own Rex session with a tab named after the issue, and opening a card switches the Rex app to that session. bork records the board's session in `~/.config/bork/rex-board-session`. To switch back with Ctrl+q, run `bork install`: when `rex` is on `PATH`, it writes the binding below into Rex's `init.lua` (`REX_CONFIG`, else `~/.config/rex/init.lua`) between `-- >>> bork` and `-- <<< bork <<<` markers and reloads Rex's config. `bork uninstall` removes the block. If the file already defines `bork_board` outside the markers, `bork install` leaves it alone.
 
 ```lua
 local bork_board_file = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/bork/rex-board-session"

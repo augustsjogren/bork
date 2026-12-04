@@ -715,7 +715,7 @@ enum Command {
         agent: AgentKind,
     },
 
-    /// Install agent status hooks (OpenCode/Pi plugins + Claude Code/Codex hooks)
+    /// Install agent status hooks (OpenCode/Pi plugins + Claude Code/Codex hooks) and the Rex Ctrl+q binding
     Install,
 
     /// Remove agent status hooks

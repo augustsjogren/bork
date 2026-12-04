@@ -8,6 +8,7 @@ pub mod mux;
 pub mod ports;
 pub mod process;
 pub mod rex;
+pub mod rex_config;
 pub mod tmux;
 pub mod tuicr;
 

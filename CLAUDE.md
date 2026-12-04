@@ -87,6 +87,7 @@ src/
 │   ├── mod.rs
 │   ├── mux.rs        # Multiplexer facade: callers use this, not tmux.rs; picks tmux or Rex once per process (`multiplexer` global setting)
 │   ├── rex.rs        # Rex backend: sessions via the `rex` CLI, one Lua snapshot per query, card opening via session.select
+│   ├── rex_config.rs # `bork install`/`uninstall`: marked Ctrl+q `bork_board` block in Rex's init.lua
 │   ├── tmux.rs       # Tmux session management
 │   ├── agent/        # Agent session launcher + provider registry
 │   │   ├── mod.rs    # Generic launcher, AgentProvider trait, AgentKind→provider dispatch, shared helpers

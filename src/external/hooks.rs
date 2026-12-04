@@ -119,13 +119,15 @@ const CODEX_HOOKS: &str = r#"{
 }"#;
 
 /// Install bork hooks for every registered agent that ships them.
-/// Also deploys agent skills if run from within a bork project.
+/// Also deploys agent skills if run from within a bork project, and the
+/// Rex Ctrl+q binding when Rex is installed.
 ///
 /// Iterates `AgentKind::ALL` through the provider registry so a new harness
 /// with hooks is picked up without editing a hand-written call list here.
 pub fn install() -> anyhow::Result<()> {
     install_agent_hooks()?;
     install_skills();
+    crate::external::rex_config::install_board_binding()?;
     println!("bork hooks installed successfully");
     Ok(())
 }
@@ -181,6 +183,7 @@ pub fn uninstall() -> anyhow::Result<()> {
     for kind in crate::types::AgentKind::ALL {
         crate::external::agent::provider(kind).uninstall_hooks()?;
     }
+    crate::external::rex_config::uninstall_board_binding()?;
     println!("bork hooks uninstalled successfully");
     Ok(())
 }
