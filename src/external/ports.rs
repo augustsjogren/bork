@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
+use crate::external::{mux, rex};
 use crate::types::AgentKind;
 
 /// Result of polling listening ports across all tmux sessions.
@@ -27,6 +28,9 @@ pub fn poll_listening_ports(sessions: &HashSet<String>) -> HashMap<String, Vec<u
     if sessions.is_empty() {
         return HashMap::new();
     }
+    if mux::backend() == mux::Backend::Rex {
+        return rex_listening_ports(sessions);
+    }
 
     let session_panes = list_all_pane_pids(sessions);
     if session_panes.is_empty() {
@@ -44,6 +48,63 @@ pub fn poll_listening_ports(sessions: &HashSet<String>) -> HashMap<String, Vec<u
     }
 
     match_ports_to_sessions(&session_panes, &listening, &processes)
+}
+
+/// Under Rex, the ports come from each terminal's own `ports` report instead
+/// of lsof and the process tree. Listeners owned by an agent are dropped, as
+/// with tmux.
+fn rex_listening_ports(sessions: &HashSet<String>) -> HashMap<String, Vec<u16>> {
+    let Ok(all) = rex::listening_ports() else {
+        return HashMap::new();
+    };
+    let wanted: rex::SessionPortMap = all
+        .into_iter()
+        .filter(|(label, ports)| sessions.contains(label) && !ports.is_empty())
+        .collect();
+    let pids: Vec<u32> = wanted
+        .values()
+        .flatten()
+        .filter_map(|(_, pid)| *pid)
+        .collect();
+    let agents = agent_pids(&pids);
+    wanted
+        .into_iter()
+        .filter_map(|(label, ports)| {
+            let mut ports: Vec<u16> = ports
+                .into_iter()
+                .filter(|(_, pid)| !pid.is_some_and(|pid| agents.contains(&pid)))
+                .map(|(port, _)| port)
+                .collect();
+            ports.sort_unstable();
+            ports.dedup();
+            (!ports.is_empty()).then_some((label, ports))
+        })
+        .collect()
+}
+
+/// The pids among `pids` that run a coding agent, by `ps` command name.
+fn agent_pids(pids: &[u32]) -> HashSet<u32> {
+    if pids.is_empty() {
+        return HashSet::new();
+    }
+    let list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(output) = Command::new("ps")
+        .args(["-o", "pid=,comm=", "-p", &list])
+        .output()
+    else {
+        return HashSet::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.trim().split_once(' ')?;
+            is_agent_process(command.trim()).then(|| pid.parse().ok())?
+        })
+        .collect()
 }
 
 fn match_ports_to_sessions(
