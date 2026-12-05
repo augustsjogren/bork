@@ -81,6 +81,12 @@ pub fn session_poll_interval() -> std::time::Duration {
     }
 }
 
+/// Under Rex, whether a session still runs under the pre-rename name
+/// `legacy` and none under `current`: the card keeps using the old one.
+pub fn only_legacy_session_runs(current: &str, legacy: &str) -> bool {
+    backend() == Backend::Rex && rex::only_legacy_session_runs(current, legacy)
+}
+
 pub use rex::SidebarEntry;
 
 /// Arrange the Rex sidebar to mirror the board. Only for the Rex backend.

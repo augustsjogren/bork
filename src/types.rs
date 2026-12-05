@@ -833,7 +833,14 @@ impl Issue {
     pub fn session_name(&self, project_name: &str) -> String {
         let id = self.id.to_lowercase();
         let rex = crate::external::mux::backend() == crate::external::mux::Backend::Rex;
-        session_label(project_name, &id, rex)
+        let name = session_label(project_name, &id, rex);
+        // A session started before Rex names dropped the repeated prefix
+        // keeps its old name until it ends.
+        let legacy = session_label(project_name, &id, false);
+        if name != legacy && crate::external::mux::only_legacy_session_runs(&name, &legacy) {
+            return legacy;
+        }
+        name
     }
 
     /// Move the issue to `column`, keeping `done_at` in sync with the Done
