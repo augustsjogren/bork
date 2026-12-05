@@ -1880,6 +1880,12 @@ fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
                 );
             };
             let literal = toml_literal_for(kind, &value)?;
+            if !global && !project_root.join(".bork").is_dir() {
+                anyhow::bail!(
+                    "no bork project here (no .bork directory found); \
+                     run it inside a project, or pass --global"
+                );
+            }
             let path = config::set_config_value(&project_root, global, &key, &literal)?;
             println!("Set {} = {} in {}", key, literal, path.display());
             Ok(())
