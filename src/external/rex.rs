@@ -615,6 +615,28 @@ pub fn rename_window(session: &str, window_name: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Name the session's first window (where its agent runs) `window_name`,
+/// unless it already has that name.
+pub fn rename_agent_window(session: &str, window_name: &str) -> Result<(), AppError> {
+    let snapshot = Snapshot::load()?;
+    let window = snapshot
+        .live(session)
+        .and_then(|session| session.windows.first())
+        .ok_or_else(|| AppError::Tmux(format!("rex session '{session}' not found")))?;
+    if window.label == window_name {
+        return Ok(());
+    }
+    rex(&[
+        "window",
+        "rename",
+        "-s",
+        session,
+        window.window_id.as_str(),
+        window_name,
+    ])?;
+    Ok(())
+}
+
 pub fn select_window(session: &str, window_name: &str) -> Result<(), AppError> {
     let snapshot = Snapshot::load()?;
     let (_, window) = resolve_window(&snapshot, &format!("{session}:{window_name}"))?;

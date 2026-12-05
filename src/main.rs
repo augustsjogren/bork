@@ -150,6 +150,43 @@ fn flush_project_state(project: &mut Project) {
     project.update_base_snapshot();
 }
 
+/// Keep each live agent session's Rex tab named after its card, so a retitle
+/// or a newly attached ticket shows in the sidebar. `named` holds what was
+/// last set; changes are applied on a background thread.
+fn sync_rex_tab_names(app: &App, named: &mut HashMap<String, String>) {
+    if external::mux::backend() != external::mux::Backend::Rex {
+        return;
+    }
+    let mut changes = Vec::new();
+    let mut live = HashSet::new();
+    for project in &app.projects {
+        for issue in &project.issues {
+            if !issue.kind.is_agentic() {
+                continue;
+            }
+            let session = issue.session_name(&project.config.project_name);
+            if !project.is_session_alive(&session) {
+                continue;
+            }
+            let name = external::agent::rex_tab_name(issue);
+            if named.get(&session) != Some(&name) {
+                changes.push((session.clone(), name));
+            }
+            live.insert(session);
+        }
+    }
+    named.retain(|session, _| live.contains(session));
+    if changes.is_empty() {
+        return;
+    }
+    named.extend(changes.iter().cloned());
+    thread::spawn(move || {
+        for (session, name) in changes {
+            let _ = external::mux::rename_agent_tab(&session, &name);
+        }
+    });
+}
+
 /// Single shared `tmux list-sessions` poller. Tmux sessions are server-global,
 /// so one worker serves every project/swimlane instead of N identical polls.
 fn spawn_tmux_session_worker(
@@ -3373,6 +3410,7 @@ fn run_tui() -> anyhow::Result<()> {
     // that stays wrong would otherwise re-raise the same warning forever.
     let mut last_linear_error: Option<String> = None;
     let mut state_poll_counter: usize = 0;
+    let mut rex_tab_names: HashMap<String, String> = HashMap::new();
     // Cleared if the backup worker thread dies (a panic), so a pending
     // "back up now" doesn't spin forever.
     let mut backup_worker_alive = true;
@@ -4040,6 +4078,7 @@ fn run_tui() -> anyhow::Result<()> {
 
             linear_start::sync_linear_lookup(&app, &shared.linear_lookup);
             missions::deliver_mission_notes(&mut app);
+            sync_rex_tab_names(&app, &mut rex_tab_names);
 
             // The 48h backup warning depends on the clock, not on a worker
             // report (the worker may be blocked on the backup lock).

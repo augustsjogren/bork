@@ -87,6 +87,12 @@ pub fn only_legacy_session_runs(current: &str, legacy: &str) -> bool {
     backend() == Backend::Rex && rex::only_legacy_session_runs(current, legacy)
 }
 
+/// Rename an agent session's first window. Only for the Rex backend, where
+/// the window is a sidebar tab named after the card.
+pub fn rename_agent_tab(session: &str, name: &str) -> Result<(), AppError> {
+    rex::rename_agent_window(session, name)
+}
+
 pub use rex::SidebarEntry;
 
 /// Arrange the Rex sidebar to mirror the board. Only for the Rex backend.

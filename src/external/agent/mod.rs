@@ -336,6 +336,11 @@ pub fn launch_session_with(
     })
 }
 
+/// The Rex tab name an agent session's first window should carry now.
+pub fn rex_tab_name(issue: &Issue) -> String {
+    agent_tab_name(issue, provider(issue.agent_kind).display_name())
+}
+
 /// Longest Rex tab name, in characters, before the title is cut.
 const MAX_TAB_NAME_CHARS: usize = 48;
 
