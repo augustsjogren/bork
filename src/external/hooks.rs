@@ -11,6 +11,10 @@ const CLAUDE_HOOKS: &str = r#"{
       "hooks": [
         {
           "type": "command",
+          "command": "{ [ -n \"$BORK_ISSUE_ID\" ] && bork msg read --hook; } 2>/dev/null || true"
+        },
+        {
+          "type": "command",
           "command": "cat > /dev/null; { [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ] && printf '{\"status\":\"Busy\",\"updated_at\":%s}' \"$(date +%s)000\" > \"$BORK_STATUS_DIR/$BORK_SESSION.json\"; } || true"
         }
       ]

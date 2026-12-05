@@ -252,6 +252,18 @@ Rebuilding a wiped laptop:
 - Never edit `[backup]` config or turn backups on/off for a project unless the user asks. Some projects (e.g. work projects) are deliberately opted out
 - Never pass `--force` to `bork import` without the user's explicit OK
 
+## Messages between cards
+
+```bash
+bork msg send bork-3 "migration is 0042, rebase before you merge"   # to another card's inbox
+bork msg read                      # your own inbox (uses BORK_ISSUE_ID); marks messages read
+bork msg read bork-3 --peek        # look at a card's inbox without marking read
+```
+
+- A message waits in the receiver's inbox. Idle agents get a one-line nudge, and Claude's prompt hook shows unread messages on the next prompt.
+- Linked cards (`bork integration link`) automatically tell each other when a PR opens or merges and when a card moves to Code Review or Done.
+- A card that finishes, gets stuck, or stops should tell the card that spawned it (or its mission) with `bork msg send`.
+
 ## Typical workflow
 
 1. Spin off work: `bork issue start "Implement feature X" --prompt "Details..."`
