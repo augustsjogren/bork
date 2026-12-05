@@ -263,7 +263,7 @@ bork msg read bork-3 --peek        # look at a card's inbox without marking read
 - A message waits in the receiver's inbox. Idle agents get a one-line nudge, and Claude's prompt hook shows unread messages on the next prompt.
 - Linked cards (`bork integration link`) automatically tell each other when a PR opens or merges and when a card moves to Code Review or Done.
 - A card that finishes, gets stuck, or stops should tell the card that spawned it (or its mission) with `bork msg send`.
-- In Claude Code, `ListAgents` shows the other card sessions (named `<id>: <title>`) and `SendMessage` reaches them directly, with no typing into a pane. Use the full listed name. `notify_when_idle: true` with no message gives you one notice when a session next goes idle, at no cost to it. `bork msg` is for other agents and for notes the board writes.
+- In Claude Code, `ListAgents` shows the other card sessions (named `<id>: <title>`) and `SendMessage` reaches them directly, with no typing into a pane. Use the full listed name. `notify_when_idle: true` with no message gives you one notice when a session next goes idle or exits, at no cost to it. A mission control should subscribe to each member it starts and renew after each notice. `bork msg` is for other agents and for notes the board writes.
 
 ## Typical workflow
 
