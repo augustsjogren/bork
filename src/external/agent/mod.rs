@@ -1020,7 +1020,8 @@ Keep them current as you work, so a fresh session could pick up where you left o
 Save links, never copies of thread or document content. \
 The board appends notes about your cards (column moves, failing checks, new and merged PRs, agents waiting or finishing a long run) to {plans}/{mission_id}/{notes}, and a line starting with [bork] points you there. Whenever the user talks to you, read anything new in it first; record what matters in your plan and tell the user, and don't act on the notes unless the user asks. \
 The board also keeps {plans}/{mission_id}/{cards} current: every card in the mission with its column, PR and what it needs. Read it for the cards' state instead of keeping your own list of cards in the plan. \
-Your cards can also message you directly (`bork msg send {mission_id} \"...\"`): the board types a one-line nudge when you are idle, and `bork msg read` prints what is waiting. Treat those messages like notes: record what matters and tell the user."
+Your cards can also message you directly, as a cross-session message or with `bork msg send {mission_id} \"...\"` (the board types a one-line nudge when you are idle, and `bork msg read` prints what is waiting). Treat those messages like notes: record what matters and tell the user. \
+In Claude Code, `ListAgents` shows your cards' sessions, and `SendMessage` with `notify_when_idle: true` and no message tells you once when one next goes idle, at no cost to that session."
     )
 }
 
@@ -1048,9 +1049,11 @@ fn member_mission_context(mission: &Issue, project_root: &Path) -> String {
     context.push_str(&format!(
         "\n\nThe mission's shared context lives in {}: before starting, read {plan} (goal, breakdown, decisions) and {links} (Slack threads, docs, dashboards), and run `bork mission show {}` to see the other cards. \
 Mission control maintains these files; read them, never edit them. \
-When you finish, get stuck, or stop for any reason other than a user question, tell mission control in one line: `bork msg send {} \"...\"` (what is done, what blocks you, or what you need). It may be waiting on you without noticing otherwise.",
+When you finish, get stuck, or stop for any reason other than a user question, tell mission control in one line (what is done, what blocks you, or what you need). It may be waiting on you without noticing otherwise. \
+In Claude Code, send it with `SendMessage` to the session named \"{}\" (`ListAgents` shows it); anywhere else run `bork msg send {} \"...\"`.",
         dir.display(),
         mission.id,
+        mission.popup_title(),
         mission.id
     ));
     context
