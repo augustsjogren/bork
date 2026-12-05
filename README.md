@@ -506,7 +506,7 @@ bork can host agent sessions in [Rex](https://www.superlogical.com/rex) instead 
 multiplexer = "auto"   # "tmux" (default), "rex", or "auto": Rex when bork runs in a Rex terminal outside tmux
 ```
 
-With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper, each card's agent gets its own Rex session with a tab named after the issue, and opening a card switches the Rex app to that session. bork records the board's session in `~/.config/bork/rex-board-session`. To switch back with Ctrl+q, run `bork install`: when `rex` is on `PATH`, it writes the binding below into Rex's `init.lua` (`REX_CONFIG`, else `~/.config/rex/init.lua`) between `-- >>> bork` and `-- <<< bork <<<` markers and reloads Rex's config. The block also adds a `New bork Card…` action to Rex's command palette (project picker, then a title). `bork uninstall` removes the block. If the file already defines `bork_board` outside the markers, `bork install` leaves it alone.
+With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper, each card's agent gets its own Rex session with a tab named after the issue, and opening a card switches the Rex app to that session. bork records the board's session in `~/.config/bork/rex-board-session`. To switch back with Ctrl+q, run `bork install`: when `rex` is on `PATH`, it writes the binding below into Rex's `init.lua` (`REX_CONFIG`, else `~/.config/rex/init.lua`) between `-- >>> bork` and `-- <<< bork <<<` markers and reloads Rex's config. The block also adds two actions to Rex's command palette: `New bork Card…` (project picker, then a title) and `bork Card Actions…` (from a card's agent session: open its PR, or move the card to another column). `bork uninstall` removes the block. If the file already defines `bork_board` outside the markers, `bork install` leaves it alone.
 
 ```lua
 local bork_board_file = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/bork/rex-board-session"
@@ -539,16 +539,25 @@ local function bork_exe()
   return "bork"
 end
 
+local function bork_projects(bork)
+  local listed = rex.exec({ bork, "project", "list" })
+  local projects = {}
+  if listed and listed.ok then
+    for name, path in listed.stdout:gmatch("(%S+) %((.-)%)") do
+      table.insert(projects, { name = name, path = path })
+    end
+  end
+  return projects
+end
+
 rex.action{
   name  = "bork_new_card",
   title = "New bork Card…",
   run   = function(ctx, args)
     local bork = bork_exe()
-    local listed = rex.exec({ bork, "project", "list" })
-    if not listed or not listed.ok then return end
     local items = {}
-    for name, path in listed.stdout:gmatch("(%S+) %((.-)%)") do
-      table.insert(items, { id = path, title = name, subtitle = path })
+    for _, project in ipairs(bork_projects(bork)) do
+      table.insert(items, { id = project.path, title = project.name, subtitle = project.path })
     end
     if #items == 0 then return end
     local root = rex.ui.pick{ title = "Project", items = items }
@@ -556,6 +565,68 @@ rex.action{
     local title = rex.ui.input{ title = "New card" }
     if not title or title == "" then return end
     rex.exec({ bork, "issue", "create", title }, { cwd = root })
+  end,
+}
+
+local function bork_columns()
+  return {
+    { key = "todo", title = "To Do" },
+    { key = "in-progress", title = "In Progress" },
+    { key = "code-review", title = "Code Review" },
+    { key = "done", title = "Done" },
+  }
+end
+
+-- The card whose agent session `session_id` is. Sessions are named after the
+-- card id, with the project name in front under older versions.
+local function bork_card_of(bork, session_id)
+  local label
+  for _, s in ipairs(rex.call("session.list").sessions or {}) do
+    if s.session_id == session_id then label = s.label end
+  end
+  if not label then return nil end
+  for _, project in ipairs(bork_projects(bork)) do
+    local listed = rex.exec({ bork, "issue", "list", "--json" }, { cwd = project.path })
+    if listed and listed.ok then
+      for _, issue in ipairs(rex.json.decode(listed.stdout) or {}) do
+        local id = issue.id:lower()
+        if label == id or label == project.name:lower() .. "-" .. id then
+          return issue, project
+        end
+      end
+    end
+  end
+  return nil
+end
+
+rex.action{
+  name  = "bork_card",
+  title = "bork Card Actions…",
+  run   = function(ctx, args)
+    local bork = bork_exe()
+    local card, project = bork_card_of(bork, ctx.session_id)
+    if not card then return end
+    local here = card.column:lower():gsub("[^a-z]", "")
+    local items = {}
+    for _, link in ipairs(card.github_pr_links or {}) do
+      table.insert(items, { id = "pr:" .. link.number, title = "Open PR #" .. link.number, icon = "link" })
+    end
+    for _, column in ipairs(bork_columns()) do
+      if column.key:gsub("[^a-z]", "") ~= here then
+        table.insert(items, { id = "move:" .. column.key, title = "Move to " .. column.title })
+      end
+    end
+    local choice = rex.ui.pick{ title = card.id .. " " .. card.title, items = items }
+    if not choice then return end
+    local kind, value = choice:match("^(%a+):(.+)$")
+    if kind == "move" then
+      rex.exec({ bork, "issue", "move", card.id, "--to", value }, { cwd = project.path })
+    elseif kind == "pr" then
+      local url = rex.exec({ "gh", "pr", "view", value, "--json", "url", "-q", ".url" }, { cwd = project.path .. "/main" })
+      if url and url.ok then
+        rex.client.queue("client.url.open", { url = (url.stdout:gsub("%s+$", "")) })
+      end
+    end
   end,
 }
 ```
