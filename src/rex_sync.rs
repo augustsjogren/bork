@@ -13,7 +13,7 @@ use crate::app::{App, Project};
 use crate::attention::Attention;
 use crate::config;
 use crate::external::{agent, rex};
-use crate::types::{Column, Issue};
+use crate::types::{Column, Issue, IssueKind};
 
 /// How often the board is compared with what Rex was last told.
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
@@ -220,13 +220,21 @@ fn card_label(issue: &Issue) -> String {
     format!("{} {}", issue.id, issue.title.trim())
 }
 
-/// The agent's Rex tab name: its card's id and title, cut to
-/// `MAX_TAB_NAME_CHARS`. The agent's name when the card has no title.
+/// The agent's Rex tab name, matching its card: `[M]` for a mission, the
+/// card's heading (its Linear ticket, or the board id without one) and its
+/// displayed title, cut to `MAX_TAB_NAME_CHARS`. The agent's name when the
+/// card has no title.
 fn tab_name(issue: &Issue) -> String {
-    if issue.title.trim().is_empty() {
+    let title = crate::ui::card::display_title(issue.title.trim()).into_owned();
+    if title.is_empty() {
         return agent::display_name(issue.agent_kind).to_string();
     }
-    let name = card_label(issue);
+    let mark = if issue.kind == IssueKind::Mission {
+        "[M] "
+    } else {
+        ""
+    };
+    let name = format!("{mark}{} {title}", crate::ui::card::card_heading(issue));
     if name.chars().count() <= MAX_TAB_NAME_CHARS {
         return name;
     }
@@ -337,7 +345,7 @@ mod tests {
     #[test]
     fn the_sidebar_follows_the_board_columns() {
         let mut checklist = Issue::new("proj-5", "E", Column::Todo, AgentKind::Claude);
-        checklist.kind = crate::types::IssueKind::NonAgentic;
+        checklist.kind = IssueKind::NonAgentic;
         let app = app_with(
             vec![
                 Issue::new("proj-1", "A", Column::InProgress, AgentKind::Claude),
@@ -428,5 +436,26 @@ mod tests {
         assert_eq!(name.chars().count(), MAX_TAB_NAME_CHARS);
         assert!(name.starts_with("bork-1 Rename every agent tab"));
         assert!(name.ends_with('…'));
+    }
+
+    #[test]
+    fn a_mission_tab_starts_with_m() {
+        let mut issue = Issue::new("bork-1", "Ship it", Column::Todo, AgentKind::Claude);
+        issue.kind = IssueKind::Mission;
+        assert_eq!(tab_name(&issue), "[M] bork-1 Ship it");
+    }
+
+    #[test]
+    fn a_ticketed_tab_leads_with_the_ticket() {
+        let mut issue = Issue::new(
+            "bork-1",
+            "[ABC-12] fix(ocr): drop the old chain",
+            Column::Todo,
+            AgentKind::Claude,
+        );
+        issue.linear_links = vec![crate::types::LinkedLinear::from_identifier(
+            "ABC-12".to_string(),
+        )];
+        assert_eq!(tab_name(&issue), "ABC-12 Drop the old chain");
     }
 }
