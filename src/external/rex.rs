@@ -763,6 +763,7 @@ pub fn arrange_sidebar(entries: &[SidebarEntry]) -> Result<(), AppError> {
         })
         .collect();
 
+    let mut moves = Vec::new();
     if let Some(board) = &board {
         let order: Vec<&str> = snapshot
             .sessions
@@ -770,26 +771,59 @@ pub fn arrange_sidebar(entries: &[SidebarEntry]) -> Result<(), AppError> {
             .map(|s| s.session_id.as_str())
             .collect();
         let ids: Vec<&str> = wanted.iter().map(|(id, _)| *id).collect();
-        for (session, before) in plan_moves(&order, board, &ids) {
-            let mut request = serde_json::json!({ "session_id": session });
-            if let Some(before) = before {
-                request["before_session_id"] = serde_json::json!(before);
-            }
-            rex(&["api", "call", "session.move", request.to_string().as_str()])?;
-        }
+        moves = plan_moves(&order, board, &ids);
+    }
+    if moves.is_empty() && wanted.is_empty() {
+        return Ok(());
     }
 
     let client = board_client(board.as_deref())?;
-    for (session, collapsed) in wanted {
-        let action = if collapsed {
+    let script = sidebar_script(&moves, &wanted);
+    rex(&["-C", client.as_str(), "do", "-e", script.as_str()])?;
+    Ok(())
+}
+
+/// One Lua script that applies every sidebar move and collapse, so a
+/// reorder costs one `rex` process instead of one per session.
+fn sidebar_script(moves: &[(&str, Option<&str>)], collapse: &[(&str, bool)]) -> String {
+    let mut script = String::new();
+    for (session, before) in moves {
+        let before = before.map_or(String::new(), |b| {
+            format!(", before_session_id = {}", lua_string(b))
+        });
+        script.push_str(&format!(
+            "rex.call(\"session.move\", {{ session_id = {}{before} }})\n",
+            lua_string(session)
+        ));
+    }
+    for (session, collapsed) in collapse {
+        let action = if *collapsed {
             "session.collapse"
         } else {
             "session.expand"
         };
-        let target = format!("session_id={session}");
-        rex(&["-C", client.as_str(), "do", action, target.as_str()])?;
+        script.push_str(&format!(
+            "rex.client.queue(\"{action}\", {{ session_id = {} }})\n",
+            lua_string(session)
+        ));
     }
-    Ok(())
+    script
+}
+
+fn lua_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Moves that put `wanted` right after `board`, in order: each as
@@ -809,6 +843,59 @@ fn plan_moves<'a>(
     }
     let anchor = after_board.iter().find(|id| !wanted.contains(id)).copied();
     wanted.iter().map(|id| (*id, anchor)).collect()
+}
+
+/// Whether a `rex events --json` line says the set of sessions, their
+/// labels or their windows changed.
+fn is_structure_event(line: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    let kind = |v: &serde_json::Value| v["type"].as_str().map(str::to_owned);
+    match kind(&value).as_deref() {
+        Some("session_created" | "session_destroyed" | "session_label_changed") => true,
+        Some("session_event") => matches!(
+            kind(&value["payload"]["event"]).as_deref(),
+            Some("session_label_changed" | "session_view_changed")
+        ),
+        _ => false,
+    }
+}
+
+/// Follow `rex events` and send `()` on `wake` whenever sessions or their
+/// windows change, so the session poller refreshes at once. Reconnects when
+/// the stream ends, and stops when `wake` is closed.
+pub fn watch_sessions(wake: std::sync::mpsc::Sender<()>) {
+    use std::io::{BufRead, BufReader};
+    std::thread::spawn(move || {
+        let mut backoff = std::time::Duration::from_secs(1);
+        loop {
+            let child = Command::new("rex")
+                .args(["--autostart=false", "events", "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Ok(mut child) = child {
+                if let Some(stdout) = child.stdout.take() {
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        backoff = std::time::Duration::from_secs(1);
+                        if is_structure_event(&line) && wake.send(()).is_err() {
+                            let _ = child.kill();
+                            return;
+                        }
+                    }
+                }
+                let _ = child.wait();
+            }
+            // The stream dropped: refresh once, then retry with backoff.
+            if wake.send(()).is_err() {
+                return;
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
+        }
+    });
 }
 
 #[derive(Debug, Deserialize)]
@@ -891,6 +978,36 @@ mod tests {
 
     fn snapshot() -> Snapshot {
         parse_snapshot(SNAPSHOT).unwrap()
+    }
+
+    #[test]
+    fn sidebar_script_batches_moves_and_collapses() {
+        let script = sidebar_script(
+            &[("s:a", Some("s:b")), ("s:c", None)],
+            &[("s:a", true), ("s:c", false)],
+        );
+        assert_eq!(
+            script,
+            "rex.call(\"session.move\", { session_id = \"s:a\", before_session_id = \"s:b\" })\n\
+             rex.call(\"session.move\", { session_id = \"s:c\" })\n\
+             rex.client.queue(\"session.collapse\", { session_id = \"s:a\" })\n\
+             rex.client.queue(\"session.expand\", { session_id = \"s:c\" })\n"
+        );
+        assert_eq!(lua_string("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[test]
+    fn structure_events_are_recognised() {
+        assert!(is_structure_event(
+            r#"{"type":"session_created","payload":{}}"#
+        ));
+        assert!(is_structure_event(
+            r#"{"type":"session_event","payload":{"session_id":"s","event":{"type":"session_view_changed","payload":{}}}}"#
+        ));
+        assert!(!is_structure_event(
+            r#"{"type":"session_event","payload":{"session_id":"s","event":{"type":"client_connected","payload":{}}}}"#
+        ));
+        assert!(!is_structure_event("not json"));
     }
 
     #[test]

@@ -54,6 +54,23 @@ pub fn open_rex_session(session: &str) -> Result<(), AppError> {
     rex::open_session(session)
 }
 
+/// Wake the session poller whenever Rex reports a session change. No-op
+/// under tmux, which has no event stream.
+pub fn watch_sessions(wake: std::sync::mpsc::Sender<()>) {
+    if backend() == Backend::Rex {
+        rex::watch_sessions(wake);
+    }
+}
+
+/// How long the session poller sleeps between polls: Rex's event stream
+/// wakes it on changes, so it only needs a slow safety net.
+pub fn session_poll_interval() -> std::time::Duration {
+    match backend() {
+        Backend::Rex => std::time::Duration::from_secs(30),
+        Backend::Tmux => std::time::Duration::from_secs(2),
+    }
+}
+
 pub use rex::SidebarEntry;
 
 /// Arrange the Rex sidebar to mirror the board. Only for the Rex backend.

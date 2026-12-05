@@ -107,7 +107,6 @@ const KITTY_KEYBOARD_FLAGS: KeyboardEnhancementFlags =
     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
 
 const TICK_RATE: Duration = Duration::from_millis(50);
-const TMUX_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const AGENT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Base git poll cadence. Hot (in-progress) worktrees refresh every cycle;
 /// cold worktrees refresh on a slower multiple (see `git::PollClass`).
@@ -165,7 +164,7 @@ fn spawn_tmux_session_worker(
         if tx.send(sessions).is_err() {
             break;
         }
-        if !sleep_with_wake(&wake_rx, TMUX_POLL_INTERVAL) {
+        if !sleep_with_wake(&wake_rx, external::mux::session_poll_interval()) {
             break;
         }
     });
@@ -2578,6 +2577,7 @@ fn spawn_shared_workers() -> SharedWorkers {
     let poll_suspended = Arc::new(AtomicBool::new(false));
 
     let (tmux_wake_tx, tmux_wake_rx) = mpsc::channel::<()>();
+    external::mux::watch_sessions(tmux_wake_tx.clone());
     let tmux_rx = spawn_tmux_session_worker(poll_suspended.clone(), tmux_wake_rx);
 
     let port_sessions = Arc::new(Mutex::new(HashSet::<String>::new()));
