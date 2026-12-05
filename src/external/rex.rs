@@ -1057,6 +1057,7 @@ struct SessionStatus {
 struct StatusRecord {
     state: String,
     kind: Option<String>,
+    msg: Option<String>,
 }
 
 /// The agent status a terminal's records add up to: the one that needs the
@@ -1083,9 +1084,27 @@ fn native_status(records: &[StatusRecord]) -> Option<AgentStatus> {
         .max_by_key(|status| rank(*status))
 }
 
-/// Latest native status per session label, and when it last changed (unix
-/// milliseconds).
-type NativeStatuses = HashMap<String, (AgentStatus, u64)>;
+/// Longest activity text taken from a status message, in characters.
+const MAX_ACTIVITY_CHARS: usize = 28;
+
+/// What a working agent says it is doing, cut to fit a card.
+fn native_activity(records: &[StatusRecord]) -> Option<String> {
+    let msg = records
+        .iter()
+        .filter(|record| record.state == "working")
+        .filter_map(|record| record.msg.as_deref())
+        .map(str::trim)
+        .find(|msg| !msg.is_empty())?;
+    if msg.chars().count() <= MAX_ACTIVITY_CHARS {
+        return Some(msg.to_string());
+    }
+    let cut: String = msg.chars().take(MAX_ACTIVITY_CHARS - 1).collect();
+    Some(format!("{}…", cut.trim_end()))
+}
+
+/// Latest native status per session label: the status, when it last changed
+/// (unix milliseconds) and what a working agent says it does.
+type NativeStatuses = HashMap<String, (AgentStatus, u64, Option<String>)>;
 
 fn native_statuses() -> &'static Mutex<NativeStatuses> {
     static STATUSES: OnceLock<Mutex<NativeStatuses>> = OnceLock::new();
@@ -1110,10 +1129,11 @@ fn refresh_native_statuses() -> Result<(), AppError> {
             continue;
         };
         let since = match previous.get(&session.label) {
-            Some((old, since)) if *old == status => *since,
+            Some((old, since, _)) if *old == status => *since,
             _ => now,
         };
-        statuses.insert(session.label, (status, since));
+        let activity = native_activity(&session.records);
+        statuses.insert(session.label, (status, since, activity));
     }
     Ok(())
 }
@@ -1140,13 +1160,17 @@ fn native_status_loop(signal: &std::sync::mpsc::Receiver<()>) {
 /// it can tell a plan approval from a permission prompt.
 pub fn overlay_native_statuses(statuses: &mut HashMap<String, AgentStatusInfo>) {
     let native = native_statuses().lock().unwrap_or_else(|e| e.into_inner());
-    for (label, (status, since)) in native.iter() {
+    for (label, (status, since, activity)) in native.iter() {
         match statuses.get_mut(label) {
-            Some(info)
-                if info.status == *status || (is_waiting(info.status) && is_waiting(*status)) => {}
+            Some(info) if is_waiting(info.status) && is_waiting(*status) => {}
+            Some(info) if info.status == *status => {
+                if activity.is_some() {
+                    info.activity.clone_from(activity);
+                }
+            }
             Some(info) => {
                 info.status = *status;
-                info.activity = None;
+                info.activity.clone_from(activity);
                 info.updated_at = *since;
             }
             None => {
@@ -1154,7 +1178,7 @@ pub fn overlay_native_statuses(statuses: &mut HashMap<String, AgentStatusInfo>) 
                     label.clone(),
                     AgentStatusInfo {
                         status: *status,
-                        activity: None,
+                        activity: activity.clone(),
                         updated_at: *since,
                     },
                 );
@@ -1322,7 +1346,28 @@ mod tests {
         StatusRecord {
             state: state.to_string(),
             kind: kind.map(str::to_string),
+            msg: None,
         }
+    }
+
+    #[test]
+    fn a_working_message_becomes_a_short_activity() {
+        let working = |msg: &str| StatusRecord {
+            state: "working".into(),
+            kind: None,
+            msg: Some(msg.into()),
+        };
+        assert_eq!(
+            native_activity(&[working("Running cargo test")]).as_deref(),
+            Some("Running cargo test")
+        );
+        let long = native_activity(&[working("Running a very long command that goes on and on")]);
+        assert_eq!(
+            long.as_deref().map(|t| t.chars().count()),
+            Some(MAX_ACTIVITY_CHARS)
+        );
+        assert!(long.unwrap().ends_with('…'));
+        assert_eq!(native_activity(&[record("idle", None)]), None);
     }
 
     #[test]
@@ -1361,21 +1406,27 @@ mod tests {
             updated_at: 1,
         };
         *native_statuses().lock().unwrap() = HashMap::from([
-            ("a".to_string(), (AgentStatus::Idle, 9)),
-            ("b".to_string(), (AgentStatus::WaitingPermission, 9)),
-            ("c".to_string(), (AgentStatus::Busy, 9)),
+            ("a".to_string(), (AgentStatus::Idle, 9, None)),
+            ("b".to_string(), (AgentStatus::WaitingPermission, 9, None)),
+            (
+                "c".to_string(),
+                (AgentStatus::Busy, 9, Some("Running tests".to_string())),
+            ),
+            ("d".to_string(), (AgentStatus::Busy, 9, None)),
         ]);
         let mut statuses = HashMap::from([
             ("a".to_string(), info(AgentStatus::Busy)),
             ("b".to_string(), info(AgentStatus::WaitingApproval)),
             ("c".to_string(), info(AgentStatus::Busy)),
+            ("d".to_string(), info(AgentStatus::Busy)),
         ]);
         overlay_native_statuses(&mut statuses);
         assert_eq!(statuses["a"].status, AgentStatus::Idle);
         assert_eq!(statuses["a"].activity, None);
         assert_eq!(statuses["a"].updated_at, 9);
         assert_eq!(statuses["b"].status, AgentStatus::WaitingApproval);
-        assert_eq!(statuses["c"].activity.as_deref(), Some("Bash"));
+        assert_eq!(statuses["c"].activity.as_deref(), Some("Running tests"));
+        assert_eq!(statuses["d"].activity.as_deref(), Some("Bash"));
         native_statuses().lock().unwrap().clear();
     }
 
