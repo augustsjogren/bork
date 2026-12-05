@@ -71,6 +71,7 @@ src/
 ├── worktree.rs       # `bork worktree` subcommand (create git worktree, register with state)
 ├── issue_plan.rs     # Save an issue's plan before its worktree is removed; drop `plans/<id>/` on purge
 ├── mission_notes.rs  # Notes about mission members: collect, write to plans/<id>/notes.md, nudge mission control
+├── inbox.rs          # `bork msg` mailboxes (.bork/inbox/<id>.jsonl), idle nudges, link events between linked cards
 ├── backup/           # Backups (library; `bork backup` CLI in main.rs is a thin layer)
 │   ├── mod.rs        # Selection, plan/run (one tar.gz, skip when unchanged), is_due, save_issue_plan
 │   ├── config.rs     # `[backup]`: enabled (project file), path (global file)
@@ -241,6 +242,10 @@ Each `Issue` can link to multiple Linear issues and GitHub PRs via Vec fields:
 Legacy singular fields (`linear_id`, `pr_number`, etc.) are kept for deserialization backward compat but marked `#[serde(skip_serializing)]`. Migration happens automatically in `load_state()`.
 
 The dialog picker uses multi-select in Attach mode (Enter toggles, Backspace removes last). Import mode stays single-select (creates a new bork issue per selection).
+
+## Card messages
+
+`bork msg send <card> <text>` appends to `.bork/inbox/<id>.jsonl`; `bork msg read` (default: `BORK_ISSUE_ID`) prints and marks read through a byte offset in `<id>.read`. Claude's `UserPromptSubmit` hook runs `bork msg read --hook` so unread messages reach the agent on its next prompt; every 2s `inbox::deliver` also types a one-line nudge into an idle agent (once per `NUDGE_INTERVAL`, never while a client is attached, via `ops::type_into_agent`). Linked cards (`linked_issues`) message each other when a PR opens or merges or a card moves to Code Review/Done (`Project::send_link_events`, first sight only records a snapshot); two members of one mission skip this, since mission notes cover them. A mission member whose session vanishes while it was busy gets an "agent stopped while working" mission note.
 
 ## Issue Links
 

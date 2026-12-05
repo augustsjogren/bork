@@ -11,6 +11,7 @@ mod external;
 mod github_poll;
 mod global_config;
 mod handler;
+mod inbox;
 mod init;
 mod input;
 mod issue_plan;
@@ -751,6 +752,12 @@ enum Command {
         command: IssueCommand,
     },
 
+    /// Send messages to other cards and read your own
+    Msg {
+        #[command(subcommand)]
+        command: MsgCommand,
+    },
+
     /// Group issues under a mission (a mission-kind issue that leads them)
     Mission {
         #[command(subcommand)]
@@ -1365,6 +1372,7 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Project { command }) => run_project_command(command),
         Some(Command::Issue { command }) => run_issue_command(command),
         Some(Command::Mission { command }) => missions::run_mission_command(command),
+        Some(Command::Msg { command }) => run_msg_command(command),
         Some(Command::Integration { command }) => run_integration_command(command),
         Some(Command::Config { command }) => run_config_command(command),
         Some(Command::Cloud { command }) => match command {
@@ -1910,6 +1918,81 @@ fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
             }
             let path = config::set_config_value(&project_root, global, &key, &literal)?;
             println!("Set {} = {} in {}", key, literal, path.display());
+            Ok(())
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum MsgCommand {
+    /// Send a message to a card. It waits in the card's inbox until its agent reads it
+    Send {
+        /// Card to send to (e.g. bork-3)
+        to: String,
+
+        /// The message
+        #[arg(required = true)]
+        text: Vec<String>,
+
+        /// Sender (defaults to BORK_ISSUE_ID, else `user`)
+        #[arg(long)]
+        from: Option<String>,
+    },
+
+    /// Print and mark read the messages sent to a card
+    Read {
+        /// Card whose inbox to read (defaults to BORK_ISSUE_ID)
+        id: Option<String>,
+
+        /// Print without marking the messages read
+        #[arg(long)]
+        peek: bool,
+
+        /// For the prompt hook: print nothing when there is nothing new
+        #[arg(long)]
+        hook: bool,
+    },
+}
+
+fn run_msg_command(command: MsgCommand) -> anyhow::Result<()> {
+    let project_root = config::find_project_root();
+    let own_id = std::env::var("BORK_ISSUE_ID")
+        .ok()
+        .filter(|id| !id.is_empty());
+    match command {
+        MsgCommand::Send { to, text, from } => {
+            let state = config::load_state(&project_root);
+            let Some(idx) = ops::find_issue_index(&state.issues, &to) else {
+                anyhow::bail!("no card {to}");
+            };
+            let to = state.issues[idx].id.clone();
+            let from = from.or(own_id).unwrap_or_else(|| "user".to_string());
+            inbox::send(&project_root, &from, &to, &text.join(" "))?;
+            println!("Sent to {to}");
+            Ok(())
+        }
+        MsgCommand::Read { id, peek, hook } => {
+            let Some(id) = id.or(own_id) else {
+                if hook {
+                    return Ok(());
+                }
+                anyhow::bail!("no card given and BORK_ISSUE_ID is not set");
+            };
+            let messages = if peek {
+                inbox::peek(&project_root, &id)
+            } else {
+                inbox::take(&project_root, &id)?
+            };
+            if messages.is_empty() {
+                if !hook {
+                    println!("No new messages.");
+                }
+                return Ok(());
+            }
+            if hook {
+                println!("New bork messages for {id}, sent by other cards:\n");
+            }
+            println!("{}", inbox::format_messages(&messages));
             Ok(())
         }
     }
@@ -4040,6 +4123,7 @@ fn run_tui() -> anyhow::Result<()> {
 
             linear_start::sync_linear_lookup(&app, &shared.linear_lookup);
             missions::deliver_mission_notes(&mut app);
+            inbox::deliver(&app);
 
             // The 48h backup warning depends on the clock, not on a worker
             // report (the worker may be blocked on the backup lock).
