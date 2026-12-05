@@ -261,9 +261,30 @@ pub fn is_pane_alive(session: &str) -> bool {
 }
 
 pub fn list_sessions() -> HashSet<String> {
-    Snapshot::load()
-        .map(|snapshot| live_labels(&snapshot))
-        .unwrap_or_default()
+    let Ok(snapshot) = Snapshot::load() else {
+        return HashSet::new();
+    };
+    let labels = live_labels(&snapshot);
+    *known_live_labels()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = labels.clone();
+    labels
+}
+
+/// The live session labels `list_sessions` saw last, so naming code can ask
+/// about them without running `rex`.
+fn known_live_labels() -> &'static Mutex<HashSet<String>> {
+    static LABELS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    LABELS.get_or_init(Default::default)
+}
+
+/// Whether a session still runs under `legacy`, an older name of the card's
+/// session, while none runs under `current`.
+pub fn only_legacy_session_runs(current: &str, legacy: &str) -> bool {
+    let live = known_live_labels()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    live.contains(legacy) && !live.contains(current)
 }
 
 fn live_labels(snapshot: &Snapshot) -> HashSet<String> {
@@ -1422,6 +1443,19 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(read, Ok(0), "the child kept the pipe's write end open");
+    }
+
+    #[test]
+    fn a_running_old_name_wins_only_while_the_new_one_is_not_live() {
+        *known_live_labels().lock().unwrap() = HashSet::from(["offbeat-offbeat-1".to_string()]);
+        assert!(only_legacy_session_runs("offbeat-1", "offbeat-offbeat-1"));
+        known_live_labels()
+            .lock()
+            .unwrap()
+            .insert("offbeat-1".to_string());
+        assert!(!only_legacy_session_runs("offbeat-1", "offbeat-offbeat-1"));
+        known_live_labels().lock().unwrap().clear();
+        assert!(!only_legacy_session_runs("offbeat-1", "offbeat-offbeat-1"));
     }
 
     #[test]
