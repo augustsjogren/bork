@@ -84,6 +84,24 @@ fn a_member_getting_its_first_pr_is_noted_once() {
 }
 
 #[test]
+fn a_member_whose_session_vanishes_mid_run_is_noted() {
+    let mut app = mission_notes_app();
+    app.project_mut().collect_mission_notes_at(0);
+
+    set_status(&mut app, 0, AgentStatus::Busy);
+    app.project_mut().collect_mission_notes_at(100);
+    let session = app.project().issues[0].session_name("bork");
+    app.project_mut().live.active_sessions.remove(&session);
+    app.project_mut().collect_mission_notes_at(200);
+    app.project_mut().collect_mission_notes_at(260);
+    let due = app
+        .project_mut()
+        .take_due_mission_notes(std::time::Instant::now());
+
+    assert_eq!(written(&due), vec!["bork-2: agent stopped while working"]);
+}
+
+#[test]
 fn a_member_agent_going_idle_after_a_long_run_is_noted() {
     let mut app = mission_notes_app();
     let long_run = crate::mission_notes::LONG_RUN.as_secs();
