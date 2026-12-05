@@ -352,7 +352,12 @@ fn agent_tab_name(issue: &Issue, agent_name: &str) -> String {
     if title.is_empty() {
         return agent_name.to_string();
     }
-    let name = format!("{} {title}", crate::ui::card::card_heading(issue));
+    let mark = if issue.kind == IssueKind::Mission {
+        "[M] "
+    } else {
+        ""
+    };
+    let name = format!("{mark}{} {title}", crate::ui::card::card_heading(issue));
     if name.chars().count() <= MAX_TAB_NAME_CHARS {
         return name;
     }
@@ -1847,6 +1852,10 @@ mod tests {
             agent_tab_name(&ticketed, "Claude"),
             "ABC-12 Drop the old chain"
         );
+
+        let mut mission = issue.clone();
+        mission.kind = IssueKind::Mission;
+        assert_eq!(agent_tab_name(&mission, "Claude"), "[M] bork-1 Fix bug");
 
         let mut long = issue;
         long.title = "Remove the old Agent PDF OCR chain and its feature flag everywhere".into();

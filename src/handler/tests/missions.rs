@@ -92,7 +92,7 @@ fn a_mission_card_has_a_double_border_and_a_marked_title() {
     let orchestrator_rows = unselected(&orchestrator);
 
     assert!(mission_rows[0].starts_with('╔'), "{}", mission_rows[0]);
-    assert!(mission_rows[1].contains("◆ "), "{}", mission_rows[1]);
+    assert!(mission_rows[1].contains("[M] "), "{}", mission_rows[1]);
     assert!(
         orchestrator_rows[0].starts_with('┌'),
         "{}",

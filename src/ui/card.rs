@@ -127,10 +127,9 @@ fn render_mission(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// The card's title row. A mission's title leads with the sidebar's mission
-/// glyph.
+/// The card's title row. A mission's title leads with `[M]`.
 fn card_title_line(ctx: &CardContext, max_width: usize, title_style: Style) -> Line<'static> {
-    const MISSION_MARK: &str = "\u{25c6} ";
+    const MISSION_MARK: &str = "[M] ";
     let title_style = title_style.add_modifier(Modifier::BOLD);
     let title = display_title(&ctx.issue.title);
     if ctx.issue.kind != IssueKind::Mission {
