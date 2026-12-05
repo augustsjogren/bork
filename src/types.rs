@@ -831,7 +831,9 @@ impl Issue {
     }
 
     pub fn session_name(&self, project_name: &str) -> String {
-        format!("{}-{}", project_name, self.id.to_lowercase())
+        let id = self.id.to_lowercase();
+        let rex = crate::external::mux::backend() == crate::external::mux::Backend::Rex;
+        session_label(project_name, &id, rex)
     }
 
     /// Move the issue to `column`, keeping `done_at` in sync with the Done
@@ -1291,6 +1293,16 @@ pub struct GithubStackPullRequest {
     pub head_branch: String,
 }
 
+/// A session's name: `{project}-{id}`. Rex shows it in its sidebar, where an
+/// id that already starts with the project name (`offbeat-128`) would read
+/// `offbeat-offbeat-128`, so there it stands alone.
+fn session_label(project_name: &str, id: &str, rex: bool) -> String {
+    if rex && id.starts_with(&format!("{}-", project_name.to_lowercase())) {
+        return id.to_string();
+    }
+    format!("{project_name}-{id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1603,6 +1615,16 @@ mod tests {
     }
 
     // --- Issue session_name ---
+
+    #[test]
+    fn rex_session_names_drop_a_repeated_project_prefix() {
+        assert_eq!(session_label("offbeat", "offbeat-128", true), "offbeat-128");
+        assert_eq!(
+            session_label("offbeat", "offbeat-128", false),
+            "offbeat-offbeat-128"
+        );
+        assert_eq!(session_label("offbeat", "other-1", true), "offbeat-other-1");
+    }
 
     #[test]
     fn session_name_uses_project_name_and_lowercases_id() {
