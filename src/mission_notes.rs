@@ -16,6 +16,10 @@ use crate::types::{AgentStatus, Column, Issue, IssueKind, MergeQueueState, PrSta
 /// quick replies don't each make a note.
 pub const LONG_RUN: Duration = Duration::from_secs(5 * 60);
 
+/// How long a member's agent must sit idle before mission control is told,
+/// so a quick reply isn't noted but a card left waiting is.
+pub const IDLE_AFTER: Duration = Duration::from_secs(2 * 60);
+
 /// Shortest gap between two nudges to one mission control.
 pub const NUDGE_INTERVAL: Duration = Duration::from_secs(3 * 60);
 
@@ -48,6 +52,12 @@ struct MemberSnapshot {
     /// When the card's agent was first seen working in its current run, in
     /// unix seconds. Kept through permission prompts, which pause the run.
     busy_since: Option<u64>,
+    /// When the card's agent was first seen idle in its current rest, in
+    /// unix seconds.
+    idle_since: Option<u64>,
+    /// Whether this rest was already noted (or began before the board saw
+    /// the card), so it is noted at most once.
+    idle_reported: bool,
 }
 
 /// One line for a mission's notes file.
@@ -139,6 +149,8 @@ impl Project {
                 reported: attention.into_iter().collect(),
                 merged_reported: merged,
                 busy_since: (agent_status == AgentStatus::Busy).then_some(now),
+                idle_since: None,
+                idle_reported: agent_status == AgentStatus::Idle,
             };
             let Some(snapshot) = self.mission_notes.snapshots.get_mut(&issue.id) else {
                 self.mission_notes
@@ -176,6 +188,25 @@ impl Project {
                     mission.id.clone(),
                     format!("{card}: agent finished after {minutes} min").into(),
                 ));
+                snapshot.idle_reported = true;
+            }
+            if agent_status == AgentStatus::Idle && column != Column::Done {
+                let since = *snapshot.idle_since.get_or_insert(now);
+                let idle = now.saturating_sub(since);
+                if !snapshot.idle_reported && idle >= IDLE_AFTER.as_secs() {
+                    notes.push((
+                        mission.id.clone(),
+                        format!(
+                            "{card}: agent idle for {} min, waiting for input",
+                            idle / 60
+                        )
+                        .into(),
+                    ));
+                    snapshot.idle_reported = true;
+                }
+            } else if agent_status != AgentStatus::Idle {
+                snapshot.idle_since = None;
+                snapshot.idle_reported = false;
             }
 
             if column != snapshot.column {

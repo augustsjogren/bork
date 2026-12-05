@@ -102,6 +102,50 @@ fn a_member_whose_session_vanishes_mid_run_is_noted() {
 }
 
 #[test]
+fn a_member_left_idle_after_a_short_run_is_noted_once() {
+    let mut app = mission_notes_app();
+    let idle_after = crate::mission_notes::IDLE_AFTER.as_secs();
+    app.project_mut().collect_mission_notes_at(0);
+
+    set_status(&mut app, 0, AgentStatus::Busy);
+    app.project_mut().collect_mission_notes_at(100);
+    set_status(&mut app, 0, AgentStatus::Idle);
+    app.project_mut().collect_mission_notes_at(130);
+    app.project_mut()
+        .collect_mission_notes_at(130 + idle_after - 1);
+    assert_eq!(
+        app.project_mut()
+            .take_due_mission_notes(std::time::Instant::now()),
+        crate::mission_notes::DueNotes::default()
+    );
+    app.project_mut().collect_mission_notes_at(130 + idle_after);
+    app.project_mut()
+        .collect_mission_notes_at(130 + 10 * idle_after);
+    let due = app
+        .project_mut()
+        .take_due_mission_notes(std::time::Instant::now());
+
+    assert_eq!(
+        written(&due),
+        vec!["bork-2: agent idle for 2 min, waiting for input"]
+    );
+}
+
+#[test]
+fn a_member_idle_when_the_board_starts_is_not_noted() {
+    let mut app = mission_notes_app();
+    set_status(&mut app, 0, AgentStatus::Idle);
+    app.project_mut().collect_mission_notes_at(0);
+    app.project_mut().collect_mission_notes_at(10_000);
+
+    assert_eq!(
+        app.project_mut()
+            .take_due_mission_notes(std::time::Instant::now()),
+        crate::mission_notes::DueNotes::default()
+    );
+}
+
+#[test]
 fn a_member_agent_going_idle_after_a_long_run_is_noted() {
     let mut app = mission_notes_app();
     let long_run = crate::mission_notes::LONG_RUN.as_secs();
