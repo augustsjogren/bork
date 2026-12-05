@@ -159,6 +159,18 @@ impl Project {
                 notes.push((mission.id.clone(), format!("{card}: PR opened").into()));
             }
             snapshot.pr_number = pr_number.or(snapshot.pr_number);
+            // A session that vanished mid-run (crash, killed pane, closed
+            // tab) would otherwise leave the card silently stopped.
+            if agent_status == AgentStatus::Stopped
+                && snapshot.busy_since.is_some()
+                && column != Column::Done
+                && !moved_by_user
+            {
+                notes.push((
+                    mission.id.clone(),
+                    format!("{card}: agent stopped while working").into(),
+                ));
+            }
             if let Some(minutes) = finished_run(snapshot, agent_status, now) {
                 notes.push((
                     mission.id.clone(),
