@@ -184,7 +184,8 @@ fn spawn_agent_status_worker(
         let mut cache = AgentStatusCache::default();
         loop {
             wait_while_suspended(&suspended);
-            let agent_statuses = cache.read(&status_dir);
+            let mut agent_statuses = cache.read(&status_dir);
+            external::mux::overlay_native_statuses(&mut agent_statuses);
             if tx.send(agent_statuses).is_err() {
                 break;
             }

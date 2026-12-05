@@ -62,6 +62,16 @@ pub fn watch_sessions(wake: std::sync::mpsc::Sender<()>) {
     }
 }
 
+/// Lay Rex's program status records over agent statuses read from the hook
+/// files. No-op under tmux, which has none.
+pub fn overlay_native_statuses(
+    statuses: &mut std::collections::HashMap<String, crate::types::AgentStatusInfo>,
+) {
+    if backend() == Backend::Rex {
+        rex::overlay_native_statuses(statuses);
+    }
+}
+
 /// How long the session poller sleeps between polls: Rex's event stream
 /// wakes it on changes, so it only needs a slow safety net.
 pub fn session_poll_interval() -> std::time::Duration {
