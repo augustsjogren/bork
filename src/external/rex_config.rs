@@ -36,7 +36,35 @@ rex.action{
   end,
 }
 
-rex.bind("ctrl+q", "bork_board")"#;
+rex.bind("ctrl+q", "bork_board")
+
+local function bork_exe()
+  for _, path in ipairs({ "/opt/homebrew/bin/bork", "/usr/local/bin/bork" }) do
+    local f = io.open(path, "r")
+    if f then f:close(); return path end
+  end
+  return "bork"
+end
+
+rex.action{
+  name  = "bork_new_card",
+  title = "New bork Card…",
+  run   = function(ctx, args)
+    local bork = bork_exe()
+    local listed = rex.exec({ bork, "project", "list" })
+    if not listed or not listed.ok then return end
+    local items = {}
+    for name, path in listed.stdout:gmatch("(%S+) %((.-)%)") do
+      table.insert(items, { id = path, title = name, subtitle = path })
+    end
+    if #items == 0 then return end
+    local root = rex.ui.pick{ title = "Project", items = items }
+    if not root then return end
+    local title = rex.ui.input{ title = "New card" }
+    if not title or title == "" then return end
+    rex.exec({ bork, "issue", "create", title }, { cwd = root })
+  end,
+}"#;
 
 /// Rex's config file: `REX_CONFIG`, else `rex/init.lua` in the config dir.
 fn config_path() -> PathBuf {

@@ -506,7 +506,7 @@ bork can host agent sessions in [Rex](https://www.superlogical.com/rex) instead 
 multiplexer = "auto"   # "tmux" (default), "rex", or "auto": Rex when bork runs in a Rex terminal outside tmux
 ```
 
-With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper, each card's agent gets its own Rex session with a tab named after the issue, and opening a card switches the Rex app to that session. bork records the board's session in `~/.config/bork/rex-board-session`. To switch back with Ctrl+q, run `bork install`: when `rex` is on `PATH`, it writes the binding below into Rex's `init.lua` (`REX_CONFIG`, else `~/.config/rex/init.lua`) between `-- >>> bork` and `-- <<< bork <<<` markers and reloads Rex's config. `bork uninstall` removes the block. If the file already defines `bork_board` outside the markers, `bork install` leaves it alone.
+With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper, each card's agent gets its own Rex session with a tab named after the issue, and opening a card switches the Rex app to that session. bork records the board's session in `~/.config/bork/rex-board-session`. To switch back with Ctrl+q, run `bork install`: when `rex` is on `PATH`, it writes the binding below into Rex's `init.lua` (`REX_CONFIG`, else `~/.config/rex/init.lua`) between `-- >>> bork` and `-- <<< bork <<<` markers and reloads Rex's config. The block also adds a `New bork Card…` action to Rex's command palette (project picker, then a title). `bork uninstall` removes the block. If the file already defines `bork_board` outside the markers, `bork install` leaves it alone.
 
 ```lua
 local bork_board_file = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/bork/rex-board-session"
@@ -530,6 +530,34 @@ rex.action{
 }
 
 rex.bind("ctrl+q", "bork_board")
+
+local function bork_exe()
+  for _, path in ipairs({ "/opt/homebrew/bin/bork", "/usr/local/bin/bork" }) do
+    local f = io.open(path, "r")
+    if f then f:close(); return path end
+  end
+  return "bork"
+end
+
+rex.action{
+  name  = "bork_new_card",
+  title = "New bork Card…",
+  run   = function(ctx, args)
+    local bork = bork_exe()
+    local listed = rex.exec({ bork, "project", "list" })
+    if not listed or not listed.ok then return end
+    local items = {}
+    for name, path in listed.stdout:gmatch("(%S+) %((.-)%)") do
+      table.insert(items, { id = path, title = name, subtitle = path })
+    end
+    if #items == 0 then return end
+    local root = rex.ui.pick{ title = "Project", items = items }
+    if not root then return end
+    local title = rex.ui.input{ title = "New card" }
+    if not title or title == "" then return end
+    rex.exec({ bork, "issue", "create", title }, { cwd = root })
+  end,
+}
 ```
 
 The board also keeps Rex's sidebar in step: its agent sessions sit right after the board's session in column order, with Done collapsed. Cards that need you (failing checks, requested changes, a waiting agent) are reported to Rex as blocked tasks on the board's tab with `OSC 7501`, so Rex marks the board in its session picker and tab header.
