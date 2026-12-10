@@ -88,6 +88,32 @@ fn failing_checks_run_checks_failed_each_time_they_start_failing() {
 }
 
 #[test]
+fn conflicts_run_pr_conflicting_once_per_conflict_even_behind_failing_checks() {
+    use crate::types::MergeBlocker;
+    let mut app = hooks_app(&[(HookEvent::PrConflicting, "echo conflicting")]);
+    let mut pr = test_pr(7, "feature");
+    pr.checks = Some(crate::types::ChecksStatus::Failure);
+    link_own_pr(&mut app, pr);
+    app.project_mut().collect_hook_runs(0);
+
+    let mut ran = Vec::new();
+    // GitHub reports UNKNOWN (Computing) after every push, which says
+    // nothing about the conflict.
+    for blocker in [
+        Some(MergeBlocker::Conflicts),
+        Some(MergeBlocker::Computing),
+        Some(MergeBlocker::Conflicts),
+        None,
+        Some(MergeBlocker::Conflicts),
+    ] {
+        app.project_mut().live.user_prs[0].merge_blocker = blocker;
+        ran.push(app.project_mut().collect_hook_runs(0).len());
+    }
+
+    assert_eq!(ran, vec![1, 0, 0, 0, 1]);
+}
+
+#[test]
 fn an_agent_going_idle_runs_agent_finished_with_the_run_length() {
     let mut app = hooks_app(&[(HookEvent::AgentFinished, "echo done")]);
     set_status(&mut app, 0, AgentStatus::Busy);
@@ -152,4 +178,31 @@ fn a_pr_opened_ready_for_review_runs_pr_opened_and_pr_ready() {
 
     let events: Vec<_> = runs.iter().map(|run| run.event).collect();
     assert_eq!(events, vec![HookEvent::PrOpened, HookEvent::PrReady]);
+}
+
+#[test]
+fn a_review_card_runs_review_requested_when_imported_or_brought_back_but_not_at_startup() {
+    let mut app = hooks_app(&[(HookEvent::ReviewRequested, "echo review")]);
+    let review = |id: &str| issue_linked_to_pr(id, 7, Some(PrImportSource::ReviewRequested));
+    app.project_mut().issues.push(review("bork-2"));
+    let at_startup = app.project_mut().collect_hook_runs(0).len();
+
+    app.project_mut().issues.push(review("bork-3"));
+    app.project_mut()
+        .issues
+        .push(issue_linked_to_pr("bork-4", 8, None));
+    let imported: Vec<_> = app
+        .project_mut()
+        .collect_hook_runs(0)
+        .iter()
+        .map(|run| run.issue_id.clone())
+        .collect();
+    app.project_mut().issues[1].column = Column::Done;
+    app.project_mut().collect_hook_runs(0);
+    app.project_mut().issues[1].column = Column::CodeReview;
+    let brought_back = app.project_mut().collect_hook_runs(0).len();
+
+    assert_eq!(at_startup, 0);
+    assert_eq!(imported, vec!["bork-3"]);
+    assert_eq!(brought_back, 1);
 }

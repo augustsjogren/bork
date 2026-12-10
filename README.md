@@ -547,9 +547,11 @@ agent_finished    = 'if [ "$BORK_RUN_SECS" -gt 600 ]; then say "$BORK_ISSUE_ID i
 | `pr_merged` | the card's PR merges |
 | `checks_failed` | checks on your own open PR start failing (again after they passed) |
 | `changes_requested` | a reviewer requests changes on your own open PR |
+| `pr_conflicting` | your own open PR (draft or not) starts conflicting with its base branch, even while checks fail or changes are requested |
 | `needs_you` | the card has a new reason to need you (once per reason until the card changes column) |
 | `card_moved` | the card changes column, by any means |
 | `agent_finished` | the card's agent goes idle after a run |
+| `review_requested` | a review card lands in Code Review: imported for a new request while bork runs, or brought back when you're asked again |
 
 Every hook gets `BORK_EVENT`, `BORK_ISSUE_ID`, `BORK_ISSUE_TITLE`, `BORK_PROJECT`, `BORK_PROJECT_ROOT`, `BORK_AGENT_SESSION` (the card's agent session name) and `BORK_COLUMN`, plus `BORK_WORKTREE`, `BORK_BRANCH`, `BORK_PR_NUMBER` and `BORK_PR_URL` when the card has them. `card_moved` adds `BORK_FROM_COLUMN`, `needs_you` adds `BORK_REASON` and `agent_finished` adds `BORK_RUN_SECS`.
 

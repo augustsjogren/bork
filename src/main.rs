@@ -1937,7 +1937,7 @@ fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
 enum HooksCommand {
     /// Run an event's hook for a card now, with the variables bork gives it
     Fire {
-        /// Event (pr_opened, pr_ready, pr_merged, checks_failed, changes_requested, needs_you, card_moved, agent_finished)
+        /// Event (pr_opened, pr_ready, pr_merged, checks_failed, changes_requested, needs_you, card_moved, agent_finished, review_requested)
         event: String,
 
         /// Card to run it for (e.g. bork-3)
