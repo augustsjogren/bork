@@ -31,6 +31,22 @@ impl Project {
             .collect()
     }
 
+    /// Open PRs by someone else that name you as a requested reviewer.
+    pub fn prs_requesting_my_review(&self) -> HashSet<u32> {
+        let Some(me) = self.live.github_user.as_deref() else {
+            return HashSet::new();
+        };
+        self.live
+            .review_requested_prs
+            .iter()
+            .filter(|pr| {
+                !pr.author.eq_ignore_ascii_case(me)
+                    && pr.requested_reviewers.iter().any(|login| login == me)
+            })
+            .map(|pr| pr.number)
+            .collect()
+    }
+
     pub fn review_pending_for(&self, number: u32) -> bool {
         self.live
             .review_requested_prs

@@ -1630,6 +1630,40 @@ impl Project {
             }
         }
 
+        // Your own card can hold a PR that later asks for your review, e.g.
+        // when a teammate takes the work over. Bring it back from Done once
+        // per request; review-request imports are handled above.
+        if self.live.review_prs_ready == Some(true) {
+            let asking_me = self.prs_requesting_my_review();
+            for issue in &mut self.issues {
+                if issue.github_stack.is_some()
+                    || issue.primary_pr_import_source() == Some(PrImportSource::ReviewRequested)
+                {
+                    continue;
+                }
+                issue
+                    .review_reopened_prs
+                    .retain(|number| asking_me.contains(number));
+                let new: Vec<u32> = issue
+                    .github_pr_links
+                    .iter()
+                    .map(|link| link.number)
+                    .filter(|number| {
+                        asking_me.contains(number) && !issue.review_reopened_prs.contains(number)
+                    })
+                    .collect();
+                if new.is_empty() {
+                    continue;
+                }
+                issue.review_reopened_prs.extend(new);
+                if issue.column == Column::Done {
+                    issue.column = Column::CodeReview;
+                    issue.done_at = None;
+                    reopened += 1;
+                }
+            }
+        }
+
         // A PR whose head branch carries an existing card's id belongs to that
         // card. The import dedup below skips such PRs to avoid a duplicate
         // card, but skipping alone drops the association — a card with no
@@ -2598,6 +2632,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         stack_review_import: _,
         linked_issues: _,
         parked_after_pr_close: _,
+        review_reopened_prs: _,
         // Merged field-wise in merge_cloud_fields().
         cloud: _,
         mission_id: _,
@@ -2652,6 +2687,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(stack_review_import);
     merge_field!(linked_issues);
     merge_field!(parked_after_pr_close);
+    merge_field!(review_reopened_prs);
     merge_field!(mission_id);
     merge_field!(mission_notes_off);
 

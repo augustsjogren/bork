@@ -673,6 +673,12 @@ pub struct Issue {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parked_after_pr_close: bool,
 
+    /// Linked PRs whose review request for you already brought this card
+    /// back from Done, so moving it to Done again sticks. A number drops out
+    /// once its request is gone, and a later request reopens the card again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_reopened_prs: Vec<u32>,
+
     // --- Legacy singular fields (read-only, for migration from old state.json) ---
     #[serde(default, skip_serializing)]
     pub session_id: Option<String>,
@@ -752,6 +758,7 @@ impl Issue {
             linked_issues: Vec::new(),
             cloud: None,
             parked_after_pr_close: false,
+            review_reopened_prs: Vec::new(),
             mission_id: None,
             mission_notes_off: false,
             session_id: None,

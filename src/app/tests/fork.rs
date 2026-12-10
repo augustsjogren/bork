@@ -605,3 +605,59 @@ fn unchanged_poll_reports_no_change() {
 
     assert!(!apply_git_poll(&mut live, poll(&[("a", DIRTY)], &["a"])));
 }
+
+/// Your own card, finished in Done, holding PR 7, which someone else opened
+/// and which now asks `testuser` for a review.
+fn own_done_card_asked_to_review() -> App {
+    let mut existing = test_issue("bork-1", Column::Done);
+    existing.done_at = Some(1);
+    existing.github_pr_links = vec![LinkedGithubPr {
+        number: 7,
+        imported: false,
+        import_source: None,
+    }];
+    let mut app = test_app(vec![existing]);
+    let mut pr = test_pr(7, "feature");
+    pr.author = "teammate".into();
+    pr.requested_reviewers = vec!["testuser".into()];
+    let live = &mut app.project_mut().live;
+    live.github_user = Some("testuser".into());
+    live.review_requested_prs = vec![pr];
+    live.review_prs_ready = Some(true);
+    live.pr_poll_done = true;
+    app
+}
+
+#[test]
+fn a_done_card_whose_pr_asks_for_your_review_returns_to_code_review() {
+    let mut app = own_done_card_asked_to_review();
+    app.project_mut().sync_prs_as_issues();
+
+    let issue = &app.project().issues[0];
+    assert_eq!(issue.column, Column::CodeReview);
+    assert_eq!(issue.done_at, None);
+    assert_eq!(app.project().issues.len(), 1, "no second review card");
+}
+
+#[test]
+fn a_reopened_card_moved_back_to_done_stays_there() {
+    let mut app = own_done_card_asked_to_review();
+    app.project_mut().sync_prs_as_issues();
+    app.project_mut().issues[0].column = Column::Done;
+    app.project_mut().sync_prs_as_issues();
+
+    assert_eq!(app.project().issues[0].column, Column::Done);
+}
+
+#[test]
+fn a_later_review_request_reopens_the_card_again() {
+    let mut app = own_done_card_asked_to_review();
+    app.project_mut().sync_prs_as_issues();
+    app.project_mut().issues[0].column = Column::Done;
+    let pr = app.project_mut().live.review_requested_prs.remove(0);
+    app.project_mut().sync_prs_as_issues();
+    app.project_mut().live.review_requested_prs = vec![pr];
+    app.project_mut().sync_prs_as_issues();
+
+    assert_eq!(app.project().issues[0].column, Column::CodeReview);
+}
