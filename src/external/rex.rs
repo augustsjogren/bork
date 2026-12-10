@@ -441,6 +441,37 @@ pub fn send_keys(target: &str, keys: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Delay between typing a line and pressing Enter, matching tmux's
+/// `type_line`, so agent TUIs that debounce paste-like input see the text
+/// before the submit.
+const TYPE_LINE_SUBMIT_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+pub fn type_line(target: &str, text: &str) -> Result<(), AppError> {
+    let pane = resolve_pane(target)?;
+    pane.run(&["send"], &["--", text])?;
+    std::thread::sleep(TYPE_LINE_SUBMIT_DELAY);
+    pane.run(&["send-key"], &["enter"])?;
+    Ok(())
+}
+
+/// A session's agent pane is its first window's first block.
+pub fn agent_pane(session: &str) -> String {
+    session.to_string()
+}
+
+pub fn current_session() -> Option<String> {
+    let block = current_block()?;
+    let snapshot = Snapshot::load().ok()?;
+    snapshot
+        .session_of_block(&block)
+        .map(|session| session.label.clone())
+}
+
+/// Always false: Rex doesn't report which session an app is showing.
+pub fn session_attached(_session: &str) -> bool {
+    false
+}
+
 /// File in bork's global config dir holding the board's Rex session ID, for
 /// the `bork_board` action in the user's Rex config to switch back to.
 pub const BOARD_SESSION_FILE: &str = "rex-board-session";

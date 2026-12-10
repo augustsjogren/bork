@@ -377,16 +377,6 @@ pub fn agent_pane(session: &str) -> String {
     format!("{session}:^.{{top-left}}")
 }
 
-const SHELLS: &[&str] = &[
-    "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
-];
-
-/// Whether a `pane_current_command` is an interactive shell (login shells
-/// show with a leading `-`).
-pub fn is_shell(command: &str) -> bool {
-    SHELLS.contains(&command.trim_start_matches('-'))
-}
-
 /// The session the calling process runs in, when it runs inside tmux.
 pub fn current_session() -> Option<String> {
     std::env::var_os("TMUX")?;

@@ -159,6 +159,34 @@ pub fn send_keys(session: &str, keys: &str) -> Result<(), AppError> {
     }
 }
 
+pub fn type_line(target: &str, text: &str) -> Result<(), AppError> {
+    match backend() {
+        Backend::Tmux => tmux::type_line(target, text),
+        Backend::Rex => rex::type_line(target, text),
+    }
+}
+
+pub fn agent_pane(session: &str) -> String {
+    match backend() {
+        Backend::Tmux => tmux::agent_pane(session),
+        Backend::Rex => rex::agent_pane(session),
+    }
+}
+
+pub fn current_session() -> Option<String> {
+    match backend() {
+        Backend::Tmux => tmux::current_session(),
+        Backend::Rex => rex::current_session(),
+    }
+}
+
+pub fn session_attached(session: &str) -> bool {
+    match backend() {
+        Backend::Tmux => tmux::session_attached(session),
+        Backend::Rex => rex::session_attached(session),
+    }
+}
+
 pub fn pane_current_command(target: &str) -> Option<String> {
     match backend() {
         Backend::Tmux => tmux::pane_current_command(target),
