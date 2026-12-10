@@ -72,6 +72,7 @@ src/
 ├── issue_plan.rs     # Save an issue's plan before its worktree is removed; drop `plans/<id>/` on purge
 ├── mission_notes.rs  # Notes about mission members: collect, write to plans/<id>/notes.md, nudge mission control
 ├── inbox.rs          # `bork msg` mailboxes (.bork/inbox/<id>.jsonl), idle nudges, link events between linked cards
+├── event_hooks.rs    # `[hooks]` shell commands run on card changes (focused project only), one at a time
 ├── backup/           # Backups (library; `bork backup` CLI in main.rs is a thin layer)
 │   ├── mod.rs        # Selection, plan/run (one tar.gz, skip when unchanged), is_due, save_issue_plan
 │   ├── config.rs     # `[backup]`: enabled (project file), path (global file)
@@ -246,6 +247,10 @@ The dialog picker uses multi-select in Attach mode (Enter toggles, Backspace rem
 ## Card messages
 
 `bork msg send <card> <text>` appends to `.bork/inbox/<id>.jsonl`; `bork msg read` (default: `BORK_ISSUE_ID`) prints and marks read through a byte offset in `<id>.read`. Claude's `UserPromptSubmit` hook runs `bork msg read --hook` so unread messages reach the agent on its next prompt; every 2s `inbox::deliver` also types a one-line nudge into an idle agent (once per `NUDGE_INTERVAL`, never while a client is attached, via `ops::type_into_agent`). Linked cards (`linked_issues`) message each other when a PR opens or merges or a card moves to Code Review/Done (`Project::send_link_events`, first sight only records a snapshot); two members of one mission skip this, since mission notes cover them. A mission member whose session vanishes while it was busy gets an "agent stopped while working" mission note, and one left idle for `IDLE_AFTER` (2 min) after a run the board saw gets an "agent idle" note once.
+
+## Event hooks
+
+`[hooks]` in either config layer maps an event (`pr_opened`, `pr_merged`, `checks_failed`, `changes_requested`, `needs_you`, `card_moved`, `agent_finished`) to a shell command (`AppConfig.hooks`, merged per event; an empty command turns a global hook off). Every 2s (`STATE_POLL_TICKS`), once PRs are polled, `event_hooks::fire` compares each card of the focused project with its snapshot (`Project::collect_hook_runs`, the same first-sight rule as mission notes) and queues a `HookRun` per change with a command; other projects drop their snapshots so refocusing never replays. `checks_failed` and `changes_requested` read `pr_attention` (own open PRs) and run on every rising edge; `needs_you` runs once per reason until the card changes column. One background thread runs hooks one at a time via `sh -c` in the card's worktree (or project root) with `BORK_*` variables, kills the process group after 60s and logs failures to `.bork/errors.log`. `HookRunner::stop` on quit kills the running hook's group and drops the queue. Hooks get `BORK_ISSUE_ID` on purpose (CLI commands act as the card) but not `BORK_SESSION`/`BORK_STATUS_DIR`, which the agent status hooks write through; the session name is `BORK_AGENT_SESSION`. Hooks never launch agents themselves.
 
 ## Issue Links
 

@@ -183,10 +183,12 @@ impl Project {
                     format!("{card}: agent stopped while working").into(),
                 ));
             }
-            if let Some(minutes) = finished_run(snapshot, agent_status, now) {
+            let long_run = finished_run(&mut snapshot.busy_since, agent_status, now)
+                .filter(|secs| *secs >= LONG_RUN.as_secs());
+            if let Some(secs) = long_run {
                 notes.push((
                     mission.id.clone(),
-                    format!("{card}: agent finished after {minutes} min").into(),
+                    format!("{card}: agent finished after {} min", secs / 60).into(),
                 ));
                 snapshot.idle_reported = true;
             }
@@ -380,21 +382,25 @@ impl Project {
     }
 }
 
-/// Track the card's agent run, returning its length in minutes when a run of
-/// at least `LONG_RUN` just ended with the agent idle.
-fn finished_run(snapshot: &mut MemberSnapshot, status: AgentStatus, now: u64) -> Option<u64> {
+/// Track a card's agent run in `busy_since` (unix seconds), returning its
+/// length in seconds when a run just ended with the agent idle. Permission
+/// prompts pause the run rather than end it.
+pub(crate) fn finished_run(
+    busy_since: &mut Option<u64>,
+    status: AgentStatus,
+    now: u64,
+) -> Option<u64> {
     match status {
         AgentStatus::Busy => {
-            snapshot.busy_since.get_or_insert(now);
+            busy_since.get_or_insert(now);
             None
         }
         AgentStatus::WaitingPermission | AgentStatus::WaitingApproval => None,
         AgentStatus::Idle | AgentStatus::WaitingInput => {
-            let ran = now.saturating_sub(snapshot.busy_since.take()?);
-            (ran >= LONG_RUN.as_secs()).then_some(ran / 60)
+            Some(now.saturating_sub(busy_since.take()?))
         }
         AgentStatus::Stopped | AgentStatus::Error => {
-            snapshot.busy_since = None;
+            *busy_since = None;
             None
         }
     }
@@ -418,7 +424,7 @@ pub fn nudge_text(mission_id: &str) -> String {
     )
 }
 
-fn attention_note(attention: Attention) -> &'static str {
+pub(crate) fn attention_note(attention: Attention) -> &'static str {
     match attention {
         Attention::ReadyToMerge => "PR ready to merge",
         Attention::ChecksFailing => "checks failing",

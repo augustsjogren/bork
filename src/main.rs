@@ -7,6 +7,7 @@ mod cloud;
 mod config;
 mod dialog_state;
 mod error;
+mod event_hooks;
 mod external;
 mod github_poll;
 mod global_config;
@@ -3473,6 +3474,7 @@ fn run_tui() -> anyhow::Result<()> {
     // that stays wrong would otherwise re-raise the same warning forever.
     let mut last_linear_error: Option<String> = None;
     let mut state_poll_counter: usize = 0;
+    let hook_runner = event_hooks::HookRunner::spawn();
     // Cleared if the backup worker thread dies (a panic), so a pending
     // "back up now" doesn't spin forever.
     let mut backup_worker_alive = true;
@@ -4123,6 +4125,9 @@ fn run_tui() -> anyhow::Result<()> {
 
             linear_start::sync_linear_lookup(&app, &shared.linear_lookup);
             missions::deliver_mission_notes(&mut app);
+            for run in event_hooks::due_runs(&mut app, app::unix_now()) {
+                hook_runner.queue(run);
+            }
             inbox::deliver(&app);
 
             // The 48h backup warning depends on the clock, not on a worker
@@ -4212,6 +4217,7 @@ fn run_tui() -> anyhow::Result<()> {
 
     shared.shutdown.store(true, Ordering::Relaxed);
     finish_backup_before_quit(&mut terminal, &mut app);
+    hook_runner.stop();
 
     for project in &mut app.projects {
         if project.state_dirty {

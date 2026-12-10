@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use crate::event_hooks::HookEvent;
 use crate::global_config::global_config_dir;
 use crate::toml_lite::{self, Table};
 use crate::types::{AgentKind, AgentMode, DeletedIssue, Issue, IssueKind};
@@ -85,6 +86,11 @@ pub struct AppConfig {
     /// [`AppConfig::launch_args_for`] to resolve mode-specific args.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub agent_launch: HashMap<AgentKind, AgentLaunchConfig>,
+    /// Shell commands from `[hooks]`, run when a card on the focused board
+    /// changes (see `event_hooks`). Each event is set or overridden on its
+    /// own, so a project can add one hook and keep the global others.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hooks: BTreeMap<HookEvent, String>,
 }
 
 /// User-controlled invocation args for a single agent, with optional
@@ -208,6 +214,7 @@ impl Default for AppConfig {
             cloud_agents: false,
             popup_max_width_cols: DEFAULT_POPUP_MAX_WIDTH_COLS,
             agent_launch: HashMap::new(),
+            hooks: BTreeMap::new(),
         }
     }
 }
@@ -350,6 +357,8 @@ pub struct PartialConfig {
     pub popup_max_width_cols: Option<u64>,
     /// Per-agent launch overrides parsed from `[agent.<name>]` sections.
     pub agent_launch: HashMap<AgentKind, PartialAgentLaunch>,
+    /// Commands parsed from the `[hooks]` section.
+    pub hooks: BTreeMap<HookEvent, String>,
 }
 
 /// Partial layer for a single agent's launch config. `None` fields are
@@ -392,6 +401,8 @@ impl PartialConfig {
             let merged = agent_launch.remove(&kind).unwrap_or_default().merge(layer);
             agent_launch.insert(kind, merged);
         }
+        let mut hooks = self.hooks;
+        hooks.extend(other.hooks);
         PartialConfig {
             project_name: other.project_name.or(self.project_name),
             agent_kind: other.agent_kind.or(self.agent_kind),
@@ -427,6 +438,7 @@ impl PartialConfig {
             cloud_agents: other.cloud_agents.or(self.cloud_agents),
             popup_max_width_cols: other.popup_max_width_cols.or(self.popup_max_width_cols),
             agent_launch,
+            hooks,
         }
     }
 }
@@ -498,6 +510,7 @@ fn materialize(merged: PartialConfig, project_root: &Path) -> AppConfig {
             .popup_max_width_cols
             .unwrap_or(DEFAULT_POPUP_MAX_WIDTH_COLS),
         agent_launch,
+        hooks: merged.hooks,
     }
 }
 
@@ -661,7 +674,20 @@ fn partial_from_table(table: &Table) -> PartialConfig {
         cloud_agents,
         popup_max_width_cols,
         agent_launch,
+        hooks: collect_hooks(table),
     }
+}
+
+/// Read `hooks.<event>` keys. An empty command is kept, so a project can
+/// turn off a hook set in the global file; it is never run.
+fn collect_hooks(table: &Table) -> BTreeMap<HookEvent, String> {
+    table
+        .iter()
+        .filter_map(|(key, value)| {
+            let event = HookEvent::parse(key.strip_prefix("hooks.")?)?;
+            Some((event, value.as_str()?.to_string()))
+        })
+        .collect()
 }
 
 /// Scan dotted keys of the form `agent.<name>.args` and
@@ -1200,6 +1226,27 @@ teardown_script = "docker compose down"
         let cfg = merge_to_app("", "");
         assert!(cfg.setup_script.is_none());
         assert!(cfg.teardown_script.is_none());
+    }
+
+    #[test]
+    fn merge_hooks_per_event_so_a_project_overrides_or_clears_one() {
+        let cfg = merge_to_app(
+            "[hooks]\npr_merged = \"global-merged\"\ncard_moved = \"global-moved\"\nchecks_failed = \"global-failed\"\nnot_an_event = \"x\"\n",
+            "[hooks]\npr_merged = \"project-merged\"\ncard_moved = \"\"\n",
+        );
+        let hooks: Vec<(&str, &str)> = cfg
+            .hooks
+            .iter()
+            .map(|(event, command)| (event.name(), command.as_str()))
+            .collect();
+        assert_eq!(
+            hooks,
+            vec![
+                ("pr_merged", "project-merged"),
+                ("checks_failed", "global-failed"),
+                ("card_moved", ""),
+            ]
+        );
     }
 
     #[test]

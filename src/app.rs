@@ -21,6 +21,7 @@ const MAX_CLEANUP_ATTEMPTS: u32 = 5;
 
 use crate::attention::Attention;
 use crate::config::{AppConfig, AppState, DEFAULT_REVIEW_PROMPT};
+use crate::event_hooks::HookSnapshots;
 use crate::external::git::PollClass;
 use crate::external::linear::{LinearIssue, LinearProject};
 use crate::mission_notes::MissionNotes;
@@ -274,6 +275,8 @@ pub struct Project {
     pub handoffs_requested: HashMap<String, Option<String>>,
     /// Notes for mission control about its members, see `collect_mission_notes`.
     pub mission_notes: MissionNotes,
+    /// How each card looked at the last hook check, see `collect_hook_runs`.
+    pub hook_snapshots: HookSnapshots,
     pub linear_available: bool,
     pub tuicr_available: bool,
     pub github_available: bool,
@@ -360,6 +363,7 @@ impl Project {
             worktrees_in_flight: HashSet::new(),
             handoffs_requested: HashMap::new(),
             mission_notes: MissionNotes::default(),
+            hook_snapshots: HookSnapshots::default(),
             linear_available: false,
             tuicr_available: false,
             github_available: false,
@@ -1322,7 +1326,7 @@ impl Project {
 
     /// Only the owner's own open, non-draft PRs. A review-requested card
     /// waiting for its first review is the board's ordinary workload.
-    fn pr_attention(&self, issue: &Issue) -> Option<Attention> {
+    pub(crate) fn pr_attention(&self, issue: &Issue) -> Option<Attention> {
         let pr = self.pr_for(issue)?;
         let mine = self.live.user_prs.iter().any(|own| own.number == pr.number);
         if pr.state != PrState::Open || pr.is_draft || !mine {
@@ -3924,6 +3928,7 @@ mod tests {
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
 
     mod activity;
+    mod event_hooks;
     mod fork;
     mod linear_start;
     mod missions;
@@ -3959,6 +3964,7 @@ mod tests {
             cloud_agents: false,
             popup_max_width_cols: crate::config::DEFAULT_POPUP_MAX_WIDTH_COLS,
             agent_launch: std::collections::HashMap::new(),
+            hooks: std::collections::BTreeMap::new(),
         }
     }
 
@@ -8692,6 +8698,7 @@ mod tests {
             cloud_agents: false,
             popup_max_width_cols: crate::config::DEFAULT_POPUP_MAX_WIDTH_COLS,
             agent_launch: std::collections::HashMap::new(),
+            hooks: std::collections::BTreeMap::new(),
         }
     }
 

@@ -371,7 +371,7 @@ Bork uses a single config schema in two layered locations. Project values overri
 
 `<project>` is the container directory containing `main/` and your issue worktrees. If `XDG_CONFIG_HOME` is set, the global file lives at `$XDG_CONFIG_HOME/bork/config.toml` instead.
 
-Jump to [default agent and mode](#default-agent-and-mode), [available agents](#choose-which-agents-a-project-can-use), [default launch flags](#default-flags-for-agent-launches), or [worktree scripts](#worktree-setup--teardown-scripts).
+Jump to [default agent and mode](#default-agent-and-mode), [available agents](#choose-which-agents-a-project-can-use), [default launch flags](#default-flags-for-agent-launches), [worktree scripts](#worktree-setup--teardown-scripts), or [event hooks](#event-hooks).
 
 ### Common Configuration Examples
 
@@ -528,6 +528,33 @@ teardown_script = "docker compose down"
 ```
 
 Both keys accept a single shell command line and can live in either config layer. Scripts should be idempotent — setup may run again if a session is recreated for an existing worktree.
+
+### Event Hooks
+
+Hooks run a shell command when a card on the focused board changes. Set them in a `[hooks]` section in either config layer. Each event is set on its own, so a project can override one global hook and keep the others, and an empty command turns a global hook off for that project.
+
+```toml
+[hooks]
+checks_failed     = 'bork msg send "$BORK_ISSUE_ID" "CI is failing on your PR, please fix it"'
+pr_merged         = 'terminal-notifier -message "$BORK_ISSUE_TITLE merged"'
+agent_finished    = 'if [ "$BORK_RUN_SECS" -gt 600 ]; then say "$BORK_ISSUE_ID is done"; fi'
+```
+
+| Event | Runs when |
+|-------|-----------|
+| `pr_opened` | the card gets its first PR |
+| `pr_merged` | the card's PR merges |
+| `checks_failed` | checks on your own open PR start failing (again after they passed) |
+| `changes_requested` | a reviewer requests changes on your own open PR |
+| `needs_you` | the card has a new reason to need you (once per reason until the card changes column) |
+| `card_moved` | the card changes column, by any means |
+| `agent_finished` | the card's agent goes idle after a run |
+
+Every hook gets `BORK_EVENT`, `BORK_ISSUE_ID`, `BORK_ISSUE_TITLE`, `BORK_PROJECT`, `BORK_PROJECT_ROOT`, `BORK_AGENT_SESSION` (the card's agent session name) and `BORK_COLUMN`, plus `BORK_WORKTREE`, `BORK_BRANCH`, `BORK_PR_NUMBER` and `BORK_PR_URL` when the card has them. `card_moved` adds `BORK_FROM_COLUMN`, `needs_you` adds `BORK_REASON` and `agent_finished` adds `BORK_RUN_SECS`.
+
+`BORK_ISSUE_ID` is the same variable agent sessions get, so `bork` commands in a hook act as the card: `bork msg send "$BORK_ISSUE_ID" …` reaches its agent, and `bork issue start` links the new card to it (or adds it to the mission, when the card is one).
+
+Hooks run in the card's worktree, or the project root when it has none. They only run while the TUI is open, and only for the focused project. Changes made while bork was closed, or while the project was out of focus, are not replayed. Hooks run one at a time on a background thread, so a slow hook delays the ones queued after it; their variables describe the card when the change was seen. Each hook is killed after 60 seconds, and quitting bork kills the running one and drops the rest. Output is discarded; a failed hook is logged to `.bork/errors.log`.
 
 ### Backups
 

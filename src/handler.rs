@@ -3820,6 +3820,7 @@ mod tests {
             cloud_agents: false,
             popup_max_width_cols: crate::config::DEFAULT_POPUP_MAX_WIDTH_COLS,
             agent_launch: std::collections::HashMap::new(),
+            hooks: std::collections::BTreeMap::new(),
         }
     }
 
@@ -7029,6 +7030,7 @@ mod tests {
             cloud_agents: false,
             popup_max_width_cols: crate::config::DEFAULT_POPUP_MAX_WIDTH_COLS,
             agent_launch: std::collections::HashMap::new(),
+            hooks: std::collections::BTreeMap::new(),
         }
     }
 
