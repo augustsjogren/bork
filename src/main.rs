@@ -759,6 +759,12 @@ enum Command {
         command: MsgCommand,
     },
 
+    /// Event hooks from the `[hooks]` config section
+    Hooks {
+        #[command(subcommand)]
+        command: HooksCommand,
+    },
+
     /// Group issues under a mission (a mission-kind issue that leads them)
     Mission {
         #[command(subcommand)]
@@ -1374,6 +1380,9 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Issue { command }) => run_issue_command(command),
         Some(Command::Mission { command }) => missions::run_mission_command(command),
         Some(Command::Msg { command }) => run_msg_command(command),
+        Some(Command::Hooks {
+            command: HooksCommand::Fire { event, id, env },
+        }) => event_hooks::fire_by_hand(&config::find_project_root(), &event, &id, &env),
         Some(Command::Integration { command }) => run_integration_command(command),
         Some(Command::Config { command }) => run_config_command(command),
         Some(Command::Cloud { command }) => match command {
@@ -1922,6 +1931,22 @@ fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+#[derive(Subcommand)]
+enum HooksCommand {
+    /// Run an event's hook for a card now, with the variables bork gives it
+    Fire {
+        /// Event (pr_opened, pr_ready, pr_merged, checks_failed, changes_requested, needs_you, card_moved, agent_finished)
+        event: String,
+
+        /// Card to run it for (e.g. bork-3)
+        id: String,
+
+        /// Extra variable for the hook, e.g. --env BORK_RUN_SECS=600 (repeatable)
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]

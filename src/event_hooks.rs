@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc};
@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{App, Project};
 use crate::attention::Attention;
-use crate::types::{AgentStatus, Column, Issue, PrState};
+use crate::config::AppConfig;
+use crate::types::{AgentStatus, Column, Issue, PrState, PrStatus};
 
 /// A hook still running after this long is killed with its process group.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -32,6 +33,9 @@ const HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 pub enum HookEvent {
     /// The card got its first PR.
     PrOpened,
+    /// The card's PR is open and ready for review: opened as one, or a
+    /// draft marked ready.
+    PrReady,
     /// The card's PR merged.
     PrMerged,
     /// Checks on the user's own open PR started failing.
@@ -48,8 +52,9 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
-    const ALL: [HookEvent; 7] = [
+    const ALL: [HookEvent; 8] = [
         HookEvent::PrOpened,
+        HookEvent::PrReady,
         HookEvent::PrMerged,
         HookEvent::ChecksFailed,
         HookEvent::ChangesRequested,
@@ -61,6 +66,7 @@ impl HookEvent {
     pub fn name(self) -> &'static str {
         match self {
             HookEvent::PrOpened => "pr_opened",
+            HookEvent::PrReady => "pr_ready",
             HookEvent::PrMerged => "pr_merged",
             HookEvent::ChecksFailed => "checks_failed",
             HookEvent::ChangesRequested => "changes_requested",
@@ -87,6 +93,8 @@ struct CardSnapshot {
     column: Column,
     pr_number: Option<u32>,
     merged: bool,
+    /// Open and not a draft.
+    ready: bool,
     checks_failing: bool,
     changes_requested: bool,
     /// Needs-you reasons already run since the card last changed column, so
@@ -148,6 +156,7 @@ impl Project {
                 column: issue.column,
                 pr_number: pr.map(|pr| pr.number),
                 merged: pr.is_some_and(|pr| pr.state == PrState::Merged),
+                ready: pr.is_some_and(|pr| pr.state == PrState::Open && !pr.is_draft),
                 checks_failing: matches!(
                     pr_attention,
                     Some(Attention::ChecksFailing | Attention::ChecksAndChanges)
@@ -172,54 +181,63 @@ impl Project {
                 if command.is_empty() {
                     continue;
                 }
-                runs.push(self.hook_run(issue, change, command));
+                let (pr, branch) = (self.pr_for(issue), self.branch_for(issue));
+                runs.push(hook_run(&self.config, issue, pr, branch, change, command));
             }
         }
         self.hook_snapshots.cards.retain(|id, _| seen.contains(id));
         runs
     }
+}
 
-    fn hook_run(&self, issue: &Issue, change: Change, command: &str) -> HookRun {
-        let root = &self.config.project_root;
-        let worktree = issue.worktree_path_in(root).filter(|path| path.is_dir());
-        let pr = self.pr_for(issue);
-        let mut env = vec![
-            ("BORK_EVENT", change.event.name().to_string()),
-            ("BORK_ISSUE_ID", issue.id.clone()),
-            ("BORK_ISSUE_TITLE", issue.title.clone()),
-            ("BORK_PROJECT", self.config.project_name.clone()),
-            ("BORK_PROJECT_ROOT", root.to_string_lossy().into_owned()),
-            (
-                "BORK_AGENT_SESSION",
-                issue.session_name(&self.config.project_name),
-            ),
-            ("BORK_COLUMN", issue.column.to_string()),
-        ];
-        let optional = [
-            (
-                "BORK_WORKTREE",
-                worktree
-                    .as_ref()
-                    .map(|path| path.to_string_lossy().into_owned()),
-            ),
-            ("BORK_BRANCH", self.branch_for(issue).map(str::to_string)),
-            ("BORK_PR_NUMBER", pr.map(|pr| pr.number.to_string())),
-            ("BORK_PR_URL", pr.map(|pr| pr.url.clone())),
-        ];
-        env.extend(
-            optional
-                .into_iter()
-                .filter_map(|(key, value)| Some((key, value?))),
-        );
-        env.extend(change.extra);
-        HookRun {
-            event: change.event,
-            issue_id: issue.id.clone(),
-            command: command.to_string(),
-            cwd: worktree.unwrap_or_else(|| root.clone()),
-            env,
-            project_root: root.clone(),
-        }
+/// The run of `command` for a change on `issue`, whose PR and branch the
+/// caller looked up (the TUI from its polls, `bork hooks fire` from GitHub).
+fn hook_run(
+    config: &AppConfig,
+    issue: &Issue,
+    pr: Option<&PrStatus>,
+    branch: Option<&str>,
+    change: Change,
+    command: &str,
+) -> HookRun {
+    let root = &config.project_root;
+    let worktree = issue.worktree_path_in(root).filter(|path| path.is_dir());
+    let mut env = vec![
+        ("BORK_EVENT", change.event.name().to_string()),
+        ("BORK_ISSUE_ID", issue.id.clone()),
+        ("BORK_ISSUE_TITLE", issue.title.clone()),
+        ("BORK_PROJECT", config.project_name.clone()),
+        ("BORK_PROJECT_ROOT", root.to_string_lossy().into_owned()),
+        (
+            "BORK_AGENT_SESSION",
+            issue.session_name(&config.project_name),
+        ),
+        ("BORK_COLUMN", issue.column.to_string()),
+    ];
+    let optional = [
+        (
+            "BORK_WORKTREE",
+            worktree
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+        ),
+        ("BORK_BRANCH", branch.map(str::to_string)),
+        ("BORK_PR_NUMBER", pr.map(|pr| pr.number.to_string())),
+        ("BORK_PR_URL", pr.map(|pr| pr.url.clone())),
+    ];
+    env.extend(
+        optional
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value?))),
+    );
+    env.extend(change.extra);
+    HookRun {
+        event: change.event,
+        issue_id: issue.id.clone(),
+        command: command.to_string(),
+        cwd: worktree.unwrap_or_else(|| root.clone()),
+        env,
+        project_root: root.clone(),
     }
 }
 
@@ -245,19 +263,27 @@ fn card_changes(
     if snapshot.pr_number.is_none() && current.pr_number.is_some() {
         changes.push(Change::plain(HookEvent::PrOpened));
     }
+    // A PR missing from one poll keeps its last state, so it reappearing
+    // isn't taken for a new change.
+    if current.pr_number.is_some() {
+        if current.merged && !snapshot.merged {
+            changes.push(Change::plain(HookEvent::PrMerged));
+        }
+        if current.ready && !snapshot.ready {
+            changes.push(Change::plain(HookEvent::PrReady));
+        }
+        if current.checks_failing && !snapshot.checks_failing {
+            changes.push(Change::plain(HookEvent::ChecksFailed));
+        }
+        if current.changes_requested && !snapshot.changes_requested {
+            changes.push(Change::plain(HookEvent::ChangesRequested));
+        }
+        snapshot.merged = current.merged;
+        snapshot.ready = current.ready;
+        snapshot.checks_failing = current.checks_failing;
+        snapshot.changes_requested = current.changes_requested;
+    }
     snapshot.pr_number = current.pr_number.or(snapshot.pr_number);
-    if current.merged && !snapshot.merged {
-        changes.push(Change::plain(HookEvent::PrMerged));
-    }
-    snapshot.merged = current.merged;
-    if current.checks_failing && !snapshot.checks_failing {
-        changes.push(Change::plain(HookEvent::ChecksFailed));
-    }
-    snapshot.checks_failing = current.checks_failing;
-    if current.changes_requested && !snapshot.changes_requested {
-        changes.push(Change::plain(HookEvent::ChangesRequested));
-    }
-    snapshot.changes_requested = current.changes_requested;
     if let Some(attention) = attention.filter(|a| !snapshot.reported.contains(a)) {
         changes.push(Change {
             event: HookEvent::NeedsYou,
@@ -347,16 +373,117 @@ pub fn due_runs(app: &mut App, now: u64) -> Vec<HookRun> {
     runs
 }
 
+/// Run `event`'s hook for one card now (`bork hooks fire`), in the
+/// foreground with its output shown, so a hook can be tried without waiting
+/// for the change. The card's PR comes from GitHub, since the CLI has no
+/// polls; `extra_env` (`KEY=VALUE`) stands in for the variables only the
+/// change itself provides, like `BORK_RUN_SECS`.
+pub fn fire_by_hand(
+    project_root: &Path,
+    event: &str,
+    issue_id: &str,
+    extra_env: &[String],
+) -> anyhow::Result<()> {
+    let names: Vec<&str> = HookEvent::ALL.iter().map(|event| event.name()).collect();
+    let event = HookEvent::parse(event)
+        .ok_or_else(|| anyhow::anyhow!("Unknown event '{event}'. Events: {}", names.join(", ")))?;
+    let extra_env: Vec<(&str, &str)> = extra_env
+        .iter()
+        .map(|pair| {
+            pair.split_once('=')
+                .ok_or_else(|| anyhow::anyhow!("--env takes KEY=VALUE, got '{pair}'"))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let config = crate::config::load_config_from(project_root);
+    let command = config
+        .hooks
+        .get(&event)
+        .filter(|command| !command.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("No hooks.{} command is configured", event.name()))?;
+    let state = crate::config::load_state(project_root);
+    let issue = crate::ops::find_issue_index(&state.issues, issue_id)
+        .map(|idx| &state.issues[idx])
+        .ok_or_else(|| anyhow::anyhow!("Issue '{issue_id}' not found"))?;
+
+    let branch = issue
+        .worktree_path_in(project_root)
+        .and_then(|path| crate::external::git::get_branch_name(&path));
+    let pr = match fetch_pr(&config.main_dir(), issue, branch.as_deref()) {
+        Ok(pr) => pr,
+        Err(e) => {
+            eprintln!("bork: warning: PR not looked up, so no BORK_PR_* variables: {e}");
+            None
+        }
+    };
+    let run = hook_run(
+        &config,
+        issue,
+        pr.as_ref(),
+        branch.as_deref(),
+        Change::plain(event),
+        command,
+    );
+
+    println!(
+        "Running hooks.{} for {} in {}",
+        event.name(),
+        issue.id,
+        run.cwd.display()
+    );
+    let env = run
+        .env
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .chain(extra_env.iter().copied());
+    for (key, value) in env.clone() {
+        println!("  {key}={value}");
+    }
+    let status = shell_command(&run).envs(env).status()?;
+    if !status.success() {
+        anyhow::bail!(
+            "hooks.{} exited {}",
+            event.name(),
+            status.code().unwrap_or(-1)
+        );
+    }
+    Ok(())
+}
+
+/// The card's PR: its first linked one, else the one for its branch.
+fn fetch_pr(
+    main_dir: &Path,
+    issue: &Issue,
+    branch: Option<&str>,
+) -> Result<Option<PrStatus>, String> {
+    if let Some(link) = issue.github_pr_links.first() {
+        let mut prs = Vec::new();
+        crate::external::github::fetch_missing_prs(main_dir, &[link.number], &mut prs)?;
+        return Ok(prs.into_iter().next());
+    }
+    let Some(branch) = branch else {
+        return Ok(None);
+    };
+    let prs = crate::external::github::fetch_branch_prs(main_dir, &[branch.to_string()])?;
+    Ok(prs.into_iter().find(|pr| pr.head_branch == branch))
+}
+
+/// `sh -c <command>` in the hook's directory with its variables.
+fn shell_command(run: &HookRun) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", &run.command])
+        .current_dir(&run.cwd)
+        .envs(run.env.iter().map(|(key, value)| (*key, value)));
+    command
+}
+
 /// Run one hook through `sh -c`, killing its process group after `timeout`.
 /// `running` holds the group while it runs, for `HookRunner::stop`. Output is
 /// discarded; a failure comes back as an error log line.
 fn run_hook(run: &HookRun, timeout: Duration, running: &AtomicI32) -> Result<(), String> {
     let name = run.event.name();
     let issue_id = &run.issue_id;
-    let mut child = Command::new("sh")
-        .args(["-c", &run.command])
-        .current_dir(&run.cwd)
-        .envs(run.env.iter().map(|(key, value)| (*key, value)))
+    let mut child = shell_command(run)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -465,6 +592,62 @@ mod tests {
         assert!(
             err.starts_with("hook pr_merged for bork-7 killed after"),
             "{err}"
+        );
+    }
+
+    /// A project at `dir` with card `bork-1` (no worktree, no PR) and
+    /// `hooks.card_moved` writing its variables to `out`.
+    fn hand_fire_project(dir: &Path) {
+        std::fs::create_dir_all(dir.join(".bork")).unwrap();
+        std::fs::write(
+            dir.join(".bork/config.toml"),
+            "project_name = \"bork\"\n[hooks]\ncard_moved = 'printf \"%s %s %s\" \"$BORK_EVENT\" \"$BORK_ISSUE_ID\" \"$BORK_FROM_COLUMN\" > out'\n",
+        )
+        .unwrap();
+        let state = crate::config::AppState {
+            issues: vec![Issue::new(
+                "bork-1",
+                "Hooked",
+                Column::Todo,
+                crate::types::AgentKind::Claude,
+            )],
+            ..Default::default()
+        };
+        crate::config::save_state(&state, dir).unwrap();
+    }
+
+    #[test]
+    fn a_hook_fired_by_hand_runs_with_the_cards_variables_and_extra_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        hand_fire_project(dir.path());
+
+        fire_by_hand(
+            dir.path(),
+            "card_moved",
+            "BORK-1",
+            &["BORK_FROM_COLUMN=To Do".to_string()],
+        )
+        .unwrap();
+
+        let out = std::fs::read_to_string(dir.path().join("out")).unwrap();
+        assert_eq!(out, "card_moved bork-1 To Do");
+    }
+
+    #[test]
+    fn firing_an_unknown_or_unconfigured_event_by_hand_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        hand_fire_project(dir.path());
+
+        let unknown = fire_by_hand(dir.path(), "pr_closed", "bork-1", &[]).unwrap_err();
+        let unset = fire_by_hand(dir.path(), "pr_merged", "bork-1", &[]).unwrap_err();
+
+        assert!(
+            unknown.to_string().starts_with("Unknown event 'pr_closed'"),
+            "{unknown}"
+        );
+        assert_eq!(
+            unset.to_string(),
+            "No hooks.pr_merged command is configured"
         );
     }
 

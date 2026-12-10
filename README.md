@@ -543,6 +543,7 @@ agent_finished    = 'if [ "$BORK_RUN_SECS" -gt 600 ]; then say "$BORK_ISSUE_ID i
 | Event | Runs when |
 |-------|-----------|
 | `pr_opened` | the card gets its first PR |
+| `pr_ready` | the card's PR is open and ready for review: opened as one, or a draft marked ready |
 | `pr_merged` | the card's PR merges |
 | `checks_failed` | checks on your own open PR start failing (again after they passed) |
 | `changes_requested` | a reviewer requests changes on your own open PR |
@@ -553,6 +554,12 @@ agent_finished    = 'if [ "$BORK_RUN_SECS" -gt 600 ]; then say "$BORK_ISSUE_ID i
 Every hook gets `BORK_EVENT`, `BORK_ISSUE_ID`, `BORK_ISSUE_TITLE`, `BORK_PROJECT`, `BORK_PROJECT_ROOT`, `BORK_AGENT_SESSION` (the card's agent session name) and `BORK_COLUMN`, plus `BORK_WORKTREE`, `BORK_BRANCH`, `BORK_PR_NUMBER` and `BORK_PR_URL` when the card has them. `card_moved` adds `BORK_FROM_COLUMN`, `needs_you` adds `BORK_REASON` and `agent_finished` adds `BORK_RUN_SECS`.
 
 `BORK_ISSUE_ID` is the same variable agent sessions get, so `bork` commands in a hook act as the card: `bork msg send "$BORK_ISSUE_ID" …` reaches its agent, and `bork issue start` links the new card to it (or adds it to the mission, when the card is one).
+
+To try a hook without waiting for the change, run it by hand for a card. It runs in the foreground with its output shown, prints the variables it got, and looks the card's PR up on GitHub. `--env` adds the variables only the change itself provides:
+
+```bash
+bork hooks fire agent_finished bork-12 --env BORK_RUN_SECS=600
+```
 
 Hooks run in the card's worktree, or the project root when it has none. They only run while the TUI is open, and only for the focused project. Changes made while bork was closed, or while the project was out of focus, are not replayed. Hooks run one at a time on a background thread, so a slow hook delays the ones queued after it; their variables describe the card when the change was seen. Each hook is killed after 60 seconds, and quitting bork kills the running one and drops the rest. Output is discarded; a failed hook is logged to `.bork/errors.log`.
 

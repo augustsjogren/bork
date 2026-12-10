@@ -119,3 +119,37 @@ fn only_the_focused_project_runs_hooks_and_refocus_starts_from_first_sight() {
 
     assert!(crate::event_hooks::due_runs(&mut app, 0).is_empty());
 }
+
+#[test]
+fn a_draft_marked_ready_runs_pr_ready_once_even_if_a_poll_misses_the_pr() {
+    let mut app = hooks_app(&[(HookEvent::PrReady, "echo ready")]);
+    let mut pr = test_pr(7, "feature");
+    pr.is_draft = true;
+    link_own_pr(&mut app, pr);
+    app.project_mut().collect_hook_runs(0);
+
+    let mut ran = Vec::new();
+    app.project_mut().live.user_prs[0].is_draft = false;
+    ran.push(app.project_mut().collect_hook_runs(0).len());
+    let pr = app.project_mut().live.user_prs.remove(0);
+    ran.push(app.project_mut().collect_hook_runs(0).len());
+    app.project_mut().live.user_prs.push(pr);
+    ran.push(app.project_mut().collect_hook_runs(0).len());
+
+    assert_eq!(ran, vec![1, 0, 0]);
+}
+
+#[test]
+fn a_pr_opened_ready_for_review_runs_pr_opened_and_pr_ready() {
+    let mut app = hooks_app(&[
+        (HookEvent::PrOpened, "echo opened"),
+        (HookEvent::PrReady, "echo ready"),
+    ]);
+    app.project_mut().collect_hook_runs(0);
+
+    link_own_pr(&mut app, test_pr(7, "feature"));
+    let runs = app.project_mut().collect_hook_runs(0);
+
+    let events: Vec<_> = runs.iter().map(|run| run.event).collect();
+    assert_eq!(events, vec![HookEvent::PrOpened, HookEvent::PrReady]);
+}
