@@ -23,6 +23,26 @@ fn spinner_spans(app: &App) -> Vec<Span<'static>> {
     spans
 }
 
+/// The pause, and how many cards wait to be started, when there is either.
+fn automation_span(app: &App) -> Option<Span<'static>> {
+    let queued = app
+        .projects
+        .iter()
+        .flat_map(|project| &project.issues)
+        .filter(|issue| issue.launch_queued)
+        .count();
+    let text = match (app.agents_paused, queued) {
+        (false, 0) => return None,
+        (true, 0) => " \u{23f8} agents paused ".to_string(),
+        (true, queued) => format!(" \u{23f8} agents paused, {queued} queued "),
+        (false, queued) => format!(" {queued} queued "),
+    };
+    Some(Span::styled(
+        text,
+        Style::default().fg(ratatui::style::Color::Magenta),
+    ))
+}
+
 pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let has_swimlanes = app.visible_swimlane_count() > 1;
     let mut title_spans = vec![Span::styled(
@@ -46,6 +66,9 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             format!(" \u{25cf} {needs_you} need you "),
             Style::default().fg(ratatui::style::Color::Yellow),
         ));
+    }
+    if let Some(badge) = automation_span(app) {
+        title_spans.push(badge);
     }
     if let Some(base) = app.active_project().live.base_sync.as_ref() {
         if base.behind > 0 {

@@ -245,9 +245,13 @@ impl Project {
         }
     }
 
-    /// Cards whose agent is idle at its prompt with unread messages, and the
-    /// text to type for each. Marks them nudged.
-    pub fn take_inbox_nudges(&self, now: Instant) -> Vec<(String, String)> {
+    /// Cards whose agent is idle at its prompt with unread messages and that
+    /// get one of `slots`, and the text to type for each. Marks them nudged.
+    pub fn take_inbox_nudges(
+        &self,
+        now: Instant,
+        slots: &mut crate::automation::Slots,
+    ) -> Vec<(String, String)> {
         let root = &self.config.project_root;
         let mut nudged = nudged_at().lock().unwrap_or_else(|e| e.into_inner());
         let mut nudges = Vec::new();
@@ -269,6 +273,9 @@ impl Project {
             {
                 continue;
             }
+            if !slots.take() {
+                continue;
+            }
             nudged.insert(key, now);
             nudges.push((session, nudge_text(&peek(root, &issue.id))));
         }
@@ -276,13 +283,14 @@ impl Project {
     }
 }
 
-/// Send link events and type due nudges, for every board. The typing runs on
+/// Send link events and type due nudges, as far as `slots` allow, for every
+/// board. The typing runs on
 /// a thread, since it can wait on the multiplexer.
-pub(crate) fn deliver(app: &crate::app::App) {
+pub(crate) fn deliver(app: &crate::app::App, slots: &mut crate::automation::Slots) {
     let now = Instant::now();
     for project in &app.projects {
         project.send_link_events();
-        let nudges = project.take_inbox_nudges(now);
+        let nudges = project.take_inbox_nudges(now, slots);
         if nudges.is_empty() {
             continue;
         }
@@ -308,6 +316,47 @@ mod tests {
 
     fn root() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn an_idle_agent_is_nudged_only_when_a_slot_is_free() {
+        let dir = root();
+        let config = crate::config::AppConfig {
+            project_name: "bork".into(),
+            project_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let issue = crate::types::Issue::new(
+            "bork-1",
+            "Fix CI",
+            Column::InProgress,
+            crate::types::AgentKind::Claude,
+        );
+        let session = issue.session_name("bork");
+        let state = crate::config::AppState {
+            issues: vec![issue],
+            ..Default::default()
+        };
+        let mut project = Project::new(config, state);
+        project.live.active_sessions.insert(session.clone());
+        project.live.agent_statuses.insert(
+            session,
+            crate::types::AgentStatusInfo {
+                status: AgentStatus::Idle,
+                activity: None,
+                updated_at: 0,
+            },
+        );
+        send(dir.path(), "user", "bork-1", "CI is failing").unwrap();
+        let now = Instant::now();
+
+        let held =
+            project.take_inbox_nudges(now, &mut crate::automation::Slots::new(true, None, 0));
+        let sent =
+            project.take_inbox_nudges(now, &mut crate::automation::Slots::new(false, None, 0));
+
+        assert!(held.is_empty());
+        assert_eq!(sent.len(), 1);
     }
 
     #[test]

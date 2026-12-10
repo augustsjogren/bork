@@ -496,6 +496,22 @@ pub fn record_start(
     })
 }
 
+/// Mark `issue_id` for the TUI to launch once automatic agent work has a free
+/// slot (`automation`), instead of launching it now.
+pub fn queue_launch(project_root: &Path, issue_id: &str) -> anyhow::Result<config::AppState> {
+    config::with_state_lock(project_root, || {
+        let mut state = config::load_state(project_root);
+        let issue = state
+            .issues
+            .iter_mut()
+            .find(|i| i.id == issue_id)
+            .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
+        issue.launch_queued = true;
+        config::save_state(&state, project_root)?;
+        Ok(state)
+    })
+}
+
 pub struct SessionReset {
     pub issue_id: String,
     pub agent: AgentKind,

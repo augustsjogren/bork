@@ -2641,6 +2641,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         cloud: _,
         mission_id: _,
         mission_notes_off: _,
+        launch_queued: _,
         // Merged entry-wise, interleaved with the kind/orchestrator logic below.
         sessions: _,
         session_dirs: _,
@@ -2694,6 +2695,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(review_reopened_prs);
     merge_field!(mission_id);
     merge_field!(mission_notes_off);
+    merge_field!(launch_queued);
 
     merge_cloud_fields(memory, base, file);
 
@@ -2835,6 +2837,9 @@ pub struct App {
     /// Issue IDs with a session launch currently in flight. Guards against
     /// double-launch races from repeated keypresses.
     pub launches_in_flight: HashSet<String>,
+    /// Automatic agent work is paused (`automation::paused`), refreshed from
+    /// the switch file on the state poll so a CLI `bork auto` shows up.
+    pub agents_paused: bool,
     /// Issue IDs whose in-flight launch was invalidated (session killed
     /// mid-detection). The landing result's session id and setup flag are
     /// discarded — the pane the detectors were watching is gone.
@@ -2899,6 +2904,7 @@ impl App {
             busy_visible_since: None,
             spinner_tick: 0,
             launches_in_flight: HashSet::new(),
+            agents_paused: crate::automation::paused(),
             launches_invalidated: HashSet::new(),
             linear_picker: None,
             stack_details: None,

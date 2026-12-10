@@ -667,6 +667,12 @@ pub struct Issue {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mission_notes_off: bool,
 
+    /// Started by an agent or a hook while automatic agent work was paused
+    /// or limited (`automation`): the card and its worktree exist, and the
+    /// TUI launches its agent when a slot frees. Cleared on any launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub launch_queued: bool,
+
     /// Set when the card's authored PR closed while its session was still
     /// running and sync moved it to Done instead of removing it. The Done
     /// TTL leaves such a session alone, and sync never moves the card again.
@@ -761,6 +767,7 @@ impl Issue {
             review_reopened_prs: Vec::new(),
             mission_id: None,
             mission_notes_off: false,
+            launch_queued: false,
             session_id: None,
             linear_id: None,
             linear_identifier: None,

@@ -2,6 +2,7 @@ mod activity;
 mod agent_config;
 mod app;
 mod attention;
+mod automation;
 mod backup;
 mod cloud;
 mod config;
@@ -759,6 +760,12 @@ enum Command {
         command: MsgCommand,
     },
 
+    /// Pause or resume bork starting and waking agents on its own
+    Auto {
+        #[command(subcommand)]
+        command: AutoCommand,
+    },
+
     /// Event hooks from the `[hooks]` config section
     Hooks {
         #[command(subcommand)]
@@ -1380,6 +1387,7 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Issue { command }) => run_issue_command(command),
         Some(Command::Mission { command }) => missions::run_mission_command(command),
         Some(Command::Msg { command }) => run_msg_command(command),
+        Some(Command::Auto { command }) => run_auto_command(command),
         Some(Command::Hooks {
             command: HooksCommand::Fire { event, id, env },
         }) => event_hooks::fire_by_hand(&config::find_project_root(), &event, &id, &env),
@@ -1934,6 +1942,17 @@ fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
 }
 
 #[derive(Subcommand)]
+enum AutoCommand {
+    /// Stop starting cards that agents or hooks asked for, and typing nudges
+    /// into idle agents, on every project until resumed
+    Pause,
+    /// Start queued cards and wake agents again
+    Resume,
+    /// Show whether it is paused and the max_busy_agents limit
+    Status,
+}
+
+#[derive(Subcommand)]
 enum HooksCommand {
     /// Run an event's hook for a card now, with the variables bork gives it
     Fire {
@@ -1978,6 +1997,31 @@ enum MsgCommand {
         #[arg(long)]
         hook: bool,
     },
+}
+
+fn run_auto_command(command: AutoCommand) -> anyhow::Result<()> {
+    match command {
+        AutoCommand::Pause => {
+            automation::set_paused(true)?;
+            println!("Paused: bork won't start or wake agents on its own. Cards agents start are queued.");
+        }
+        AutoCommand::Resume => {
+            automation::set_paused(false)?;
+            println!("Resumed: the bork TUI starts queued cards and wakes agents again.");
+        }
+        AutoCommand::Status => {
+            let state = if automation::paused() {
+                "paused"
+            } else {
+                "running"
+            };
+            let limit = config::max_busy_agents()
+                .map_or_else(|| "unset".to_string(), |max| max.to_string());
+            println!("Automatic agent work: {state}");
+            println!("max_busy_agents:      {limit}");
+        }
+    }
+    Ok(())
 }
 
 fn run_msg_command(command: MsgCommand) -> anyhow::Result<()> {
@@ -2143,7 +2187,8 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     mission,
                 },
             )?;
-            println!("Started {}: \"{}\"", report.issue_id, report.title);
+            let verb = if report.queued { "Queued" } else { "Started" };
+            println!("{verb} {}: \"{}\"", report.issue_id, report.title);
             if let Some(worktree_dir) = report.worktree_dir {
                 println!("Worktree: {}/", worktree_dir);
             }
@@ -2152,6 +2197,13 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             }
             if let Some(mission) = report.mission {
                 println!("Mission:  {}", mission);
+            }
+            if report.queued {
+                println!(
+                    "Queued:   automatic agent starts are paused or limited (max_busy_agents); \
+                     the bork TUI starts this agent when a slot frees"
+                );
+                return Ok(());
             }
             println!("Session:  {}", report.session_name);
             println!("Attach:   tmux attach -t {}", report.session_name);
@@ -2356,6 +2408,8 @@ struct StartIssueReport {
     session_name: String,
     linked_to: Option<String>,
     mission: Option<String>,
+    /// Waiting for the TUI to launch it (`automation`).
+    queued: bool,
 }
 
 fn resolve_start_project_root(project: Option<&str>) -> anyhow::Result<PathBuf> {
@@ -2444,8 +2498,24 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         Some(result.worktree_dir)
     };
 
-    let outcome = external::agent::launch_session(&issue, &config)
-        .map_err(|e| anyhow::anyhow!("Failed to launch agent: {e}"))?;
+    // An agent or a hook starting cards waits for the TUI while automatic
+    // agent work is paused or limited; a start typed by the user never does.
+    let queued = automation::started_automatically() && automation::queue_automatic_starts();
+    let (state, session_name) = if queued {
+        let state = ops::queue_launch(project_root, &issue.id)?;
+        (state, issue.session_name(&config.project_name))
+    } else {
+        let outcome = external::agent::launch_session(&issue, &config)
+            .map_err(|e| anyhow::anyhow!("Failed to launch agent: {e}"))?;
+        let state = ops::record_start(
+            project_root,
+            &issue,
+            outcome.agent_session_id,
+            outcome.session_dir,
+            outcome.setup_ran,
+        )?;
+        (state, outcome.session_name)
+    };
 
     // The spawning agent's issue from BORK_ISSUE_ID takes the new issue as a
     // member when it leads a mission, and is linked to it otherwise, so the
@@ -2453,13 +2523,6 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
     let spawner_id =
         session_issue_id().filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case(&issue.id));
 
-    let state = ops::record_start(
-        project_root,
-        &issue,
-        outcome.agent_session_id,
-        outcome.session_dir,
-        outcome.setup_ran,
-    )?;
     let mission_target = opts.mission.or_else(|| {
         spawner_id
             .clone()
@@ -2522,9 +2585,10 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         issue_id: issue.id,
         title: issue.title,
         worktree_dir,
-        session_name: outcome.session_name,
+        session_name,
         linked_to,
         mission,
+        queued,
     })
 }
 
@@ -4149,11 +4213,19 @@ fn run_tui() -> anyhow::Result<()> {
             state_poll_counter = 0;
 
             linear_start::sync_linear_lookup(&app, &shared.linear_lookup);
-            missions::deliver_mission_notes(&mut app);
+            // `bork auto pause|resume` from the CLI shows up here.
+            let paused = automation::paused();
+            needs_redraw |= paused != app.agents_paused;
+            app.agents_paused = paused;
+            // Agents bork may put to work on its own this tick: nudges to
+            // agents already on a card first, then queued starts.
+            let mut slots = automation::Slots::for_app(&app);
+            missions::deliver_mission_notes(&mut app, &mut slots);
             for run in event_hooks::due_runs(&mut app, app::unix_now()) {
                 hook_runner.queue(run);
             }
-            inbox::deliver(&app);
+            inbox::deliver(&app, &mut slots);
+            handler::launch_queued_cards(&mut app, &action_tx, &mut slots);
 
             // The 48h backup warning depends on the clock, not on a worker
             // report (the worker may be blocked on the backup lock).

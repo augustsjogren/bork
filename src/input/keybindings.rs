@@ -147,6 +147,7 @@ fn map_normal_key(key: KeyEvent, swimlane_count: usize) -> Action {
         KeyCode::Char('N') => Action::OpenMissionNotes,
         KeyCode::Char('!') => Action::ToggleAttentionFilter,
         KeyCode::Char('v') => Action::ToggleDoneColumn,
+        KeyCode::Char('Z') => Action::ToggleAgentPause,
         KeyCode::Char('c') => Action::OpenLinkPicker,
 
         _ => Action::Noop,

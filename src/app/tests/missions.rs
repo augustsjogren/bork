@@ -1,6 +1,10 @@
 use super::fork::set_status;
 use super::*;
 
+fn no_limit() -> crate::automation::Slots {
+    crate::automation::Slots::new(false, None, 0)
+}
+
 /// Mission `bork-1` with member `bork-2` in To Do, mission control's
 /// status hook reporting Idle, and PRs polled.
 fn mission_notes_app() -> App {
@@ -31,7 +35,7 @@ fn moves_by_the_user_or_by_a_busy_mission_control_are_not_noted() {
 
     assert_eq!(
         app.project_mut()
-            .take_due_mission_notes(std::time::Instant::now()),
+            .take_due_mission_notes(std::time::Instant::now(), &mut no_limit()),
         crate::mission_notes::DueNotes::default()
     );
 }
@@ -51,7 +55,7 @@ fn a_member_agent_waiting_on_an_approval_is_noted_once_while_it_flaps() {
     }
     let due = app
         .project_mut()
-        .take_due_mission_notes(std::time::Instant::now());
+        .take_due_mission_notes(std::time::Instant::now(), &mut no_limit());
 
     assert_eq!(written(&due), vec!["bork-2: agent waiting on an approval"]);
 }
@@ -78,7 +82,7 @@ fn a_member_getting_its_first_pr_is_noted_once() {
     app.project_mut().collect_mission_notes();
     let due = app
         .project_mut()
-        .take_due_mission_notes(std::time::Instant::now());
+        .take_due_mission_notes(std::time::Instant::now(), &mut no_limit());
 
     assert_eq!(written(&due), vec!["bork-2 (#7): PR opened"]);
 }
@@ -96,7 +100,7 @@ fn a_member_whose_session_vanishes_mid_run_is_noted() {
     app.project_mut().collect_mission_notes_at(260);
     let due = app
         .project_mut()
-        .take_due_mission_notes(std::time::Instant::now());
+        .take_due_mission_notes(std::time::Instant::now(), &mut no_limit());
 
     assert_eq!(written(&due), vec!["bork-2: agent stopped while working"]);
 }
@@ -115,7 +119,7 @@ fn a_member_left_idle_after_a_short_run_is_noted_once() {
         .collect_mission_notes_at(130 + idle_after - 1);
     assert_eq!(
         app.project_mut()
-            .take_due_mission_notes(std::time::Instant::now()),
+            .take_due_mission_notes(std::time::Instant::now(), &mut no_limit()),
         crate::mission_notes::DueNotes::default()
     );
     app.project_mut().collect_mission_notes_at(130 + idle_after);
@@ -123,7 +127,7 @@ fn a_member_left_idle_after_a_short_run_is_noted_once() {
         .collect_mission_notes_at(130 + 10 * idle_after);
     let due = app
         .project_mut()
-        .take_due_mission_notes(std::time::Instant::now());
+        .take_due_mission_notes(std::time::Instant::now(), &mut no_limit());
 
     assert_eq!(
         written(&due),
@@ -140,7 +144,7 @@ fn a_member_idle_when_the_board_starts_is_not_noted() {
 
     assert_eq!(
         app.project_mut()
-            .take_due_mission_notes(std::time::Instant::now()),
+            .take_due_mission_notes(std::time::Instant::now(), &mut no_limit()),
         crate::mission_notes::DueNotes::default()
     );
 }
@@ -166,7 +170,7 @@ fn a_member_agent_going_idle_after_a_long_run_is_noted() {
     app.project_mut().collect_mission_notes_at(10_000 + 25 * 60);
     let due = app
         .project_mut()
-        .take_due_mission_notes(std::time::Instant::now());
+        .take_due_mission_notes(std::time::Instant::now(), &mut no_limit());
 
     assert_eq!(
         written(&due),
@@ -192,7 +196,7 @@ fn a_member_taken_out_or_removed_from_the_board_is_noted() {
     app.project_mut().collect_mission_notes();
     let due = app
         .project_mut()
-        .take_due_mission_notes(std::time::Instant::now());
+        .take_due_mission_notes(std::time::Instant::now(), &mut no_limit());
 
     let mut notes = written(&due);
     notes.sort();
@@ -216,7 +220,7 @@ fn muting_a_mission_drops_notes_already_queued() {
 
     assert_eq!(
         app.project_mut()
-            .take_due_mission_notes(std::time::Instant::now()),
+            .take_due_mission_notes(std::time::Instant::now(), &mut no_limit()),
         crate::mission_notes::DueNotes::default()
     );
 }
@@ -426,19 +430,23 @@ fn a_member_moved_elsewhere_is_written_and_nudged_once() {
     let now = std::time::Instant::now();
     app.project_mut().collect_mission_notes();
     assert_eq!(
-        app.project_mut().take_due_mission_notes(now),
+        app.project_mut()
+            .take_due_mission_notes(now, &mut no_limit()),
         crate::mission_notes::DueNotes::default()
     );
 
     app.project_mut().issues[0].column = Column::CodeReview;
     app.project_mut().collect_mission_notes();
-    let due = app.project_mut().take_due_mission_notes(now);
+    let due = app
+        .project_mut()
+        .take_due_mission_notes(now, &mut no_limit());
 
     assert_eq!(written(&due), vec!["bork-2 moved to Code Review"]);
     assert_eq!(due.nudges.len(), 1);
     assert_eq!(due.nudges[0].mission_id, "bork-1");
     assert_eq!(
-        app.project_mut().take_due_mission_notes(now),
+        app.project_mut()
+            .take_due_mission_notes(now, &mut no_limit()),
         crate::mission_notes::DueNotes::default()
     );
 }
@@ -462,7 +470,7 @@ fn a_member_with_a_pr_is_named_with_its_pr_number() {
     app.project_mut().collect_mission_notes();
     let due = app
         .project_mut()
-        .take_due_mission_notes(std::time::Instant::now());
+        .take_due_mission_notes(std::time::Instant::now(), &mut no_limit());
 
     assert_eq!(
         written(&due),
@@ -491,7 +499,7 @@ fn a_card_removed_with_an_unmerged_pr_asks_the_writer_how_the_pr_ended() {
     app.project_mut().collect_mission_notes();
     let due = app
         .project_mut()
-        .take_due_mission_notes(std::time::Instant::now());
+        .take_due_mission_notes(std::time::Instant::now(), &mut no_limit());
 
     let note = &due.writes[0].1[0];
     assert_eq!(note.pr_to_check, Some(7));
@@ -553,13 +561,18 @@ fn nudges_wait_for_a_reported_idle_and_the_nudge_interval() {
     app.project_mut().issues[0].column = Column::CodeReview;
     app.project_mut().collect_mission_notes();
 
-    let due = app.project_mut().take_due_mission_notes(start);
+    let due = app
+        .project_mut()
+        .take_due_mission_notes(start, &mut no_limit());
     assert_eq!(written(&due).len(), 1);
     assert!(due.nudges.is_empty());
 
     set_status(&mut app, 1, AgentStatus::Idle);
     assert_eq!(
-        app.project_mut().take_due_mission_notes(start).nudges.len(),
+        app.project_mut()
+            .take_due_mission_notes(start, &mut no_limit())
+            .nudges
+            .len(),
         1
     );
 
@@ -567,12 +580,36 @@ fn nudges_wait_for_a_reported_idle_and_the_nudge_interval() {
     app.project_mut().collect_mission_notes();
     assert!(app
         .project_mut()
-        .take_due_mission_notes(start)
+        .take_due_mission_notes(start, &mut no_limit())
         .nudges
         .is_empty());
     let later = start + crate::mission_notes::NUDGE_INTERVAL;
     assert_eq!(
-        app.project_mut().take_due_mission_notes(later).nudges.len(),
+        app.project_mut()
+            .take_due_mission_notes(later, &mut no_limit())
+            .nudges
+            .len(),
         1
     );
+}
+
+#[test]
+fn a_nudge_without_a_free_slot_waits_and_goes_out_once_one_frees() {
+    let mut app = mission_notes_app();
+    let now = std::time::Instant::now();
+    app.project_mut().collect_mission_notes();
+    app.project_mut().issues[0].column = Column::CodeReview;
+    app.project_mut().collect_mission_notes();
+
+    let paused = crate::automation::Slots::new(true, None, 0);
+    let held = app
+        .project_mut()
+        .take_due_mission_notes(now, &mut paused.clone());
+    let later = app
+        .project_mut()
+        .take_due_mission_notes(now, &mut no_limit());
+
+    assert_eq!(written(&held), vec!["bork-2 moved to Code Review"]);
+    assert!(held.nudges.is_empty());
+    assert_eq!(later.nudges.len(), 1);
 }

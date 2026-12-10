@@ -267,9 +267,13 @@ impl Project {
 
     /// Hand out every unwritten note, and a nudge for each mission whose
     /// mission control just finished a turn (its status hook reported Idle,
-    /// which no approval prompt does) and wasn't nudged within
-    /// `NUDGE_INTERVAL`. Muted and vanished missions are dropped.
-    pub fn take_due_mission_notes(&mut self, now: Instant) -> DueNotes {
+    /// which no approval prompt does), wasn't nudged within `NUDGE_INTERVAL`
+    /// and gets one of `slots`. Muted and vanished missions are dropped.
+    pub fn take_due_mission_notes(
+        &mut self,
+        now: Instant,
+        slots: &mut crate::automation::Slots,
+    ) -> DueNotes {
         let live_mission = |id: &str| {
             self.issues.iter().find(|issue| {
                 issue.id == id && issue.kind == IssueKind::Mission && !issue.mission_notes_off
@@ -306,7 +310,9 @@ impl Project {
                 .nudged_at
                 .get(mission_id)
                 .is_some_and(|at| now.duration_since(*at) < NUDGE_INTERVAL);
-            if *count == 0 || !just_idle || recently_nudged {
+            // Last, so a slot is only used by a nudge that goes out. One
+            // held back stays unread and goes out once a slot frees.
+            if *count == 0 || !just_idle || recently_nudged || !slots.take() {
                 continue;
             }
             *count = 0;

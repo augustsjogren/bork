@@ -615,11 +615,14 @@ impl App {
 /// files and type the due nudges.
 /// A nudge is skipped while someone is attached to the session (they may be
 /// typing there); the notes stay in the file either way.
-pub(crate) fn deliver_mission_notes(app: &mut crate::app::App) {
+pub(crate) fn deliver_mission_notes(
+    app: &mut crate::app::App,
+    slots: &mut crate::automation::Slots,
+) {
     let now = std::time::Instant::now();
     for project in &mut app.projects {
         project.collect_mission_notes();
-        let due = project.take_due_mission_notes(now);
+        let due = project.take_due_mission_notes(now, slots);
         let cards = project.take_changed_mission_cards();
         if due == crate::mission_notes::DueNotes::default() && cards.is_empty() {
             continue;

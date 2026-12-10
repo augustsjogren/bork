@@ -524,6 +524,65 @@ fn launched_ids(launches: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
+/// A launch, by hand or from the queue, takes a queued card out of the queue
+/// and, like a CLI start, moves it from To Do to In Progress.
+fn clear_launch_queue(app: &mut App, issue_id: &str) {
+    for project in &mut app.projects {
+        let Some(issue) = project
+            .issues
+            .iter_mut()
+            .find(|issue| issue.id == issue_id && issue.launch_queued)
+        else {
+            continue;
+        };
+        issue.launch_queued = false;
+        if issue.column == Column::Todo {
+            issue.column = Column::InProgress;
+        }
+        project.mark_dirty();
+        return;
+    }
+}
+
+/// Launch queued cards (`Issue::launch_queued`) in board order while `slots`
+/// has room, one launch thread per project so its launches run in sequence.
+pub(crate) fn launch_queued_cards(
+    app: &mut App,
+    action_tx: &mpsc::Sender<ActionResult>,
+    slots: &mut crate::automation::Slots,
+) {
+    for (issues, config) in queued_launches(app, slots) {
+        spawn_launches_with(
+            app,
+            action_tx,
+            issues,
+            config,
+            agent::LaunchOptions::default(),
+        );
+    }
+}
+
+/// The queued cards `slots` has room for, by project.
+fn queued_launches(
+    app: &App,
+    slots: &mut crate::automation::Slots,
+) -> Vec<(Vec<Issue>, AppConfig)> {
+    let mut batches: Vec<(Vec<Issue>, AppConfig)> = Vec::new();
+    for project in &app.projects {
+        let queued: Vec<Issue> = project
+            .issues
+            .iter()
+            .filter(|issue| issue.launch_queued && !app.launches_in_flight.contains(&issue.id))
+            .take_while(|_| slots.take())
+            .cloned()
+            .collect();
+        if !queued.is_empty() {
+            batches.push((queued, project.config.clone()));
+        }
+    }
+    batches
+}
+
 fn spawn_launches_with(
     app: &mut App,
     action_tx: &mpsc::Sender<ActionResult>,
@@ -540,6 +599,9 @@ fn spawn_launches_with(
         .collect();
     if issues.is_empty() {
         return Vec::new();
+    }
+    for launched in &issues {
+        clear_launch_queue(app, &launched.id);
     }
 
     let launches = issues
@@ -957,6 +1019,21 @@ fn handle_normal(
         }
         Action::ToggleDoneColumn => {
             app.toggle_done_column();
+            PostAction::None
+        }
+        Action::ToggleAgentPause => {
+            let paused = !app.agents_paused;
+            match crate::automation::set_paused(paused) {
+                Ok(()) => {
+                    app.agents_paused = paused;
+                    app.set_message(if paused {
+                        "Paused: bork won't start or wake agents on its own (Z resumes)"
+                    } else {
+                        "Resumed: bork starts queued cards and wakes agents again"
+                    });
+                }
+                Err(e) => app.set_error(format!("Could not switch the pause: {e}")),
+            }
             PostAction::None
         }
         Action::TogglePopupWidth => {
@@ -7853,5 +7930,44 @@ mod tests {
             dialog.push_char(c);
             assert_eq!(dialog.kind, IssueKind::Cloud);
         }
+    }
+
+    #[test]
+    fn queued_cards_launch_in_board_order_as_far_as_slots_allow() {
+        let mut app = test_app();
+        let queued = |id: &str| crate::types::Issue {
+            launch_queued: true,
+            ..test_issue(id, Column::Todo)
+        };
+        app.project_mut().issues = vec![
+            queued("bork-1"),
+            test_issue("bork-2", Column::Todo),
+            queued("bork-3"),
+            queued("bork-4"),
+        ];
+        app.launches_in_flight.insert("bork-3".into());
+        let mut slots = crate::automation::Slots::new(false, Some(2), 0);
+
+        let batches = queued_launches(&app, &mut slots);
+
+        let ids: Vec<&str> = batches[0].0.iter().map(|issue| issue.id.as_str()).collect();
+        assert_eq!(ids, vec!["bork-1", "bork-4"]);
+        assert!(!slots.take());
+    }
+
+    #[test]
+    fn launching_a_queued_card_takes_it_out_of_the_queue_into_in_progress() {
+        let mut app = test_app();
+        app.project_mut().issues = vec![crate::types::Issue {
+            launch_queued: true,
+            ..test_issue("bork-1", Column::Todo)
+        }];
+
+        clear_launch_queue(&mut app, "bork-1");
+
+        let issue = &app.project().issues[0];
+        assert!(!issue.launch_queued);
+        assert_eq!(issue.column, Column::InProgress);
+        assert!(app.project().state_dirty);
     }
 }

@@ -71,6 +71,7 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
         IssueKind::Mission => ("· ◆ ", styles::orchestrator_badge_style()),
         IssueKind::NonAgentic => ("· todo ", styles::dim_style()),
         IssueKind::Cloud => ("· cloud ", styles::cloud_badge_style()),
+        IssueKind::Agentic if ctx.issue.launch_queued => ("· queued ", styles::dim_style()),
         IssueKind::Agentic => ("", title_style),
     };
     let id_text = styles::truncate(&id_text, id_room(type_label));

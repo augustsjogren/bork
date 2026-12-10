@@ -318,6 +318,20 @@ fn multiplexer_from(contents: &str) -> Option<String> {
     Some(table.get("multiplexer")?.as_str()?.trim().to_string())
 }
 
+/// `max_busy_agents` from the global config file: how many agents may be busy
+/// before bork stops putting more to work on its own (see `automation`).
+/// Machine-wide only, since the machine is what it protects. Read on every
+/// call, so an edit applies without a restart.
+pub fn max_busy_agents() -> Option<usize> {
+    let contents = fs::read_to_string(global_config_path()).ok()?;
+    max_busy_agents_from(&contents)
+}
+
+fn max_busy_agents_from(contents: &str) -> Option<usize> {
+    let table = toml_lite::parse(contents);
+    usize::try_from(table.get("max_busy_agents")?.as_u64()?).ok()
+}
+
 /// Path of the legacy `agents.toml` file. Kept only so we can warn the user
 /// once on startup; the file is no longer parsed.
 pub fn legacy_agents_config_path() -> PathBuf {
@@ -1065,6 +1079,13 @@ mod tests {
             Some("auto")
         );
         assert_eq!(multiplexer_from("debug = true\n"), None);
+    }
+
+    #[test]
+    fn max_busy_agents_reads_the_top_level_key() {
+        assert_eq!(max_busy_agents_from("max_busy_agents = 3\n"), Some(3));
+        assert_eq!(max_busy_agents_from("[hooks]\nmax_busy_agents = 3\n"), None);
+        assert_eq!(max_busy_agents_from("debug = true\n"), None);
     }
 
     fn merge_to_app(global: &str, project: &str) -> AppConfig {

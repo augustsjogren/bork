@@ -529,6 +529,20 @@ teardown_script = "docker compose down"
 
 Both keys accept a single shell command line and can live in either config layer. Scripts should be idempotent — setup may run again if a session is recreated for an existing worktree.
 
+### Pausing and Limiting Agents
+
+bork puts agents to work on its own in two ways: an agent or a hook runs `bork issue start` (mission control spawning cards, for one), and bork types a one-line nudge into an idle agent that has unread messages or mission notes. Too many at once can choke the machine, so both can be paused and limited. Starts you make yourself, from the TUI or by typing `bork issue start` in your own terminal, are never held.
+
+- `Z` in the TUI, or `bork auto pause` / `bork auto resume`, pauses both on every project until resumed, across restarts. The header shows `⏸ agents paused`. `bork auto status` shows the state.
+- `max_busy_agents` in the global config caps how many agents may be busy, counting launches still starting, before bork holds back more:
+
+```toml
+# ~/.config/bork/config.toml
+max_busy_agents = 3
+```
+
+A held start still creates the card and its worktree, but its agent and setup script wait: the card shows `· queued`, the command says so, and the TUI starts queued cards in board order as slots free (Enter starts one right away). A held nudge waits too; the message itself is already in the agent's inbox. Hooks, imports and card moves keep running while paused. A start counts as automatic when `BORK_ISSUE_ID` or `BORK_EVENT` is set, so `bork issue start` typed inside an agent's own pane is queued as well. `bork issue send` types straight into a pane and is not held.
+
 ### Event Hooks
 
 Hooks run a shell command when a card on the focused board changes. Set them in a `[hooks]` section in either config layer. Each event is set on its own, so a project can override one global hook and keep the others, and an empty command turns a global hook off for that project.
