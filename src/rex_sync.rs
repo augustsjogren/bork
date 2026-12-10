@@ -162,9 +162,10 @@ impl RexSync {
         }
     }
 
-    /// Report every card that needs you to Rex as a blocked `OSC 7501`
-    /// record on the board's terminal, so Rex marks the board's tab and
-    /// session and can notify. Writes only what changed since the last
+    /// Report every card that needs you, and every review request whose
+    /// review hasn't been started, to Rex as a blocked `OSC 7501` record on
+    /// the board's terminal, so Rex marks the board's tab and session and can
+    /// notify. Writes only what changed since the last
     /// report.
     fn report_needs_you(&mut self, app: &App, out: &mut impl Write) {
         let wanted = needs_you_records(app);
@@ -258,8 +259,13 @@ fn needs_you_records(app: &App) -> HashMap<String, (String, String)> {
 }
 
 fn needs_you_message(project: &Project, issue: &Issue) -> Option<&'static str> {
+    // Not a needs-you state on the board, where a review waiting to start is
+    // ordinary work, but worth a mark in Rex until the review is started.
     if !project.needs_you(issue) {
-        return None;
+        let review_waiting = issue.is_review_import()
+            && issue.column == Column::CodeReview
+            && issue.sessions.is_empty();
+        return review_waiting.then_some("Review requested");
     }
     let attention = project
         .attention_for(issue)
@@ -406,6 +412,38 @@ mod tests {
                     "proj-1 Waits".to_string(),
                     "Agent is waiting for you".to_string()
                 )
+            )])
+        );
+    }
+
+    #[test]
+    fn a_review_request_is_reported_until_its_review_is_started() {
+        let review = |id: &str, column| {
+            let mut issue = Issue::new(id, "Review", column, AgentKind::Claude);
+            issue.github_pr_links.push(crate::types::LinkedGithubPr {
+                number: 7,
+                imported: true,
+                import_source: Some(crate::types::PrImportSource::ReviewRequested),
+            });
+            issue
+        };
+        let mut started = review("proj-2", Column::CodeReview);
+        started.sessions.insert(AgentKind::Claude, "session".into());
+        let app = app_with(
+            vec![
+                review("proj-1", Column::CodeReview),
+                started,
+                review("proj-3", Column::Done),
+                Issue::new("proj-4", "Own", Column::CodeReview, AgentKind::Claude),
+            ],
+            &[],
+        );
+
+        assert_eq!(
+            needs_you_records(&app),
+            HashMap::from([(
+                "proj/proj-1".to_string(),
+                ("proj-1 Review".to_string(), "Review requested".to_string())
             )])
         );
     }
