@@ -20,7 +20,8 @@ use crate::agent_config;
 use crate::config;
 use crate::external::{agent, mux};
 use crate::types::{
-    AgentKind, AgentMode, Column, DeletedIssue, Issue, IssueDraft, IssueKind, CLOUD_KIND_LOCKED,
+    AgentKind, AgentMode, CloseWhen, Column, DeletedIssue, Issue, IssueDraft, IssueKind,
+    CLOUD_KIND_LOCKED,
 };
 use crate::ui::styles::truncate;
 use crate::worktree;
@@ -509,6 +510,51 @@ pub fn queue_launch(project_root: &Path, issue_id: &str) -> anyhow::Result<confi
         issue.launch_queued = true;
         config::save_state(&state, project_root)?;
         Ok(state)
+    })
+}
+
+/// What `queue_wake` did with a card whose agent isn't running.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// Queued for the TUI to resume; the count of wakes so far.
+    Queued(u32),
+    /// Already woken `max_auto_wakes` times since the user opened it.
+    AtLimit,
+    /// No conversation to resume, and a wake never starts a fresh one.
+    NoSession,
+}
+
+/// Queue `issue_id`'s agent to resume once automatic agent work has a free
+/// slot, at most `limit` times until the user opens its session.
+/// With `close_when`, the TUI ends the session once that holds.
+pub fn queue_wake(
+    project_root: &Path,
+    issue_id: &str,
+    limit: u32,
+    close_when: Option<CloseWhen>,
+) -> anyhow::Result<Wake> {
+    config::with_state_lock(project_root, || {
+        let mut state = config::load_state(project_root);
+        let issue = state
+            .issues
+            .iter_mut()
+            .find(|i| i.id == issue_id)
+            .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
+        if !issue.kind.is_agentic() {
+            anyhow::bail!("{issue_id} has no agent to wake");
+        }
+        if issue.current_session_id().is_none() {
+            return Ok(Wake::NoSession);
+        }
+        if issue.auto_wakes >= limit {
+            return Ok(Wake::AtLimit);
+        }
+        issue.auto_wakes += 1;
+        issue.launch_queued = true;
+        issue.close_when = close_when;
+        let wakes = issue.auto_wakes;
+        config::save_state(&state, project_root)?;
+        Ok(Wake::Queued(wakes))
     })
 }
 
@@ -1575,6 +1621,41 @@ mod tests {
                 Some(format!("session-{}", launched.id).as_str())
             );
         }
+    }
+
+    fn card_with_session(root: &Path) -> String {
+        let id = create_issue(root, titled("Fix".to_string())).unwrap().id;
+        let mut state = config::load_state(root);
+        let _ = state.issues[0].attach_session("ses-1".to_string());
+        config::save_state(&state, root).unwrap();
+        id
+    }
+
+    #[test]
+    fn a_wake_queues_the_agent_until_the_limit() {
+        let dir = setup_project();
+        let id = card_with_session(dir.path());
+
+        let wakes: Vec<Wake> = (0..3)
+            .map(|_| queue_wake(dir.path(), &id, 2, None).unwrap())
+            .collect();
+
+        assert_eq!(wakes, vec![Wake::Queued(1), Wake::Queued(2), Wake::AtLimit]);
+        assert!(config::load_state(dir.path()).issues[0].launch_queued);
+    }
+
+    #[test]
+    fn a_card_without_a_conversation_is_not_woken() {
+        let dir = setup_project();
+        let id = create_issue(dir.path(), titled("Fix".to_string()))
+            .unwrap()
+            .id;
+
+        assert_eq!(
+            queue_wake(dir.path(), &id, 3, None).unwrap(),
+            Wake::NoSession
+        );
+        assert!(!config::load_state(dir.path()).issues[0].launch_queued);
     }
 
     fn titled(title: String) -> CreateOptions {

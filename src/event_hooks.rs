@@ -230,7 +230,7 @@ impl Project {
     /// merge state directly, since `pr_attention` ranks failing checks and
     /// requested changes above a conflict, and GitHub doesn't run checks on a
     /// conflicting PR. Drafts count: an agent can rebase those too.
-    fn pr_conflicting(&self, issue: &Issue) -> Option<bool> {
+    pub(crate) fn pr_conflicting(&self, issue: &Issue) -> Option<bool> {
         let pr = self.pr_for(issue)?;
         let mine = self.live.user_prs.iter().any(|own| own.number == pr.number);
         if pr.state != PrState::Open || !mine || pr.merge_queue.is_some() {

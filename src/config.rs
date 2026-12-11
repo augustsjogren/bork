@@ -332,6 +332,24 @@ fn max_busy_agents_from(contents: &str) -> Option<usize> {
     usize::try_from(table.get("max_busy_agents")?.as_u64()?).ok()
 }
 
+/// How often `bork msg send --wake` may queue a card's agent before the user
+/// opens its session again. Global-only, like `max_busy_agents`.
+pub fn max_auto_wakes() -> u32 {
+    let contents = fs::read_to_string(global_config_path()).unwrap_or_default();
+    max_auto_wakes_from(&contents)
+}
+
+fn max_auto_wakes_from(contents: &str) -> u32 {
+    let table = toml_lite::parse(contents);
+    table
+        .get("max_auto_wakes")
+        .and_then(|value| value.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(DEFAULT_MAX_AUTO_WAKES)
+}
+
+const DEFAULT_MAX_AUTO_WAKES: u32 = 3;
+
 /// Path of the legacy `agents.toml` file. Kept only so we can warn the user
 /// once on startup; the file is no longer parsed.
 pub fn legacy_agents_config_path() -> PathBuf {
@@ -1086,6 +1104,12 @@ mod tests {
         assert_eq!(max_busy_agents_from("max_busy_agents = 3\n"), Some(3));
         assert_eq!(max_busy_agents_from("[hooks]\nmax_busy_agents = 3\n"), None);
         assert_eq!(max_busy_agents_from("debug = true\n"), None);
+    }
+
+    #[test]
+    fn max_auto_wakes_defaults_to_three() {
+        assert_eq!(max_auto_wakes_from("max_auto_wakes = 1\n"), 1);
+        assert_eq!(max_auto_wakes_from("debug = true\n"), 3);
     }
 
     fn merge_to_app(global: &str, project: &str) -> AppConfig {

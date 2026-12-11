@@ -543,6 +543,19 @@ max_busy_agents = 3
 
 A held start still creates the card and its worktree, but its agent and setup script wait: the card shows `· queued`, the command says so, and the TUI starts queued cards in board order as slots free (Enter starts one right away). A held nudge waits too; the message itself is already in the agent's inbox. Hooks, imports and card moves keep running while paused. A start counts as automatic when `BORK_ISSUE_ID` or `BORK_EVENT` is set, so `bork issue start` typed inside an agent's own pane is queued as well. `bork issue send` types straight into a pane and is not held.
 
+#### Waking an agent from a hook
+
+`bork msg send --wake <card> <text>` also resumes the card's agent when it isn't running, so a hook can get a stopped card to fix its own PR:
+
+```toml
+[hooks]
+pr_conflicting = 'bork msg send --wake --close-when-done "$BORK_ISSUE_ID" "#$BORK_PR_NUMBER conflicts with its base. Rebase, resolve, git push --force-with-lease."'
+```
+
+The wake goes through the same queue as a held start: the TUI resumes the card's last conversation when a slot is free, and the message reaches the agent as a nudge once it is idle. A wake never starts a fresh conversation, so a card that never ran an agent only gets the message. A card is woken at most `max_auto_wakes` times (global config, default 3) until you open its session, so a fix that keeps failing can't wake it forever.
+
+With `--close-when-done`, bork ends the woken session once its agent has worked and gone idle again, unless you opened it in the meantime or are attached to it. The conversation stays resumable. An agent waiting on a permission prompt isn't idle, so it stays open and shows as needing you. Run from a `pr_conflicting` hook, it also waits until the PR no longer conflicts, so an agent that stopped to ask before force-pushing stays open too.
+
 ### Event Hooks
 
 Hooks run a shell command when a card on the focused board changes. Set them in a `[hooks]` section in either config layer. Each event is set on its own, so a project can override one global hook and keep the others, and an empty command turns a global hook off for that project.

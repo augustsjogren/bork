@@ -673,6 +673,17 @@ pub struct Issue {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launch_queued: bool,
 
+    /// How often `bork msg send --wake` queued this card's agent since the
+    /// user last opened its session. Stops at `max_auto_wakes`, so a fix
+    /// that keeps failing can't wake the agent forever.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub auto_wakes: u32,
+
+    /// Woken with `--close-when-done`: when the TUI ends the session,
+    /// unless the user opens it first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_when: Option<CloseWhen>,
+
     /// Set when the card's authored PR closed while its session was still
     /// running and sync moved it to Done instead of removing it. The Done
     /// TTL leaves such a session alone, and sync never moves the card again.
@@ -768,6 +779,8 @@ impl Issue {
             mission_id: None,
             mission_notes_off: false,
             launch_queued: false,
+            auto_wakes: 0,
+            close_when: None,
             session_id: None,
             linear_id: None,
             linear_identifier: None,
@@ -1220,6 +1233,19 @@ pub enum MergeBlocker {
     Computing,
 }
 
+/// When bork ends a session it woke (`bork msg send --wake
+/// --close-when-done`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseWhen {
+    /// Once its agent has worked and gone idle.
+    Idle,
+    /// Once its agent has worked and gone idle and its PR no longer
+    /// conflicts, so an agent that stopped to ask before force-pushing
+    /// stays open.
+    ConflictResolved,
+}
+
 /// Where an open PR stands in a merge queue, GitHub's own or Trunk's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MergeQueueState {
@@ -1322,6 +1348,10 @@ fn session_label(project_name: &str, id: &str, rex: bool) -> String {
         return id.to_string();
     }
     format!("{project_name}-{id}")
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[cfg(test)]

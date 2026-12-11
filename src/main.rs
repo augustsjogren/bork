@@ -1982,6 +1982,16 @@ enum MsgCommand {
         /// Sender (defaults to BORK_ISSUE_ID, else `user`)
         #[arg(long)]
         from: Option<String>,
+
+        /// Also resume the card's agent when it isn't running, once a slot
+        /// is free (at most max_auto_wakes times until you open its session)
+        #[arg(long)]
+        wake: bool,
+
+        /// With --wake: end the session once its agent finishes the run,
+        /// unless you open it first
+        #[arg(long, requires = "wake")]
+        close_when_done: bool,
     },
 
     /// Print and mark read the messages sent to a card
@@ -2030,7 +2040,13 @@ fn run_msg_command(command: MsgCommand) -> anyhow::Result<()> {
         .ok()
         .filter(|id| !id.is_empty());
     match command {
-        MsgCommand::Send { to, text, from } => {
+        MsgCommand::Send {
+            to,
+            text,
+            from,
+            wake,
+            close_when_done,
+        } => {
             let state = config::load_state(&project_root);
             let Some(idx) = ops::find_issue_index(&state.issues, &to) else {
                 anyhow::bail!("no card {to}");
@@ -2038,7 +2054,39 @@ fn run_msg_command(command: MsgCommand) -> anyhow::Result<()> {
             let to = state.issues[idx].id.clone();
             let from = from.or(own_id).unwrap_or_else(|| "user".to_string());
             inbox::send(&project_root, &from, &to, &text.join(" "))?;
-            println!("Sent to {to}");
+            if !wake {
+                println!("Sent to {to}");
+                return Ok(());
+            }
+            let project_name = config::load_config_from(&project_root).project_name;
+            let session = state.issues[idx].session_name(&project_name);
+            if external::mux::session_exists(&session) {
+                println!("Sent to {to}; its agent is running");
+                return Ok(());
+            }
+            let limit = config::max_auto_wakes();
+            // From a pr_conflicting hook, the run is only done once the
+            // conflict is gone.
+            let close_when = close_when_done.then(|| {
+                let event = std::env::var("BORK_EVENT").ok();
+                match event.as_deref().and_then(event_hooks::HookEvent::parse) {
+                    Some(event_hooks::HookEvent::PrConflicting) => {
+                        types::CloseWhen::ConflictResolved
+                    }
+                    _ => types::CloseWhen::Idle,
+                }
+            });
+            match ops::queue_wake(&project_root, &to, limit, close_when)? {
+                ops::Wake::Queued(n) => println!(
+                    "Sent to {to}; its agent resumes when a slot is free (wake {n} of {limit})"
+                ),
+                ops::Wake::AtLimit => println!(
+                    "Sent to {to}; not woken, already woken {limit} times since its session was last opened"
+                ),
+                ops::Wake::NoSession => {
+                    println!("Sent to {to}; not woken, it has no conversation to resume")
+                }
+            }
             Ok(())
         }
         MsgCommand::Read { id, peek, hook } => {
@@ -4225,6 +4273,7 @@ fn run_tui() -> anyhow::Result<()> {
                 hook_runner.queue(run);
             }
             inbox::deliver(&app, &mut slots);
+            automation::close_finished_wakes(&mut app);
             handler::launch_queued_cards(&mut app, &action_tx, &mut slots);
 
             // The 48h backup warning depends on the clock, not on a worker

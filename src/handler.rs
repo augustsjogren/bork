@@ -1158,6 +1158,15 @@ fn handle_normal(
                 return PostAction::None;
             }
 
+            // The user is looking at the card again, so hooks may wake it
+            // again (`bork msg send --wake`).
+            if issue.auto_wakes > 0 || issue.close_when.is_some() {
+                let project = app.context_project_mut(ctx);
+                project.issues[idx].auto_wakes = 0;
+                project.issues[idx].close_when = None;
+                project.mark_dirty();
+            }
+
             let session_name = issue.session_name(&app.context_project(ctx).config.project_name);
             let popup_title = format!("{}: {}", issue.id, issue.title);
 
@@ -7873,6 +7882,23 @@ mod tests {
             }),
             ..test_issue(id, Column::Todo)
         }
+    }
+
+    #[test]
+    fn opening_a_session_resets_its_wake_count_and_keeps_it_open() {
+        let mut app = test_app();
+        let mut issue = test_issue("bork-1", Column::Todo);
+        issue.auto_wakes = 2;
+        issue.close_when = Some(crate::types::CloseWhen::Idle);
+        let session = issue.session_name(&app.project().config.project_name);
+        app.project_mut().issues.push(issue);
+        app.project_mut().live.active_sessions.insert(session);
+
+        let post = act(&mut app, Action::OpenSession);
+
+        assert!(matches!(post, PostAction::OpenTmuxPopup { .. }));
+        assert_eq!(app.project().issues[0].auto_wakes, 0);
+        assert_eq!(app.project().issues[0].close_when, None);
     }
 
     #[test]

@@ -113,6 +113,9 @@ pub fn apply_git_poll(live: &mut LiveState, result: crate::external::git::GitPol
 #[derive(Default)]
 pub struct LiveState {
     pub active_sessions: HashSet<String>,
+    /// Cards woken with `--close-when-done` whose agent has been seen
+    /// working since, so going idle means the run is over.
+    pub woken_and_busy: HashSet<String>,
     pub agent_statuses: HashMap<String, AgentStatusInfo>,
     pub listening_ports: HashMap<String, Vec<u16>>,
     pub worktree_statuses: HashMap<String, WorktreeStatus>,
@@ -2642,6 +2645,8 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         mission_id: _,
         mission_notes_off: _,
         launch_queued: _,
+        auto_wakes: _,
+        close_when: _,
         // Merged entry-wise, interleaved with the kind/orchestrator logic below.
         sessions: _,
         session_dirs: _,
@@ -2696,6 +2701,8 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(mission_id);
     merge_field!(mission_notes_off);
     merge_field!(launch_queued);
+    merge_field!(auto_wakes);
+    merge_field!(close_when);
 
     merge_cloud_fields(memory, base, file);
 

@@ -8,9 +8,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::app::App;
+use crate::app::{App, Project};
 use crate::global_config::global_config_dir;
-use crate::types::AgentStatus;
+use crate::types::{AgentStatus, CloseWhen};
 
 /// Present while automatic agent work is paused, so the TUI and the CLI share
 /// the switch and it outlives a restart.
@@ -97,6 +97,71 @@ impl Slots {
                 true
             }
         }
+    }
+}
+
+impl Project {
+    /// Sessions of cards woken with `--close-when-done` whose agent worked
+    /// and is now idle, with their `close_when` met. Clears it. An agent
+    /// waiting on a permission prompt isn't idle, so it stays open; one idle
+    /// while its PR still conflicts (or GitHub hasn't worked out whether it
+    /// does) stays open until that changes.
+    pub fn take_finished_wakes(&mut self) -> Vec<String> {
+        let mut finished = Vec::new();
+        for idx in 0..self.issues.len() {
+            let issue = &self.issues[idx];
+            let session = issue.session_name(&self.config.project_name);
+            let Some(close_when) = issue.close_when else {
+                continue;
+            };
+            if !self.is_session_alive(&session) {
+                continue;
+            }
+            match self.resolved_agent_status(issue) {
+                AgentStatus::Busy => {
+                    self.live.woken_and_busy.insert(issue.id.clone());
+                }
+                AgentStatus::Idle if self.live.woken_and_busy.contains(&issue.id) => {
+                    let done = match close_when {
+                        CloseWhen::Idle => true,
+                        CloseWhen::ConflictResolved => self.pr_conflicting(issue) == Some(false),
+                    };
+                    if done {
+                        self.live.woken_and_busy.remove(&self.issues[idx].id);
+                        self.issues[idx].close_when = None;
+                        self.mark_dirty();
+                        finished.push(session);
+                    }
+                }
+                _ => {}
+            }
+        }
+        finished
+    }
+}
+
+/// End the sessions of woken cards whose fix run is over, on every board.
+/// Their conversation stays resumable. A session someone attached to in the
+/// meantime is left open.
+pub(crate) fn close_finished_wakes(app: &mut App) {
+    for project in &mut app.projects {
+        let sessions = project.take_finished_wakes();
+        if sessions.is_empty() {
+            continue;
+        }
+        let root = project.config.project_root.clone();
+        std::thread::spawn(move || {
+            let mut failures = Vec::new();
+            for session in sessions {
+                if crate::external::mux::session_attached(&session) {
+                    continue;
+                }
+                if let Err(e) = crate::external::agent::terminate_session(&root, &session) {
+                    failures.push(format!("{session} not closed after its wake: {e}"));
+                }
+            }
+            crate::config::append_error_log(&root, &failures);
+        });
     }
 }
 

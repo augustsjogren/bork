@@ -661,3 +661,68 @@ fn a_later_review_request_reopens_the_card_again() {
 
     assert_eq!(app.project().issues[0].column, Column::CodeReview);
 }
+
+/// A card woken with `close_when`, its session running.
+fn woken_app(mut issue: Issue, close_when: crate::types::CloseWhen) -> (App, String) {
+    issue.close_when = Some(close_when);
+    let mut app = test_app(vec![issue]);
+    let session = app.project().issues[0].session_name(&app.project().config.project_name);
+    app.project_mut()
+        .live
+        .active_sessions
+        .insert(session.clone());
+    (app, session)
+}
+
+fn set_agent_status(app: &mut App, session: &str, status: AgentStatus) {
+    app.project_mut().live.agent_statuses.insert(
+        session.to_string(),
+        AgentStatusInfo {
+            status,
+            activity: None,
+            updated_at: 0,
+        },
+    );
+}
+
+#[test]
+fn a_woken_session_closes_only_after_its_agent_worked_and_went_idle() {
+    let issue = Issue::new("bork-1", "Fix", Column::InProgress, AgentKind::Claude);
+    let (mut app, session) = woken_app(issue, crate::types::CloseWhen::Idle);
+
+    let mut closed = Vec::new();
+    for status in [AgentStatus::Idle, AgentStatus::Busy, AgentStatus::Idle] {
+        set_agent_status(&mut app, &session, status);
+        closed.push(app.project_mut().take_finished_wakes());
+    }
+
+    assert_eq!(closed, vec![vec![], vec![], vec![session]]);
+    assert_eq!(app.project().issues[0].close_when, None);
+}
+
+#[test]
+fn a_session_woken_for_a_conflict_stays_open_until_the_conflict_is_gone() {
+    use crate::types::MergeBlocker;
+    let issue = issue_linked_to_pr("bork-1", 7, None);
+    let (mut app, session) = woken_app(issue, crate::types::CloseWhen::ConflictResolved);
+    let mut pr = test_pr(7, "feature");
+    pr.merge_blocker = Some(MergeBlocker::Conflicts);
+    app.project_mut().live.user_prs = vec![pr];
+    set_agent_status(&mut app, &session, AgentStatus::Busy);
+    app.project_mut().take_finished_wakes();
+    set_agent_status(&mut app, &session, AgentStatus::Idle);
+
+    let mut closed = Vec::new();
+    // Stopped to ask before force-pushing, then GitHub still computing
+    // after the push, then resolved.
+    for blocker in [
+        Some(MergeBlocker::Conflicts),
+        Some(MergeBlocker::Computing),
+        None,
+    ] {
+        app.project_mut().live.user_prs[0].merge_blocker = blocker;
+        closed.push(app.project_mut().take_finished_wakes().len());
+    }
+
+    assert_eq!(closed, vec![0, 0, 1]);
+}
