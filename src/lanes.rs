@@ -15,20 +15,27 @@ pub fn in_missions_lane(issue: &Issue) -> bool {
 }
 
 /// Stable partition: missions first, then own work, then review-imported
-/// cards, each group in board order. The board draws the review boundary.
+/// cards, each group in board order with the cards that need you on top. The
+/// board draws the review boundary.
 pub(crate) fn column_order(
     mut items: Vec<(usize, &Issue)>,
     is_stale: impl Fn(&Issue) -> bool,
+    needs_you: impl Fn(&Issue) -> bool,
 ) -> Vec<(usize, &Issue)> {
-    items.sort_by_key(|(_, issue)| column_group(issue, is_stale(issue)));
+    items.sort_by_key(|(_, issue)| column_group(issue, is_stale(issue), needs_you(issue)));
     items
 }
 
-pub(crate) fn column_group(issue: &Issue, stale: bool) -> (bool, bool, bool) {
+pub(crate) fn column_group(
+    issue: &Issue,
+    stale: bool,
+    needs_you: bool,
+) -> (bool, bool, bool, bool) {
     (
         issue.kind != IssueKind::Mission,
         stale,
         issue.is_review_import(),
+        !needs_you,
     )
 }
 

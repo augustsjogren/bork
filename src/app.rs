@@ -619,8 +619,9 @@ impl Project {
             .collect();
         let now = unix_now();
         let is_stale = |issue: &Issue| self.idle_for(issue, now).is_some();
+        let needs_you = |issue: &Issue| self.needs_you(issue);
         let Some(anchor) = self.link_filter.as_deref() else {
-            return column_order(matches, is_stale);
+            return column_order(matches, is_stale, needs_you);
         };
         // Resolve the component once (cached) instead of per-issue, then filter.
         self.with_linked_component(anchor, |component| {
@@ -630,6 +631,7 @@ impl Project {
                     .filter(|(_, issue)| component.contains(&issue.id.to_lowercase()))
                     .collect(),
                 is_stale,
+                needs_you,
             )
         })
     }
@@ -942,7 +944,13 @@ impl Project {
         }
         // Cards move within their group; the column order keeps them there.
         let now = unix_now();
-        let group = |issue: &Issue| column_group(issue, self.idle_for(issue, now).is_some());
+        let group = |issue: &Issue| {
+            column_group(
+                issue,
+                self.idle_for(issue, now).is_some(),
+                self.needs_you(issue),
+            )
+        };
         if group(items[row].1) != group(items[target_row].1) {
             return;
         }
@@ -4450,9 +4458,7 @@ mod tests {
             issue_linked_to_pr("bork-4", 7, None),
         ]);
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
-        let column = Column::CodeReview.index();
-        app.project_mut().selected_column = column;
-        app.project_mut().selected_row[column] = 3;
+        assert!(app.project_mut().select_issue("bork-4", ""));
         let ctx = app.action_context();
         let selected = |app: &App| app.project().selected_issue("").unwrap().id.clone();
         assert_eq!(selected(&app), "bork-4");
@@ -5726,6 +5732,7 @@ mod tests {
             WorktreeStatus {
                 staged: 3,
                 unstaged: 1,
+                untracked: 0,
             },
         );
         let changed = app.project_mut().auto_assign_worktrees();
@@ -7315,6 +7322,7 @@ mod tests {
             WorktreeStatus {
                 staged: 3,
                 unstaged: 5,
+                untracked: 0,
             },
         );
         app.project_mut()
@@ -7349,6 +7357,7 @@ mod tests {
             WorktreeStatus {
                 staged: 1,
                 unstaged: 2,
+                untracked: 0,
             },
         );
         app.project_mut()
@@ -7381,6 +7390,7 @@ mod tests {
             WorktreeStatus {
                 staged: 2,
                 unstaged: 4,
+                untracked: 0,
             },
         );
 
@@ -7404,6 +7414,7 @@ mod tests {
             WorktreeStatus {
                 staged: 1,
                 unstaged: 0,
+                untracked: 0,
             },
         );
         app.project_mut().live.frozen_worktree_statuses.insert(
@@ -7411,6 +7422,7 @@ mod tests {
             WorktreeStatus {
                 staged: 99,
                 unstaged: 99,
+                untracked: 0,
             },
         );
 
@@ -9900,6 +9912,7 @@ mod tests {
             Some(crate::types::WorktreeStatus {
                 staged: 0,
                 unstaged: 0,
+                untracked: 0,
             }),
             None,
             false,
@@ -9913,6 +9926,7 @@ mod tests {
             Some(crate::types::WorktreeStatus {
                 staged: 0,
                 unstaged: 1,
+                untracked: 0,
             }),
             None,
             false,
@@ -10045,6 +10059,7 @@ mod tests {
             WorktreeStatus {
                 staged: 0,
                 unstaged: 0,
+                untracked: 0,
             },
         );
         let candidates = crate::prune::build_candidates(app.project(), vec!["wt-1".into()]);
@@ -10060,6 +10075,7 @@ mod tests {
             WorktreeStatus {
                 staged: 0,
                 unstaged: 2,
+                untracked: 0,
             },
         );
         let candidates = crate::prune::build_candidates(app.project(), vec!["wt-frozen".into()]);
@@ -10077,6 +10093,7 @@ mod tests {
             WorktreeStatus {
                 staged: 0,
                 unstaged: 0,
+                untracked: 0,
             },
         );
         let candidates = crate::prune::build_candidates(app.project(), vec!["wt-1".into()]);

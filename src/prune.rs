@@ -347,6 +347,7 @@ mod tests {
         let status = Some(WorktreeStatus {
             staged: 0,
             unstaged: if dirty { 1 } else { 0 },
+            untracked: 0,
         });
         let issue = column.map(|c| {
             let mut i = make_issue("bork-1", Some(worktree));

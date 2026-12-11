@@ -4,7 +4,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::{App, InputMode, MessageKind};
+use crate::app::{App, InputMode, MessageKind, Project};
+use crate::attention::Attention;
+use crate::types::{AgentStatus, Issue};
 use crate::ui::styles;
 
 /// Dot-matrix Pillar Sweep spinner. Filled dots use ACCENT, empty dots use DIM.
@@ -67,6 +69,27 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(ratatui::style::Color::Yellow),
         ));
     }
+    let busy = count_visible_cards(app, |project, issue| {
+        project.resolved_agent_status(issue) == AgentStatus::Busy
+    });
+    if busy > 0 {
+        title_spans.push(Span::styled(
+            format!(" \u{25cf} {busy} busy "),
+            Style::default().fg(ratatui::style::Color::Green),
+        ));
+    }
+    let ci_failing = count_visible_cards(app, |project, issue| {
+        matches!(
+            project.attention_for(issue),
+            Some(Attention::ChecksFailing | Attention::ChecksAndChanges)
+        )
+    });
+    if ci_failing > 0 {
+        title_spans.push(Span::styled(
+            format!(" \u{2717} {ci_failing} CI failing "),
+            Style::default().fg(ratatui::style::Color::Red),
+        ));
+    }
     if let Some(badge) = automation_span(app) {
         title_spans.push(badge);
     }
@@ -104,6 +127,21 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 
     let title = Line::from(title_spans);
     frame.render_widget(Paragraph::new(title), title_area);
+}
+
+/// Cards on the visible swimlanes that `matches` picks.
+fn count_visible_cards(app: &App, matches: impl Fn(&Project, &Issue) -> bool) -> usize {
+    app.visible_swimlanes()
+        .iter()
+        .filter_map(|id| app.find_project(id))
+        .map(|project| {
+            project
+                .issues
+                .iter()
+                .filter(|issue| matches(project, issue))
+                .count()
+        })
+        .sum()
 }
 
 /// Longest mission title the header shows before cutting it.

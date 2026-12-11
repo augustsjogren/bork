@@ -44,9 +44,7 @@ pub const BORDER: Color = Color::DarkGray;
 
 pub fn column_header_style(selected: bool) -> Style {
     if selected {
-        Style::default()
-            .fg(ACCENT)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
     }
@@ -58,7 +56,8 @@ pub fn card_border_style(selected: bool, marked: bool) -> Style {
     } else if marked {
         Style::default().fg(Color::Green)
     } else {
-        Style::default().fg(BORDER)
+        // Faint, so titles and status outweigh the frames around them.
+        Style::default().fg(BORDER).add_modifier(Modifier::DIM)
     }
 }
 
@@ -72,6 +71,21 @@ pub fn orchestrator_card_border_style(selected: bool, marked: bool) -> Style {
     } else {
         Style::default().fg(Color::Magenta)
     }
+}
+
+/// Colours missions take in turn, by their place among the open missions.
+/// Yellow and red mean "needs you", green marks and cyan selects, so missions
+/// keep to the rest; a board with more open missions reuses them, and the
+/// mission tag's text tells those apart.
+const MISSION_COLORS: [Color; 4] = [
+    Color::Magenta,
+    Color::Blue,
+    Color::LightMagenta,
+    Color::LightBlue,
+];
+
+pub fn mission_color(index: usize) -> Color {
+    MISSION_COLORS[index % MISSION_COLORS.len()]
 }
 
 pub fn orchestrator_badge_style() -> Style {
@@ -129,10 +143,6 @@ pub fn agent_status_color(status: &AgentStatus) -> Color {
 
 pub fn session_alive_style() -> Style {
     Style::default().fg(Color::Green)
-}
-
-pub fn session_dead_style() -> Style {
-    Style::default().fg(Color::Gray)
 }
 
 pub fn dim_style() -> Style {

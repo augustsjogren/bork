@@ -11,10 +11,12 @@ use crate::ui::card;
 use crate::ui::styles;
 
 const MIN_SWIMLANE_HEIGHT: u16 = 3;
-/// Blank columns between a card and its column frame.
-const CARD_GAP_X: u16 = 1;
+/// Blank rows between a column's title and its first card.
+const CARD_GAP_TOP: u16 = 1;
 /// Blank columns between neighbouring board columns.
-const COLUMN_GAP: u16 = 1;
+const COLUMN_GAP: u16 = 3;
+/// Blank rows between stacked cards.
+const CARD_GAP_Y: u16 = 1;
 
 pub fn render_board(
     frame: &mut Frame,
@@ -87,33 +89,61 @@ fn render_columns(
     search_query: &str,
 ) {
     let lanes = project.lane_order();
+    let missions_width = missions_lane_width(project, search_query, area.width);
     let widths = lanes.iter().map(|&lane| {
         if lane == MISSIONS_LANE {
-            Constraint::Fill(MISSIONS_LANE_WEIGHT)
+            Constraint::Length(missions_width)
         } else {
-            Constraint::Fill(STATUS_LANE_WEIGHT)
+            Constraint::Fill(1)
         }
     });
     let areas = Layout::horizontal(widths).spacing(COLUMN_GAP).split(area);
 
     for (&lane, &lane_area) in lanes.iter().zip(areas.iter()) {
-        let is_selected_col = is_focused_lane && lane == project.selected_column;
         render_column(
             frame,
             project,
             lane,
             lane_area,
-            is_selected_col,
+            is_focused_lane,
             card_size,
             search_query,
         );
     }
 }
 
-/// Mission cards are compact, so their lane takes two parts of the width to
-/// each status column's three.
-const MISSIONS_LANE_WEIGHT: u16 = 2;
-const STATUS_LANE_WEIGHT: u16 = 3;
+/// Narrowest and widest the Missions lane gets.
+const MISSIONS_LANE_MIN: u16 = 32;
+const MISSIONS_LANE_MAX: u16 = 48;
+/// Columns around a mission card's text: the card's frame and padding, and a
+/// little air so the lane doesn't feel packed.
+const MISSIONS_LANE_CHROME: usize = 2 + 2 + 4;
+
+/// Mission cards hold a title and their Linear projects, so their lane is as
+/// wide as the longest of those needs, within bounds and never more than a
+/// fifth of the board, and the status columns get the rest.
+fn missions_lane_width(project: &Project, search_query: &str, board_width: u16) -> u16 {
+    let longest = project
+        .lane_issues(MISSIONS_LANE, search_query)
+        .iter()
+        .map(|(_, issue)| {
+            let title = format!("[M] {}", card::display_title(&issue.title));
+            let names: Vec<&str> = issue
+                .linear_projects
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect();
+            let projects = format!("\u{2261} {}", names.join(", "));
+            Span::raw(title).width().max(Span::raw(projects).width())
+        })
+        .max()
+        .unwrap_or(0);
+    let wanted = u16::try_from(longest + MISSIONS_LANE_CHROME).unwrap_or(u16::MAX);
+    let max = MISSIONS_LANE_MAX
+        .min(board_width / 5)
+        .max(MISSIONS_LANE_MIN);
+    wanted.clamp(MISSIONS_LANE_MIN, max)
+}
 
 fn lane_title(lane: usize) -> String {
     match Column::from_index(lane) {
@@ -127,27 +157,47 @@ fn render_column(
     project: &Project,
     lane: usize,
     area: Rect,
-    is_selected_col: bool,
+    is_focused_lane: bool,
     card_size: CardSize,
     search_query: &str,
 ) {
+    let is_selected_col = is_focused_lane && lane == project.selected_column;
     let issues = project.lane_issues(lane, search_query);
     let count = issues.len();
     let selected_row = project.selected_row[lane];
-    let heights: Vec<u16> = issues
+    let contexts: Vec<card::CardContext> = issues
         .iter()
-        .map(|(_, issue)| card::card_height(issue, card_size))
+        .enumerate()
+        .map(|(row, (_, issue))| {
+            card_context(
+                project,
+                issue,
+                is_selected_col && row == selected_row,
+                search_query,
+            )
+        })
+        .collect();
+    // Each card's height counts the gap below it, so the viewport leaves room
+    // for the gaps between the cards it shows.
+    let heights: Vec<u16> = contexts
+        .iter()
+        .map(|ctx| card::card_height(ctx, card_size) + CARD_GAP_Y)
         .collect();
 
     let border_style = styles::card_border_style(is_selected_col, false);
     let title_style = styles::column_header_style(is_selected_col);
-    let title = format!(" {} ({}) ", lane_title(lane), count);
+    let title = Line::from(vec![
+        Span::styled(format!(" {} ", lane_title(lane)), title_style),
+        Span::styled(format!("{count} "), styles::dim_style()),
+    ]);
 
+    // A column is its title on a rule, not a frame: the cards carry frames of
+    // their own, and boxes inside boxes made the board busy.
     let block = Block::default()
-        .borders(Borders::ALL)
+        .borders(Borders::TOP)
         .border_style(border_style)
-        .padding(Padding::horizontal(CARD_GAP_X))
-        .title(Span::styled(title, title_style));
+        .padding(Padding::top(CARD_GAP_TOP))
+        .title(title);
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -195,9 +245,9 @@ fn render_column(
         review_boundary.filter(|&boundary| boundary > viewport_start && boundary < viewport_end);
 
     let mut cards_above = 0u16;
-    for (visible_idx, (_global_idx, issue)) in
-        issues[viewport_start..viewport_end].iter().enumerate()
-    {
+    // The first row below the last card drawn, gap included.
+    let mut below_cards = inner.y + y_offset;
+    for (visible_idx, ctx) in contexts[viewport_start..viewport_end].iter().enumerate() {
         let absolute_idx = viewport_start + visible_idx;
         let card_h = heights[absolute_idx];
         let divider_rows: u16 = match review_divider_before {
@@ -224,38 +274,43 @@ fn render_column(
             );
         }
 
-        let card_area = Rect::new(inner.x, card_y, inner.width, card_h);
-        let is_selected = is_selected_col && absolute_idx == selected_row;
-        let marked = project.marked_issues.contains(&issue.id.to_lowercase());
-
-        let pr = project.pr_for(issue);
-        let ctx = card::CardContext {
-            issue,
-            selected: is_selected,
-            marked,
-            session_alive: project
-                .is_session_alive(&issue.session_name(&project.config.project_name)),
-            agent_status: project.resolved_agent_status(issue),
-            activity: project.resolved_activity(issue),
-            git_status: project.worktree_status_for(issue),
-            pr,
-            project,
-            ports: project.listening_ports_for(issue),
-            search_query,
-        };
-
-        card::render_card(frame, &ctx, card_area, card_size);
+        let card_area = Rect::new(inner.x, card_y, inner.width, card_h - CARD_GAP_Y);
+        card::render_card(frame, ctx, card_area, card_size);
+        below_cards = card_y + card_h;
     }
 
     if has_below {
         let remaining = count - viewport_end;
-        let indicator_y = inner.y + inner.height - 1;
+        // Right under the last card, a gap below it, rather than at the
+        // column's foot where a short last card leaves it stranded.
+        let indicator_y = below_cards.min(inner.y + inner.height - 1);
         let indicator = Line::from(Span::styled(
             format!("  {} more below", remaining),
             styles::dim_style(),
         ));
         let indicator_area = Rect::new(inner.x, indicator_y, inner.width, 1);
         frame.render_widget(Paragraph::new(indicator), indicator_area);
+    }
+}
+
+fn card_context<'a>(
+    project: &'a Project,
+    issue: &'a crate::types::Issue,
+    selected: bool,
+    search_query: &'a str,
+) -> card::CardContext<'a> {
+    card::CardContext {
+        issue,
+        selected,
+        marked: project.marked_issues.contains(&issue.id.to_lowercase()),
+        session_alive: project.is_session_alive(&issue.session_name(&project.config.project_name)),
+        agent_status: project.resolved_agent_status(issue),
+        activity: project.resolved_activity(issue),
+        git_status: project.worktree_status_for(issue),
+        pr: project.pr_for(issue),
+        project,
+        ports: project.listening_ports_for(issue),
+        search_query,
     }
 }
 
@@ -314,6 +369,60 @@ fn compute_viewport(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn missions_board(titles: &[&str]) -> Project {
+        use crate::config::{AppConfig, AppState};
+        use crate::types::{AgentKind, Issue, IssueKind};
+        let issues = titles
+            .iter()
+            .enumerate()
+            .map(|(index, title)| Issue {
+                kind: IssueKind::Mission,
+                ..Issue::new(
+                    format!("bork-{index}"),
+                    *title,
+                    Column::InProgress,
+                    AgentKind::Claude,
+                )
+            })
+            .collect();
+        Project::new(
+            AppConfig {
+                project_name: "test".into(),
+                project_root: "/tmp/bork-board-test".into(),
+                missions_column: true,
+                ..Default::default()
+            },
+            AppState {
+                issues,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn missions_lane_fits_its_longest_title_within_bounds() {
+        let short = missions_board(&["Triage"]);
+        let medium = missions_board(&["Triage", "Search index migration"]);
+        let long = missions_board(&["A mission title that goes on for far too long to fit"]);
+
+        assert_eq!(missions_lane_width(&short, "", 240), MISSIONS_LANE_MIN);
+        assert_eq!(
+            missions_lane_width(&medium, "", 240),
+            ("[M] Search index migration".len() + MISSIONS_LANE_CHROME) as u16
+        );
+        assert_eq!(missions_lane_width(&long, "", 260), MISSIONS_LANE_MAX);
+        assert_eq!(
+            missions_lane_width(&long, "", 200),
+            40,
+            "a fifth of the board"
+        );
+        assert_eq!(
+            missions_lane_width(&long, "", 100),
+            MISSIONS_LANE_MIN,
+            "never below the minimum"
+        );
+    }
 
     #[test]
     fn viewport_no_divider_shrinks_for_the_above_indicator_row() {

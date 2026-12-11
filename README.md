@@ -738,14 +738,22 @@ attaches only the selected PR. **Ctrl+S** imports the whole stack, or toggles it
 attachment when editing an issue. Typing continues to search, including `s`.
 An issue can follow one stack alongside its existing individual PR links.
 
-An attached stack follows GitHub's current membership. Its card summarizes CI
-across open PRs, with failures, pending checks, and unknown checks shown separately.
-Small stacks show connected PR rows; larger stacks show a count and check summary.
-Merged and closed PRs remain visible in the expanded list. Stack cards omit diff
-counts. Individual PRs show additions/deletions, or `draft` while still in draft.
-Linked issues and Linear IDs sit at bottom-left. Selecting a stack issue shows
-`s view stack` in the app shortcut bar.
-Orchestrator, mission and todo cards show their type beside the issue ID in the border. Mission cards sit at the top of their column, with a double border and a `◆` before the title. A card in an open mission shows `◆ <mission title>` in its footer, after its Linear ticket. The chip is left out when the card is too narrow, and while the board is filtered to that mission.
+An attached stack follows GitHub's current membership. Selecting a stack issue
+shows `s view stack` in the app shortcut bar.
+
+Cards only show what is news, and are only as tall as that takes:
+
+- The top border holds the card's Linear ticket, or its issue ID when it has none, after a green `▶` while its agent session is running.
+- A status row appears while the agent works (its current action), when it waits for you (a permission, an approval or an answer), or for other needs-you states such as `✓ merge` or `◉ review ready`. A stopped or idle agent shows nothing.
+- The bottom border sums up the PRs. A single PR shows its number, what's wrong with it in words (`CI failed`, `changes requested`, `conflict`) or where it stands (`draft`, `review pending`, `CI running`, `approved`), and its additions/deletions (not for drafts). A card with several PRs, or a stack, shows the count, merged PRs and running CI there, plus a row inside the card for each open PR with a problem (two at most, one on smaller cards; the rest are counted as `+N more`).
+- Link (`∞N`) and comment (`✎N`) counts, uncommitted edits to tracked files (untracked files, which tools often generate, aren't counted), a pruned worktree, open ports and days idle sit at the bottom border's right end.
+- Extra Linear tickets, Linear projects and GitHub issues get a chip row only when the card has some.
+
+A card that needs you gets a solid bar on its left edge and sorts to the top of its group (own work, then reviews). The bar is red when something broke (CI, changes requested, an agent error, a failed queue run), green when the PR is ready to merge, and yellow for anything else waiting on you. Cards sit one blank row apart.
+
+Orchestrator, mission and todo cards show their type beside the issue ID in the border. Mission cards sit at the top of their column, framed in their mission's colour, with `[M]` before the title. Each open mission takes a colour, and a card in it shows `◆ <mission title>` at the right of its top border: the `◆` in that colour, the title dimmed and cut to a short label, or just `◆` on a narrow card. The Missions lane is as wide as its longest title needs, within bounds. In the Missions lane, the mission of the selected card has its title highlighted.
+
+The header counts cards that need you, busy agents and own PRs with failing CI.
 
 Stack controls appear only when the repository supports GitHub's stack API;
 no CLI extension is required. Without `gh`, live GitHub details are hidden and

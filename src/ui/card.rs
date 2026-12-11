@@ -3,30 +3,19 @@ use std::borrow::Cow;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{CardSize, Project};
+use crate::attention::Attention;
 use crate::types::{
-    AgentStatus, Column, Issue, IssueKind, PrImportSource, PrState, PrStatus, WorktreeStatus,
+    AgentStatus, ChecksStatus, Column, GithubStackPullRequest, Issue, IssueKind, MergeBlocker,
+    MergeQueueState, PrState, PrStatus, ReviewDecision, WorktreeStatus,
 };
 use crate::ui::styles;
 
-pub const CARD_HEIGHT: u16 = 7;
-pub const CARD_HEIGHT_MEDIUM: u16 = 6;
-/// A mission card holds its title and one status line: its members carry the
-/// PRs and tickets.
-pub const MISSION_CARD_HEIGHT: u16 = 4;
-
-pub fn card_height(issue: &Issue, card_size: CardSize) -> u16 {
-    if issue.kind == IssueKind::Mission {
-        return MISSION_CARD_HEIGHT;
-    }
-    match card_size {
-        CardSize::Full => CARD_HEIGHT,
-        CardSize::Medium => CARD_HEIGHT_MEDIUM,
-    }
-}
+/// Rows a card spends on its frame.
+const FRAME_ROWS: u16 = 2;
 
 pub struct CardContext<'a> {
     pub issue: &'a Issue,
@@ -42,15 +31,33 @@ pub struct CardContext<'a> {
     pub search_query: &'a str,
 }
 
+/// A card is as tall as what it has to say: its title, plus a status row,
+/// PR problem rows and a chip row only when there is something to put there.
+pub fn card_height(ctx: &CardContext, card_size: CardSize) -> u16 {
+    let has_status = status_spans(ctx).is_some();
+    let has_chips = has_footer_chips(ctx);
+    if ctx.issue.kind == IssueKind::Mission {
+        return FRAME_ROWS + 1 + u16::from(has_status || has_chips);
+    }
+    let problem_rows = pr_view(ctx, usize::MAX, card_size).problems.len() as u16;
+    FRAME_ROWS + 1 + u16::from(has_status) + problem_rows + u16::from(has_chips)
+}
+
 pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: CardSize) {
     if area.width < 10 || area.height < 3 {
         return;
     }
 
-    let border_style = if ctx.issue.kind.is_coordinator() {
-        styles::orchestrator_card_border_style(ctx.selected, ctx.marked)
-    } else {
-        styles::card_border_style(ctx.selected, ctx.marked)
+    // A mission's frame takes its colour, the key to its members' tags.
+    let mission_frame = (ctx.issue.kind == IssueKind::Mission)
+        .then(|| card_mission_color(ctx))
+        .flatten();
+    let border_style = match mission_frame {
+        Some(color) if !ctx.selected && !ctx.marked => Style::default().fg(color),
+        _ if ctx.issue.kind.is_coordinator() => {
+            styles::orchestrator_card_border_style(ctx.selected, ctx.marked)
+        }
+        _ => styles::card_border_style(ctx.selected, ctx.marked),
     };
     let title_style = styles::card_title_style(ctx.selected);
 
@@ -60,9 +67,17 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     } else {
         format!(" {heading} ")
     };
+    // A running session is marked before the id, so a card whose agent sits
+    // idle still reads as open without spending a row on it.
+    let session_mark = ctx
+        .session_alive
+        .then(|| Span::styled(" \u{25b6}", styles::session_alive_style()));
+    let mark_width = session_mark.as_ref().map_or(0, Span::width);
+    let id_room = |label: &str| {
+        (area.width as usize).saturating_sub(Span::raw(label).width() + mark_width + 3)
+    };
     // The full mission badge only when the id still fits beside it; narrow
     // cards get the sidebar's mission glyph so the id isn't truncated.
-    let id_room = |label: &str| (area.width as usize).saturating_sub(Span::raw(label).width() + 3);
     let (type_label, type_style) = match ctx.issue.kind {
         IssueKind::Orchestrator => ("· orch ", styles::orchestrator_badge_style()),
         IssueKind::Mission if id_room("· mission ") >= Span::raw(id_text.as_str()).width() => {
@@ -75,57 +90,145 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
         IssueKind::Agentic => ("", title_style),
     };
     let id_text = styles::truncate(&id_text, id_room(type_label));
-    let mut title = highlight_spans(&id_text, ctx.search_query, title_style);
+    // The cursor's heading is drawn in reverse video so the selected card is
+    // found at a glance, without a background colour the ANSI 16 palette
+    // can't pick safely for both light and dark themes.
+    let heading_style = if ctx.selected {
+        title_style.add_modifier(Modifier::REVERSED)
+    } else {
+        title_style
+    };
+    let mut title: Vec<Span<'static>> = session_mark.into_iter().collect();
+    title.extend(highlight_spans(&id_text, ctx.search_query, heading_style));
     if !type_label.is_empty() {
         title.push(Span::styled(type_label, type_style));
     }
-    // A heavier frame marks the cursor without needing a background colour,
-    // which the ANSI 16 palette can't pick safely for both light and dark themes.
-    let border_type = if ctx.selected {
-        BorderType::Thick
-    } else if ctx.issue.kind == IssueKind::Mission {
-        BorderType::Double
-    } else {
-        BorderType::Plain
-    };
-    let block = Block::default()
+    let title_width: usize = title.iter().map(Span::width).sum();
+    // Every card has the same rounded frame: the cursor is told by its colour
+    // and reversed heading, a mission by its colour, badge and `[M]`.
+    let mut block = Block::default()
         .borders(Borders::ALL)
-        .border_type(border_type)
+        .border_type(BorderType::Rounded)
         .border_style(border_style)
+        .padding(Padding::horizontal(1))
         .title(Line::from(title));
+    // Corners and a blank on each side of every border label.
+    let border_room = (area.width as usize).saturating_sub(4);
+    if let Some(tag) = mission_tag(ctx, border_room.saturating_sub(title_width + 1)) {
+        block = block.title(Line::from(tag).right_aligned());
+    }
+    let right = bottom_indicators(ctx, border_room);
+    let right_width: usize = right.iter().map(Span::width).sum();
+    if ctx.issue.kind != IssueKind::Mission {
+        let left_room = border_room.saturating_sub(right_width + usize::from(right_width > 0));
+        let summary = pr_view(ctx, left_room, card_size).summary;
+        if !summary.is_empty() {
+            block = block.title_bottom(Line::from(padded(summary)));
+        }
+    }
+    if !right.is_empty() {
+        block = block.title_bottom(Line::from(padded(right)).right_aligned());
+    }
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if let Some(color) = needs_you_color(ctx) {
+        paint_needs_you_bar(frame, area, color);
+    }
 
     if inner.height == 0 || inner.width == 0 {
         return;
     }
 
     let max_width = inner.width as usize;
-
+    let mut lines = vec![card_title_line(ctx, max_width, title_style)];
     if ctx.issue.kind == IssueKind::Mission {
-        render_mission(frame, ctx, inner, max_width, title_style);
-        return;
+        let mut row = status_spans(ctx).unwrap_or_default();
+        if has_footer_chips(ctx) {
+            if !row.is_empty() {
+                row.push(Span::raw(" "));
+            }
+            let used = row.iter().map(Span::width).sum::<usize>();
+            row.extend(footer_chips(ctx, max_width.saturating_sub(used)));
+        }
+        if !row.is_empty() {
+            lines.push(Line::from(row));
+        }
+    } else {
+        if let Some(status) = status_spans(ctx) {
+            lines.push(Line::from(fit_spans(status, max_width)));
+        }
+        lines.extend(pr_view(ctx, max_width, card_size).problems);
+        if has_footer_chips(ctx) {
+            lines.push(Line::from(footer_chips(ctx, max_width)));
+        }
     }
-    match card_size {
-        CardSize::Full => render_full(frame, ctx, inner, max_width, title_style),
-        CardSize::Medium => render_medium(frame, ctx, inner, max_width, title_style),
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// A border label with a blank on each side, so it doesn't run into the
+/// border's line.
+fn padded(mut spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
+    spans.insert(0, Span::raw(" "));
+    spans.push(Span::raw(" "));
+    spans
+}
+
+/// Keep the spans that fit in `max_width` columns, cutting the first one
+/// that doesn't when enough of it would still read, and dropping the rest.
+fn fit_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Span<'static>> {
+    let mut fitted = Vec::with_capacity(spans.len());
+    let mut used = 0;
+    for span in spans {
+        let width = span.width();
+        if used + width <= max_width {
+            used += width;
+            fitted.push(span);
+            continue;
+        }
+        let room = max_width - used;
+        if room >= 4 {
+            let text = styles::truncate_to_width(&span.content, room);
+            fitted.push(Span::styled(text, span.style));
+        }
+        break;
+    }
+    fitted
+}
+
+/// The card's left edge becomes a solid bar in the colour of what it needs
+/// from you, so those cards stand out from across the board.
+fn paint_needs_you_bar(frame: &mut Frame, area: Rect, color: Color) {
+    let buffer = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        buffer[(area.x, y)]
+            .set_symbol("\u{258c}")
+            .set_style(Style::default().fg(color));
     }
 }
 
-fn render_mission(
-    frame: &mut Frame,
-    ctx: &CardContext,
-    inner: Rect,
-    max_width: usize,
-    title_style: Style,
-) {
-    let mut status = format_status_line(ctx);
-    status
-        .spans
-        .extend(format_bottom_line(ctx, max_width).spans);
-    let lines = vec![card_title_line(ctx, max_width, title_style), status];
-    frame.render_widget(Paragraph::new(lines), inner);
+fn needs_you_color(ctx: &CardContext) -> Option<Color> {
+    if !ctx.project.needs_you(ctx.issue) {
+        return None;
+    }
+    let attention = ctx
+        .project
+        .attention_for(ctx.issue)
+        .filter(|attention| attention.needs_you());
+    // Three meanings only, so the bar never borrows a mission's or the
+    // cursor's colour: something broke, something is ready, or something
+    // waits on you (comments, when there is no attention state).
+    Some(match attention {
+        Some(
+            Attention::ChecksFailing
+            | Attention::ChangesRequested
+            | Attention::ChecksAndChanges
+            | Attention::AgentError
+            | Attention::Queue(MergeQueueState::Failed),
+        ) => Color::Red,
+        Some(Attention::ReadyToMerge) => Color::Green,
+        _ => Color::Yellow,
+    })
 }
 
 /// The card's title row. A mission's title leads with `[M]`.
@@ -138,71 +241,15 @@ fn card_title_line(ctx: &CardContext, max_width: usize, title_style: Style) -> L
         return Line::from(highlight_spans(&title_text, ctx.search_query, title_style));
     }
 
+    let mark_style = card_mission_color(ctx)
+        .map_or_else(styles::orchestrator_badge_style, |color| {
+            Style::default().fg(color)
+        });
     let mark_width = Span::raw(MISSION_MARK).width();
     let title_text = styles::truncate(&title, max_width.saturating_sub(mark_width));
-    let mut spans = vec![Span::styled(
-        MISSION_MARK,
-        styles::orchestrator_badge_style(),
-    )];
+    let mut spans = vec![Span::styled(MISSION_MARK, mark_style)];
     spans.extend(highlight_spans(&title_text, ctx.search_query, title_style));
     Line::from(spans)
-}
-
-fn render_full(
-    frame: &mut Frame,
-    ctx: &CardContext,
-    inner: Rect,
-    max_width: usize,
-    title_style: Style,
-) {
-    let title_line = card_title_line(ctx, max_width, title_style);
-    let status_line = format_status_line(ctx);
-    let pr_lines = format_pr_rows(ctx, max_width, false);
-    let bottom_line = format_bottom_line(ctx, max_width);
-
-    let mut lines = vec![title_line];
-    if inner.height > 1 {
-        lines.push(status_line);
-    }
-    if inner.height > 2 {
-        lines.extend(
-            pr_lines
-                .into_iter()
-                .take(inner.height.saturating_sub(3) as usize),
-        );
-    }
-
-    let paragraph = Paragraph::new(lines);
-    frame.render_widget(paragraph, inner);
-
-    if inner.height > 3 {
-        let bottom_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
-        frame.render_widget(Paragraph::new(bottom_line), bottom_area);
-    }
-}
-
-fn render_medium(
-    frame: &mut Frame,
-    ctx: &CardContext,
-    inner: Rect,
-    max_width: usize,
-    title_style: Style,
-) {
-    let title_line = card_title_line(ctx, max_width, title_style);
-    let status_line = format_status_line(ctx);
-    let pr_lines = format_pr_rows(ctx, max_width, true);
-
-    let mut lines = vec![title_line, status_line];
-    if inner.height > 2 {
-        lines.extend(pr_lines.into_iter().take(1));
-    }
-
-    frame.render_widget(Paragraph::new(lines), inner);
-    if inner.height > 3 {
-        let footer = format_bottom_line(ctx, max_width);
-        let bottom = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
-        frame.render_widget(Paragraph::new(footer), bottom);
-    }
 }
 
 /// Splits `text` into spans, highlighting the first case-insensitive match of
@@ -243,67 +290,55 @@ fn link_badge(issue: &Issue) -> Option<Span<'static>> {
     ))
 }
 
-fn format_status_line(ctx: &CardContext) -> Line<'static> {
-    if ctx.issue.kind == IssueKind::NonAgentic {
-        return Line::from(attention_spans(ctx));
+/// What the agent is doing and what the card asks of you, or `None` when
+/// there is no news: a stopped or idle agent and a quiet PR say nothing.
+fn status_spans(ctx: &CardContext) -> Option<Vec<Span<'static>>> {
+    let mut spans = Vec::new();
+    if ctx.issue.kind != IssueKind::NonAgentic && ctx.agent_status == AgentStatus::Busy {
+        let label = ctx
+            .activity
+            .filter(|activity| !activity.is_empty())
+            .unwrap_or("working");
+        spans.push(Span::styled(
+            ctx.agent_status.symbol(),
+            Style::default().fg(styles::agent_status_color(&ctx.agent_status)),
+        ));
+        spans.push(Span::styled(format!(" {label}"), styles::dim_style()));
     }
-
-    let status_color = styles::agent_status_color(&ctx.agent_status);
-    let session_indicator = if ctx.session_alive { "▶" } else { " " };
-    let session_style = if ctx.session_alive {
-        styles::session_alive_style()
-    } else {
-        styles::session_dead_style()
-    };
-
-    let is_review = ctx.issue.primary_pr_import_source() == Some(PrImportSource::ReviewRequested);
-
-    // The activity names the tool a busy agent is running. On a waiting
-    // status it names the prompt, and "needs approval" says it better.
-    let status_label = match ctx.activity {
-        Some(activity) if !activity.is_empty() && ctx.agent_status == AgentStatus::Busy => {
-            activity.to_string()
+    if let Some(attention) = ctx
+        .project
+        .attention_for(ctx.issue)
+        .filter(|attention| !shown_with_the_prs(*attention))
+    {
+        let (badge, color) = styles::attention_badge(attention);
+        // A blocked agent says what it waits for: a permission, an approval
+        // or an answer.
+        let text = match attention {
+            Attention::AgentBlocked => format!("\u{2691} {}", ctx.agent_status),
+            _ => badge.to_string(),
+        };
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", styles::dim_style()));
         }
-        _ => ctx.agent_status.to_string(),
-    };
-
-    let mut spans = vec![
-        Span::styled(session_indicator, session_style),
-        Span::raw(" "),
-        Span::styled(ctx.agent_status.symbol(), Style::default().fg(status_color)),
-        Span::styled(format!(" {}", status_label), styles::dim_style()),
-    ];
-
-    if is_review {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled("review", Style::default().fg(Color::Yellow)));
-    }
-
-    spans.extend(attention_spans(ctx));
-
-    let git_spans = format_git_status(ctx.git_status);
-    if !git_spans.is_empty() {
-        spans.push(Span::raw(" "));
-        spans.extend(git_spans);
-    }
-
-    Line::from(spans)
-}
-
-fn attention_spans(ctx: &CardContext) -> Vec<Span<'static>> {
-    let Some(attention) = ctx.project.attention_for(ctx.issue) else {
-        return Vec::new();
-    };
-    let (badge, color) = styles::attention_badge(attention);
-    vec![
-        Span::raw(" "),
-        Span::styled(
-            badge,
+        spans.push(Span::styled(
+            text,
             Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ),
-    ]
+        ));
+    }
+    (!spans.is_empty()).then_some(spans)
 }
 
+/// PR states the bottom border and the PR problem rows already spell out.
+fn shown_with_the_prs(attention: Attention) -> bool {
+    matches!(
+        attention,
+        Attention::ChecksFailing
+            | Attention::ChangesRequested
+            | Attention::ChecksAndChanges
+            | Attention::NeedsRebase
+            | Attention::Queue(MergeQueueState::Failed)
+    )
+}
 /// Least room a Linear id or project chip is shown in, cut as needed.
 const MIN_CHIP_WIDTH: usize = 3;
 
@@ -335,16 +370,52 @@ fn push_chip(
     left.push(Span::raw(" "));
 }
 
-/// The card's open mission, unless the board is already filtered to it. A
-/// mission in Done is left out, as in the sidebar.
-fn mission_title<'a>(ctx: &CardContext<'a>) -> Option<&'a str> {
+/// The card's open mission. A mission in Done is left out, as in the sidebar.
+fn card_mission<'a>(ctx: &CardContext<'a>) -> Option<&'a Issue> {
     let mission = crate::ops::mission_of(&ctx.project.issues, ctx.issue)?;
-    if mission.column == Column::Done || ctx.project.is_mission_filtered(&mission.id) {
-        return None;
-    }
-    Some(mission.title.as_str())
+    (mission.column != Column::Done).then_some(mission)
 }
 
+/// The colour of the mission a card shows: its own for a mission card, its
+/// mission's for a member.
+fn card_mission_color(ctx: &CardContext) -> Option<Color> {
+    let mission_id = if ctx.issue.kind == IssueKind::Mission {
+        &ctx.issue.id
+    } else {
+        &card_mission(ctx)?.id
+    };
+    let index = ctx
+        .project
+        .open_missions()
+        .position(|mission| &mission.id == mission_id)?;
+    Some(styles::mission_color(index))
+}
+
+/// `◆ <mission>` for the top border's right end, in the mission's colour, cut
+/// to `room` columns. Too narrow for a readable name, the glyph alone still
+/// marks the card as a member, its colour naming the mission.
+fn mission_tag(ctx: &CardContext, room: usize) -> Option<Vec<Span<'static>>> {
+    if ctx.issue.kind == IssueKind::Mission {
+        return None;
+    }
+    let mission = card_mission(ctx)?;
+    // The blanks either side of the tag.
+    let room = room.checked_sub(2).filter(|room| *room > 0)?;
+    let color = card_mission_color(ctx).unwrap_or(Color::Magenta);
+    let mut tag = vec![Span::styled("\u{25c6}", Style::default().fg(color))];
+    // The name is context, not news: dim, and never longer than a short label.
+    let name_room = room.min(MISSION_TAG_MAX_WIDTH).saturating_sub(2);
+    if room >= MIN_MISSION_CHIP_WIDTH {
+        tag.push(Span::styled(
+            format!(" {}", styles::truncate_to_width(&mission.title, name_room)),
+            styles::dim_style(),
+        ));
+    }
+    Some(padded(tag))
+}
+
+/// Widest a mission tag gets, glyph included.
+const MISSION_TAG_MAX_WIDTH: usize = 20;
 fn comments_badge(count: u32) -> Option<Span<'static>> {
     if count == 0 {
         return None;
@@ -409,33 +480,18 @@ fn strip_commit_type(title: &str) -> Option<&str> {
     (is_type && !rest.is_empty()).then_some(rest)
 }
 
-fn format_bottom_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
+fn has_footer_chips(ctx: &CardContext) -> bool {
     let issue = ctx.issue;
-    let mut right = Vec::new();
-    if let Some(text) = pruned_indicator_text(issue) {
-        right.push(text);
-    }
-    if ctx.ports.is_some_and(|ports| !ports.is_empty()) {
-        right.push("🔌".to_string());
-    }
-    if let Some(idle) = ctx.project.idle_for(issue, crate::app::unix_now()) {
-        right.push(format!("idle {}d", idle / 86_400));
-    }
-    // Drop secondary indicators first when the footer gets narrow.
-    while right.len() > 1 && Span::raw(right.join(" ")).width() + 10 > max_width {
-        right.remove(0);
-    }
-    let right = Span::styled(right.join(" "), styles::dim_style());
-    let left_budget = max_width.saturating_sub(right.width() + 2);
-    let mut left = vec![Span::raw("  ")];
-    if let Some(badge) = link_badge(issue) {
-        left.push(badge);
-        left.push(Span::raw(" "));
-    }
-    // Comments arrive after the first poll, so they go after the Linear IDs to
-    // avoid shifting them. Their width is reserved so the IDs truncate first.
-    let comments = comments_badge(ctx.project.unresolved_comments(issue));
-    let room = left_budget.saturating_sub(comments.as_ref().map_or(0, |badge| badge.width() + 1));
+    issue.linear_identifiers().len() > 1
+        || !issue.linear_projects.is_empty()
+        || !issue.github_issue_links.is_empty()
+}
+
+/// The chip row: extra Linear tickets, Linear projects and GitHub issues, cut
+/// to `room`.
+fn footer_chips(ctx: &CardContext, room: usize) -> Vec<Span<'static>> {
+    let issue = ctx.issue;
+    let mut left = Vec::new();
     let linear_style = Style::default().fg(Color::Blue);
     let tickets = issue.linear_identifiers();
     let extra_tickets = tickets.get(1..).unwrap_or_default();
@@ -479,26 +535,50 @@ fn format_bottom_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
         };
         push_chip(&mut left, format!("GH {text}"), style, MIN_CHIP_WIDTH, room);
     }
-    if let Some(title) = mission_title(ctx) {
-        let style = styles::orchestrator_badge_style();
-        push_chip(
-            &mut left,
-            format!("◆ {title}"),
-            style,
-            MIN_MISSION_CHIP_WIDTH,
-            room,
-        );
+    left
+}
+
+/// The bottom border's right end: the link and comment counts, then
+/// uncommitted changes, a pruned worktree, open ports and days without
+/// activity. The counts always stay; the rest drop, oldest first, when the
+/// card is narrow.
+fn bottom_indicators(ctx: &CardContext, room: usize) -> Vec<Span<'static>> {
+    let issue = ctx.issue;
+    let mut indicators = Vec::new();
+    if let Some(text) = pruned_indicator_text(issue) {
+        indicators.push(text);
     }
-    if let Some(badge) = comments {
-        left.push(badge);
+    if ctx.ports.is_some_and(|ports| !ports.is_empty()) {
+        indicators.push("🔌".to_string());
     }
-    let used = left.iter().map(Span::width).sum::<usize>();
-    if right.width() > 0 && used + right.width() < max_width {
-        left.push(Span::raw(" ".repeat(max_width - used - right.width() - 1)));
-        left.push(right);
-        left.push(Span::raw(" "));
+    if let Some(idle) = ctx.project.idle_for(issue, crate::app::unix_now()) {
+        indicators.push(format!("idle {}d", idle / 86_400));
     }
-    Line::from(left)
+    if let Some(changes) = ctx
+        .git_status
+        .map(WorktreeStatus::tracked_changes)
+        .filter(|changes| *changes > 0)
+    {
+        indicators.push(format!("{changes} uncommitted"));
+    }
+    let mut spans: Vec<Span<'static>> = link_badge(issue)
+        .into_iter()
+        .chain(comments_badge(ctx.project.unresolved_comments(issue)))
+        .flat_map(|badge| [badge, Span::raw(" ")])
+        .collect();
+    let badges_width: usize = spans.iter().map(Span::width).sum();
+    // Leave the PR summary at least half the border.
+    while !indicators.is_empty()
+        && badges_width + Span::raw(indicators.join(" ")).width() + 2 > room / 2
+    {
+        indicators.remove(0);
+    }
+    if indicators.is_empty() {
+        spans.pop();
+    } else {
+        spans.push(Span::styled(indicators.join(" "), styles::dim_style()));
+    }
+    spans
 }
 
 /// "pruned 3d ago" indicator. Only shown when the issue has been pruned and
@@ -531,220 +611,228 @@ pub(crate) fn humanize_age(secs: u64) -> String {
     format!("{}mo ago", secs / (30 * 86_400))
 }
 
-fn format_git_status(status: Option<&WorktreeStatus>) -> Vec<Span<'static>> {
-    let Some(status) = status else {
-        return Vec::new();
-    };
+/// A card's PRs: a one-line summary for the bottom border, and a row for each
+/// PR with a problem when the card holds more than one.
+#[derive(Default)]
+struct PrView {
+    summary: Vec<Span<'static>>,
+    problems: Vec<Line<'static>>,
+}
 
-    if status.is_clean() {
-        return Vec::new();
+/// Most PR problem rows a card shows; the rest are counted in the summary.
+fn max_problem_rows(card_size: CardSize) -> usize {
+    match card_size {
+        CardSize::Full => 2,
+        CardSize::Medium => 1,
+    }
+}
+
+fn pr_view(ctx: &CardContext, width: usize, card_size: CardSize) -> PrView {
+    let live = &ctx.project.live;
+    if live.gh_missing {
+        return PrView::default();
+    }
+    if let Some(number) = ctx.issue.github_stack.filter(|_| !live.stacks_unsupported) {
+        let Some(stack) = ctx.project.attached_stack(ctx.issue) else {
+            let mut summary = vec![Span::styled(
+                format!("Stack #{number}"),
+                styles::dim_style(),
+            )];
+            if !live.github_loading() {
+                summary.push(Span::styled(
+                    format!(" · {}", live.missing_github_status()),
+                    styles::dim_style(),
+                ));
+            }
+            return PrView {
+                summary: fit_spans(summary, width),
+                problems: Vec::new(),
+            };
+        };
+        let label = format!("{} PRs", stack.pull_requests.len());
+        let mut view = members_view(ctx, &stack.pull_requests, label, width, card_size);
+        if !live.stacks_available && !live.github_loading() {
+            view.summary.push(Span::styled(
+                format!(" · {}", live.missing_github_status()),
+                styles::dim_style(),
+            ));
+            view.summary = fit_spans(view.summary, width);
+        }
+        return view;
     }
 
-    let mut spans = Vec::new();
+    let members = ctx.project.linked_pr_members(ctx.issue);
+    match members.as_slice() {
+        [] => match ctx.pr {
+            Some(pr) => single_pr_view(ctx, pr.number, width),
+            None => PrView::default(),
+        },
+        [member] => single_pr_view(ctx, member.number, width),
+        members => {
+            let label = format!("{} PRs", members.len());
+            members_view(ctx, members, label, width, card_size)
+        }
+    }
+}
 
-    if status.staged > 0 {
-        spans.push(Span::styled(
-            format!("+{}", status.staged),
-            Style::default().fg(Color::Green),
+/// One PR, all in the border: its number, what's off with it (or its
+/// progress when nothing is) and its diff size.
+fn single_pr_view(ctx: &CardContext, number: u32, width: usize) -> PrView {
+    let pr = ctx
+        .project
+        .pr_by_number(number)
+        .or_else(|| ctx.pr.filter(|pr| pr.number == number));
+    let mut summary = vec![Span::styled(format!("#{number}"), styles::dim_style())];
+    match pr {
+        None if ctx.project.live.github_loading() => {}
+        None => summary.push(Span::styled(
+            format!(" · {}", ctx.project.live.missing_github_status()),
+            styles::dim_style(),
+        )),
+        Some(pr) if pr.state != PrState::Open => {
+            let (label, color) = styles::pr_state_style(&pr.state);
+            summary.push(Span::styled(
+                format!(" {label}"),
+                Style::default().fg(color),
+            ));
+        }
+        Some(pr) => {
+            match pr_problem(pr) {
+                Some((reason, color)) => summary.push(Span::styled(
+                    format!(" {reason}"),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                )),
+                None => summary.extend(pr_progress(pr)),
+            }
+            if pr.is_draft && pr_problem(pr).is_some() {
+                summary.push(Span::styled(" draft", styles::dim_style()));
+            }
+            // A draft's size is still moving, so it isn't shown yet.
+            if !pr.is_draft {
+                summary.extend(diffstat(pr.additions, pr.deletions));
+            }
+        }
+    }
+    PrView {
+        summary: fit_spans(summary, width),
+        problems: Vec::new(),
+    }
+}
+
+/// Several PRs: a row for each open one with a problem, up to the card's
+/// limit, and a border summary with the count, the merged ones, those with CI
+/// still running and how many problems didn't get a row.
+fn members_view(
+    ctx: &CardContext,
+    members: &[GithubStackPullRequest],
+    label: String,
+    width: usize,
+    card_size: CardSize,
+) -> PrView {
+    let mut problems = Vec::new();
+    let mut unshown = 0;
+    let (mut merged, mut running) = (0, 0);
+    for member in members {
+        if member.state == PrState::Merged {
+            merged += 1;
+        }
+        if member.state != PrState::Open {
+            continue;
+        }
+        let Some(pr) = ctx.project.pr_by_number(member.number) else {
+            continue;
+        };
+        let Some((reason, color)) = pr_problem(pr) else {
+            running += usize::from(pr.checks == Some(ChecksStatus::Pending));
+            continue;
+        };
+        if problems.len() == max_problem_rows(card_size) {
+            unshown += 1;
+            continue;
+        }
+        let row = vec![
+            Span::styled(format!("#{}", pr.number), styles::dim_style()),
+            Span::styled(
+                format!(" {reason}"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        problems.push(Line::from(fit_spans(row, width)));
+    }
+
+    let mut summary = vec![Span::styled(label, Style::default().fg(Color::Cyan))];
+    if merged > 0 {
+        summary.push(Span::styled(
+            format!(" · {merged} merged"),
+            styles::dim_style(),
         ));
     }
-
-    if status.staged > 0 && status.unstaged > 0 {
-        spans.push(Span::styled("/", styles::dim_style()));
+    if running > 0 {
+        summary.push(Span::styled(
+            format!(" · {running} CI running"),
+            styles::dim_style(),
+        ));
     }
+    if unshown > 0 {
+        summary.push(Span::styled(
+            format!(" · +{unshown} more"),
+            Style::default().fg(Color::Red),
+        ));
+    }
+    PrView {
+        summary: fit_spans(summary, width),
+        problems,
+    }
+}
 
-    if status.unstaged > 0 {
-        spans.push(Span::styled(
-            format!("-{}", status.unstaged),
+/// What's wrong with an open PR, in words, or `None` when nothing is.
+fn pr_problem(pr: &PrStatus) -> Option<(&'static str, Color)> {
+    if pr.state != PrState::Open {
+        return None;
+    }
+    let failing = matches!(pr.checks, Some(ChecksStatus::Failure | ChecksStatus::Error));
+    let changes = pr.review == Some(ReviewDecision::ChangesRequested);
+    match (failing, changes) {
+        (true, true) => return Some(("CI failed, changes requested", Color::Red)),
+        (true, false) => return Some(("CI failed", Color::Red)),
+        (false, true) => return Some(("changes requested", Color::Red)),
+        (false, false) => {}
+    }
+    if pr.merge_blocker == Some(MergeBlocker::Conflicts) {
+        return Some(("conflict", Color::Yellow));
+    }
+    if pr.merge_queue == Some(MergeQueueState::Failed) {
+        return Some(("queue failed", Color::Red));
+    }
+    None
+}
+
+/// Where a PR without problems stands: a draft, waiting for review, CI still
+/// running, or approved.
+fn pr_progress(pr: &PrStatus) -> Option<Span<'static>> {
+    if pr.is_draft {
+        return Some(Span::styled(" draft", styles::dim_style()));
+    }
+    if pr.review == Some(ReviewDecision::ReviewRequired) {
+        return Some(Span::styled(
+            " review pending",
             Style::default().fg(Color::Yellow),
         ));
     }
-
-    spans
+    if pr.checks == Some(ChecksStatus::Pending) {
+        return Some(Span::styled(" CI running", styles::dim_style()));
+    }
+    if pr.review == Some(ReviewDecision::Approved) {
+        return Some(Span::styled(" approved", Style::default().fg(Color::Green)));
+    }
+    None
 }
 
-fn format_pr_rows(ctx: &CardContext, width: usize, compact: bool) -> Vec<Line<'static>> {
-    if ctx.project.live.gh_missing {
-        return Vec::new();
-    }
-    if let Some(number) = ctx
-        .issue
-        .github_stack
-        .filter(|_| !ctx.project.live.stacks_unsupported)
-    {
-        let Some(stack) = ctx.project.attached_stack(ctx.issue) else {
-            if ctx.project.live.github_loading() {
-                return vec![Line::styled(
-                    format!("  Stack #{number}"),
-                    styles::dim_style(),
-                )];
-            }
-            return vec![Line::styled(
-                styles::truncate(
-                    &format!(
-                        "  Stack #{number} · {}",
-                        ctx.project.live.missing_github_status()
-                    ),
-                    width,
-                ),
-                styles::dim_style(),
-            )];
-        };
-        let count = stack.pull_requests.len();
-        if !compact && count <= 2 && count > 0 && ctx.project.live.stacks_available {
-            return ctx
-                .project
-                .detail_members(ctx.issue)
-                .iter()
-                .enumerate()
-                .map(|(index, member)| {
-                    let connector = if count == 1 {
-                        "─"
-                    } else if index == 0 {
-                        "┌"
-                    } else {
-                        "└"
-                    };
-                    let mut spans = vec![
-                        Span::styled(format!("  {connector} "), Style::default().fg(Color::Cyan)),
-                        Span::styled(format!("#{}", member.number), styles::dim_style()),
-                    ];
-                    if member.state != PrState::Open {
-                        let (label, color) = styles::pr_state_style(&member.state);
-                        spans.push(Span::styled(
-                            format!(" {label}"),
-                            Style::default().fg(color),
-                        ));
-                    } else if let Some(pr) = ctx.project.pr_by_number(member.number) {
-                        spans.extend(pr_spans(pr));
-                    } else if !ctx.project.live.github_loading() {
-                        spans.push(Span::styled(
-                            format!(" {}", ctx.project.live.missing_github_status()),
-                            styles::dim_style(),
-                        ));
-                    }
-                    Line::from(spans)
-                })
-                .collect();
-        }
-        let mut header = vec![Span::styled(
-            format!("  {count} PRs"),
-            Style::default().fg(Color::Cyan),
-        )];
-        let mut status = Vec::new();
-        if !ctx.project.live.stacks_available {
-            if ctx.project.live.github_loading() {
-                return vec![Line::from(header)];
-            }
-            status.push(Span::styled(
-                ctx.project.live.missing_github_status(),
-                styles::dim_style(),
-            ));
-        } else {
-            let checks = ctx.project.stack_checks(stack);
-            let states = [
-                (checks.failed, "✗", "failed", Color::Red),
-                (checks.pending, "◌", "pending", Color::Yellow),
-                (checks.unknown, "?", "unknown", styles::DIM),
-                (checks.passed, "✓", "passed", Color::Green),
-            ];
-            let single_state = states.iter().filter(|(count, ..)| *count > 0).count() == 1;
-            for (count, symbol, label, color) in states {
-                if count > 0 {
-                    let text = if single_state {
-                        format!("{symbol} {count} {label}")
-                    } else {
-                        format!("{symbol} {count}")
-                    };
-                    status.push(Span::styled(text, Style::default().fg(color)));
-                }
-            }
-            if status.is_empty() {
-                let merged = stack
-                    .pull_requests
-                    .iter()
-                    .filter(|pr| pr.state == PrState::Merged)
-                    .count();
-                status.push(Span::styled(
-                    format!("{merged} merged · {} closed", count - merged),
-                    styles::dim_style(),
-                ));
-            }
-        }
-        for (index, span) in status.iter().enumerate() {
-            let used = header.iter().map(Span::width).sum::<usize>();
-            let remaining = if index + 1 < status.len() { 2 } else { 0 };
-            if used + 3 + span.width() + remaining > width {
-                if used + 2 <= width {
-                    header.push(Span::styled(" …", styles::dim_style()));
-                }
-                break;
-            }
-            header.push(Span::styled(" · ", styles::dim_style()));
-            header.push(span.clone());
-        }
-        return vec![Line::from(header)];
-    }
-
-    let mut numbers: Vec<_> = ctx
-        .project
-        .linked_pr_members(ctx.issue)
-        .into_iter()
-        .map(|member| member.number)
-        .collect();
-    if numbers.is_empty() {
-        if let Some(pr) = ctx.pr {
-            numbers.push(pr.number);
-        }
-    }
-    let limit = if compact { 1 } else { 2 };
-    numbers
-        .iter()
-        .take(limit)
-        .enumerate()
-        .map(|(index, number)| {
-            let pr = ctx
-                .project
-                .pr_by_number(*number)
-                .or_else(|| ctx.pr.filter(|pr| pr.number == *number));
-            let suffix = if index + 1 == limit && numbers.len() > limit {
-                format!("  +{} PRs", numbers.len() - limit)
-            } else {
-                String::new()
-            };
-            let mut spans = vec![Span::styled(format!("  #{number}"), styles::dim_style())];
-            let mut status = pr.map(pr_spans).unwrap_or_else(|| {
-                if ctx.project.live.github_loading() {
-                    return Vec::new();
-                }
-                vec![Span::styled(
-                    format!(" {}", ctx.project.live.missing_github_status()),
-                    styles::dim_style(),
-                )]
-            });
-            if let Some(pr) = pr.filter(|pr| !pr.is_draft && pr.state != PrState::Merged) {
-                status.push(Span::styled(
-                    format!(" +{}", pr.additions),
-                    Style::default().fg(Color::Green),
-                ));
-                status.push(Span::styled(
-                    format!("/-{}", pr.deletions),
-                    Style::default().fg(Color::Red),
-                ));
-            }
-            while !status.is_empty()
-                && spans.iter().map(Span::width).sum::<usize>()
-                    + status.iter().map(Span::width).sum::<usize>()
-                    + suffix.len()
-                    > width
-            {
-                status.pop();
-            }
-            spans.extend(status);
-            spans.push(Span::styled(suffix, Style::default().fg(Color::Cyan)));
-            Line::from(spans)
-        })
-        .collect()
+fn diffstat(additions: u32, deletions: u32) -> Vec<Span<'static>> {
+    vec![
+        Span::styled(format!(" +{additions}"), Style::default().fg(Color::Green)),
+        Span::styled(format!("/-{deletions}"), Style::default().fg(Color::Red)),
+    ]
 }
 
 pub(crate) fn pr_spans(pr: &PrStatus) -> Vec<Span<'static>> {

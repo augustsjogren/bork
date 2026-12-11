@@ -280,6 +280,7 @@ fn detach_allows_a_clean_idle_worktree() {
         crate::types::WorktreeStatus {
             staged: 0,
             unstaged: 0,
+            untracked: 0,
         },
     );
 
@@ -294,6 +295,7 @@ fn detach_key_asks_for_confirmation_instead_of_removing() {
         crate::types::WorktreeStatus {
             staged: 0,
             unstaged: 0,
+            untracked: 0,
         },
     );
     let ctx = app.action_context();
@@ -337,6 +339,7 @@ fn detach_refuses_a_dirty_worktree() {
         crate::types::WorktreeStatus {
             staged: 0,
             unstaged: 2,
+            untracked: 0,
         },
     );
 
@@ -353,6 +356,7 @@ fn detach_refuses_while_a_session_is_alive() {
         crate::types::WorktreeStatus {
             staged: 0,
             unstaged: 0,
+            untracked: 0,
         },
     );
     let session = app.project().issues[0].session_name("bork");
@@ -531,16 +535,50 @@ fn review_requested_card(app: &mut App) {
 }
 
 #[test]
-fn selected_card_draws_a_thick_border() {
+fn selected_card_is_drawn_in_the_accent_with_a_reversed_heading() {
+    use crate::ui::card::{card_height, render_card, CardContext};
     let app = stack_test_app(2);
     let issue = test_issue("bork-1", Column::Todo);
-    let rows = card_rows(&app, &issue, 40, crate::app::CardSize::Full);
-    assert!(rows[0].starts_with('┏'), "{}", rows[0]);
-    assert!(
-        rows[rows.len() - 1].starts_with('┗'),
-        "{}",
-        rows[rows.len() - 1]
-    );
+    for selected in [false, true] {
+        let context = CardContext {
+            issue: &issue,
+            selected,
+            marked: false,
+            session_alive: false,
+            agent_status: crate::types::AgentStatus::Idle,
+            activity: None,
+            git_status: None,
+            pr: None,
+            project: app.project(),
+            ports: None,
+            search_query: "",
+        };
+        let size = crate::app::CardSize::Full;
+        let height = card_height(&context, size);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, height)).unwrap();
+        terminal
+            .draw(|frame| render_card(frame, &context, frame.area(), size))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+
+        let corner = &buffer[(0, 0)];
+        assert_eq!(corner.symbol(), "╭");
+        assert_eq!(corner.fg == crate::ui::styles::ACCENT, selected);
+        assert_eq!(
+            corner.modifier.contains(ratatui::style::Modifier::DIM),
+            !selected,
+            "unselected frames are faint"
+        );
+        let heading = &buffer[(2, 0)];
+        assert_eq!(heading.symbol(), "b");
+        assert_eq!(
+            heading
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED),
+            selected
+        );
+    }
 }
 
 #[test]
@@ -633,5 +671,228 @@ fn test_pr_status(number: u32, state: crate::types::PrState) -> crate::types::Pr
         state,
         head_branch: format!("feature-{number}"),
         ..Default::default()
+    }
+}
+
+fn single_pr_issue() -> Issue {
+    Issue {
+        github_pr_links: vec![LinkedGithubPr {
+            number: 1,
+            imported: false,
+            import_source: None,
+        }],
+        ..test_issue("bork-1", Column::InProgress)
+    }
+}
+
+/// The card drawn with `agent_status` and `activity`, as one string per row.
+fn card_rows_with_agent(
+    app: &App,
+    issue: &Issue,
+    agent_status: crate::types::AgentStatus,
+    activity: Option<&str>,
+) -> Vec<String> {
+    use crate::ui::card::{card_height, render_card, CardContext};
+    let context = CardContext {
+        issue,
+        selected: false,
+        marked: false,
+        session_alive: false,
+        agent_status,
+        activity,
+        git_status: None,
+        pr: None,
+        project: app.project(),
+        ports: None,
+        search_query: "",
+    };
+    let size = crate::app::CardSize::Full;
+    let height = card_height(&context, size);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, height)).unwrap();
+    terminal
+        .draw(|frame| render_card(frame, &context, frame.area(), size))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| (0..50).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect()
+}
+
+#[test]
+fn more_below_sits_right_under_the_last_card() {
+    let mut app = test_app();
+    app.project_mut().issues = (1..=6)
+        .map(|n| test_issue(&format!("bork-{n}"), Column::Todo))
+        .collect();
+    let (width, height) = (100, 18);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::render(frame, &app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..height)
+        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect();
+
+    let at = rows
+        .iter()
+        .position(|row| row.contains("more below"))
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert!(rows[at - 2].contains('╰'), "{rows:#?}");
+    assert!(
+        at + 2 < height as usize,
+        "not pinned to the foot: {rows:#?}"
+    );
+}
+
+#[test]
+fn a_running_session_is_marked_before_the_id() {
+    use crate::ui::card::{render_card, CardContext};
+    let app = test_app();
+    let issue = test_issue("bork-1", Column::InProgress);
+    for alive in [false, true] {
+        let context = CardContext {
+            issue: &issue,
+            selected: false,
+            marked: false,
+            session_alive: alive,
+            agent_status: crate::types::AgentStatus::Idle,
+            activity: None,
+            git_status: None,
+            pr: None,
+            project: app.project(),
+            ports: None,
+            search_query: "",
+        };
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 3)).unwrap();
+        terminal
+            .draw(|frame| render_card(frame, &context, frame.area(), crate::app::CardSize::Full))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let top: String = (0..30).map(|x| buffer[(x, 0)].symbol()).collect();
+
+        assert_eq!(top.contains("▶ bork-1"), alive, "{top}");
+    }
+}
+
+#[test]
+fn a_quiet_card_is_just_its_title() {
+    let app = test_app();
+    let issue = test_issue("bork-1", Column::Todo);
+
+    for status in [
+        crate::types::AgentStatus::Stopped,
+        crate::types::AgentStatus::Idle,
+    ] {
+        let rows = card_rows_with_agent(&app, &issue, status, None);
+
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(!rows.join("\n").contains(&status.to_string()), "{rows:?}");
+    }
+}
+
+#[test]
+fn a_busy_card_says_what_its_agent_is_doing() {
+    let app = test_app();
+    let issue = test_issue("bork-1", Column::InProgress);
+
+    let rows = card_rows_with_agent(
+        &app,
+        &issue,
+        crate::types::AgentStatus::Busy,
+        Some("Running cargo test"),
+    );
+
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(rows[2].contains("● Running cargo test"), "{}", rows[2]);
+}
+
+#[test]
+fn a_single_pr_sits_in_the_bottom_border_in_words() {
+    let mut app = stack_test_app(1);
+    let pr = app
+        .project_mut()
+        .live
+        .pr_statuses_by_number
+        .get_mut(&1)
+        .unwrap();
+    pr.checks = Some(crate::types::ChecksStatus::Failure);
+    pr.additions = 12;
+    pr.deletions = 3;
+
+    let rows = card_rows_with_agent(
+        &app,
+        &single_pr_issue(),
+        crate::types::AgentStatus::Stopped,
+        None,
+    );
+
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows[2].contains("#1 CI failed +12/-3"), "{}", rows[2]);
+}
+
+#[test]
+fn a_card_that_needs_you_gets_a_bar_on_its_left_edge() {
+    let mut app = stack_test_app(1);
+    let issue = single_pr_issue();
+    let quiet = card_rows_with_agent(&app, &issue, crate::types::AgentStatus::Stopped, None);
+
+    let own_pr = app.project().live.pr_statuses_by_number[&1].clone();
+    app.project_mut().live.user_prs = vec![own_pr];
+    assert!(app.project().needs_you(&issue));
+    let rows = card_rows_with_agent(&app, &issue, crate::types::AgentStatus::Stopped, None);
+
+    assert!(quiet.iter().all(|row| !row.starts_with('▌')), "{quiet:?}");
+    assert!(rows.iter().all(|row| row.starts_with('▌')), "{rows:?}");
+}
+
+#[test]
+fn the_needs_you_bar_is_red_when_broken_and_green_when_ready() {
+    use crate::ui::card::{card_height, render_card, CardContext};
+    let mut app = stack_test_app(1);
+    let issue = single_pr_issue();
+    let own_pr = app.project().live.pr_statuses_by_number[&1].clone();
+    app.project_mut().live.user_prs = vec![own_pr];
+
+    for (checks, color) in [
+        (
+            crate::types::ChecksStatus::Success,
+            ratatui::style::Color::Green,
+        ),
+        (
+            crate::types::ChecksStatus::Failure,
+            ratatui::style::Color::Red,
+        ),
+    ] {
+        let live = &mut app.project_mut().live;
+        live.pr_statuses_by_number.get_mut(&1).unwrap().checks = Some(checks);
+        live.user_prs[0].checks = Some(checks);
+        let context = CardContext {
+            issue: &issue,
+            selected: false,
+            marked: false,
+            session_alive: false,
+            agent_status: crate::types::AgentStatus::Stopped,
+            activity: None,
+            git_status: None,
+            pr: None,
+            project: app.project(),
+            ports: None,
+            search_query: "",
+        };
+        let size = crate::app::CardSize::Full;
+        let height = card_height(&context, size);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, height)).unwrap();
+        terminal
+            .draw(|frame| render_card(frame, &context, frame.area(), size))
+            .unwrap();
+
+        let bar = &terminal.backend().buffer()[(0, 1)];
+        assert_eq!(bar.symbol(), "▌");
+        assert_eq!(bar.fg, color, "{checks:?}");
     }
 }

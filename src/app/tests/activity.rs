@@ -131,10 +131,35 @@ fn stale_cards_sort_below_active_ones() {
     ];
     let items: Vec<(usize, &Issue)> = issues.iter().enumerate().collect();
 
-    let ordered = column_order(items, |issue| issue.id == "bork-1");
+    let ordered = column_order(items, |issue| issue.id == "bork-1", |_| false);
 
     let ids: Vec<&str> = ordered.iter().map(|(_, issue)| issue.id.as_str()).collect();
     assert_eq!(ids, ["bork-2", "bork-1"]);
+}
+
+#[test]
+fn cards_that_need_you_sort_to_the_top_of_their_group() {
+    let mut review = test_issue("bork-3", Column::CodeReview);
+    review.github_pr_links = vec![crate::types::LinkedGithubPr {
+        number: 7,
+        imported: true,
+        import_source: Some(crate::types::PrImportSource::ReviewRequested),
+    }];
+    let issues = [
+        test_issue("bork-1", Column::CodeReview),
+        test_issue("bork-2", Column::CodeReview),
+        review,
+    ];
+    let items: Vec<(usize, &Issue)> = issues.iter().enumerate().collect();
+
+    let ordered = column_order(items, |_| false, |issue| issue.id != "bork-1");
+
+    let ids: Vec<&str> = ordered.iter().map(|(_, issue)| issue.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["bork-2", "bork-1", "bork-3"],
+        "reviews stay below own work"
+    );
 }
 
 /// As the current hooks write it: every status names what it's on.

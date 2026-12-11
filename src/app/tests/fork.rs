@@ -191,6 +191,7 @@ fn changed_status_reports_a_change() {
 const CLEAN: WorktreeStatus = WorktreeStatus {
     staged: 0,
     unstaged: 0,
+    untracked: 0,
 };
 
 pub(super) const DAY: u64 = 86_400;
@@ -244,6 +245,7 @@ fn dialog_switching_agent_resets_model() {
 const DIRTY: WorktreeStatus = WorktreeStatus {
     staged: 1,
     unstaged: 0,
+    untracked: 0,
 };
 
 pub(super) fn done_card(id: &str, done_at: u64) -> Issue {
@@ -725,4 +727,19 @@ fn a_session_woken_for_a_conflict_stays_open_until_the_conflict_is_gone() {
     }
 
     assert_eq!(closed, vec![0, 0, 1]);
+}
+
+#[test]
+fn header_counts_failing_ci_only_when_there_is_some() {
+    let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
+    app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
+    assert!(!header_text(&app).contains("CI failing"));
+
+    app.project_mut().live.user_prs[0].checks = Some(crate::types::ChecksStatus::Failure);
+
+    assert!(
+        header_text(&app).contains("✗ 1 CI failing"),
+        "{}",
+        header_text(&app)
+    );
 }

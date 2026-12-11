@@ -457,6 +457,7 @@ pub(crate) fn get_branch_name(worktree_path: &Path) -> Option<String> {
 pub(crate) fn parse_git_status(output: &str) -> WorktreeStatus {
     let mut staged = 0;
     let mut unstaged = 0;
+    let mut untracked = 0;
 
     for line in output.lines() {
         let bytes = line.as_bytes();
@@ -468,6 +469,7 @@ pub(crate) fn parse_git_status(output: &str) -> WorktreeStatus {
 
         if x == b'?' && y == b'?' {
             unstaged += 1;
+            untracked += 1;
             continue;
         }
 
@@ -479,7 +481,11 @@ pub(crate) fn parse_git_status(output: &str) -> WorktreeStatus {
         }
     }
 
-    WorktreeStatus { staged, unstaged }
+    WorktreeStatus {
+        staged,
+        unstaged,
+        untracked,
+    }
 }
 
 #[cfg(test)]
@@ -532,6 +538,7 @@ mod tests {
         let status = parse_git_status(output);
         assert_eq!(status.staged, 2);
         assert_eq!(status.unstaged, 2);
+        assert_eq!(status.untracked, 1);
     }
 
     #[test]

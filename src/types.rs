@@ -421,12 +421,22 @@ pub struct AgentStatusInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorktreeStatus {
     pub staged: usize,
+    /// Unstaged changes, untracked files included.
     pub unstaged: usize,
+    /// Of `unstaged`, the untracked files. Tools drop generated files into
+    /// worktrees, so these don't say the work is unsaved the way edits do.
+    pub untracked: usize,
 }
 
 impl WorktreeStatus {
+    /// Untracked files count: removing the worktree would lose them too.
     pub fn is_clean(&self) -> bool {
         self.staged == 0 && self.unstaged == 0
+    }
+
+    /// Staged and unstaged edits to tracked files.
+    pub fn tracked_changes(&self) -> usize {
+        self.staged + self.unstaged - self.untracked
     }
 }
 
@@ -1440,19 +1450,34 @@ mod tests {
     fn test_worktree_status_is_clean() {
         assert!(WorktreeStatus {
             staged: 0,
-            unstaged: 0
+            unstaged: 0,
+            untracked: 0,
         }
         .is_clean());
         assert!(!WorktreeStatus {
             staged: 1,
-            unstaged: 0
+            unstaged: 0,
+            untracked: 0,
         }
         .is_clean());
         assert!(!WorktreeStatus {
             staged: 0,
-            unstaged: 1
+            unstaged: 1,
+            untracked: 0,
         }
         .is_clean());
+    }
+
+    #[test]
+    fn untracked_files_keep_a_worktree_dirty_but_are_not_tracked_changes() {
+        let status = WorktreeStatus {
+            staged: 1,
+            unstaged: 32,
+            untracked: 31,
+        };
+
+        assert!(!status.is_clean());
+        assert_eq!(status.tracked_changes(), 2);
     }
 
     // --- Column navigation ---

@@ -4647,7 +4647,6 @@ mod tests {
         selected: bool,
     ) -> Vec<String> {
         use crate::ui::card::{card_height, render_card, CardContext};
-        let height = card_height(issue, size);
         let context = CardContext {
             issue,
             selected,
@@ -4661,6 +4660,7 @@ mod tests {
             ports: None,
             search_query: "",
         };
+        let height = card_height(&context, size);
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal
@@ -4673,7 +4673,7 @@ mod tests {
     }
 
     #[test]
-    fn card_footer_keeps_links_left_without_shortcut_hints_in_both_layouts() {
+    fn card_bottom_border_holds_prs_and_link_count_in_both_layouts() {
         let app = stack_test_app(2);
         for size in [crate::app::CardSize::Full, crate::app::CardSize::Medium] {
             for kind in [
@@ -4695,11 +4695,11 @@ mod tests {
                 };
                 for width in [28, 44, 70] {
                     let rows = card_rows(&app, &issue, width, size);
-                    let footer = &rows[rows.len() - 2];
-                    assert!(footer.contains("∞1"), "{footer}");
-                    assert!(!footer.contains('◈'), "{footer}");
-                    assert!(!footer.contains("s expand"), "{footer}");
-                    assert!(!rows[2].contains('∞'));
+                    assert_eq!(rows.len(), 3, "no row for a count: {rows:?}");
+                    let bottom = &rows[2];
+                    assert!(bottom.contains("2 PRs"), "{bottom}");
+                    assert!(bottom.contains("∞1"), "{bottom}");
+                    assert!(!rows.join("\n").contains('◈'), "{rows:?}");
                     let kind_label = match kind {
                         IssueKind::Orchestrator => "orch",
                         IssueKind::Mission => "mission",
@@ -4710,12 +4710,7 @@ mod tests {
                     assert!(rows[0].contains("DOCS-3902"), "{}", rows[0]);
                     if !kind_label.is_empty() {
                         assert!(rows[0].contains(&format!("DOCS-3902 · {kind_label}")));
-                        assert!(!rows[2].to_lowercase().contains(kind_label));
-                    }
-                    if size == crate::app::CardSize::Full {
-                        assert!(rows[3].contains("┌ #1"));
-                    } else {
-                        assert!(rows[3].contains("2 PRs"));
+                        assert!(!rows[1].to_lowercase().contains(kind_label));
                     }
                 }
             }
@@ -4798,7 +4793,7 @@ mod tests {
     }
 
     #[test]
-    fn small_stack_card_shows_each_pr_without_hiding_draft_or_review() {
+    fn stack_card_gives_each_pr_with_a_problem_its_own_row() {
         use crate::types::{AgentStatus, ChecksStatus, ReviewDecision};
         let mut app = stack_test_app(2);
         for old_number in [1, 2] {
@@ -4852,14 +4847,15 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect::<String>();
-            assert!(text.contains("┌ #52617 ✓ ● draft"));
-            assert!(text.contains("└ #52618 ✓ ●"));
+            assert!(text.contains("#52617 changes requested"), "{text}");
+            assert!(text.contains("#52618 changes requested"), "{text}");
+            assert!(text.contains("2 PRs"), "{text}");
             assert!(!text.contains('ø'));
             assert!(!text.contains("CI:"));
             assert!(!text.contains("Stack #"));
             assert!(!text.contains("s expand"));
             for row in 1..6 {
-                assert_eq!(buffer[(width - 1, row)].symbol(), "┃");
+                assert_eq!(buffer[(width - 1, row)].symbol(), "│");
             }
         }
     }
@@ -4877,12 +4873,8 @@ mod tests {
         for size in [crate::app::CardSize::Full, crate::app::CardSize::Medium] {
             for width in [28, 44, 70] {
                 let rows = card_rows(&app, &issue, width, size);
-                assert!(rows[3].contains("5 PRs · ◌ 5 pending"), "{}", rows[3]);
-                assert!(!rows[3].contains('▸'));
-                assert!(!rows[rows.len() - 2].contains("s expand"));
-                if size == crate::app::CardSize::Full {
-                    assert!(rows[4].trim_matches('┃').trim().is_empty());
-                }
+                assert_eq!(rows.len(), 3, "no problem rows: {rows:?}");
+                assert!(rows[2].contains("5 PRs · 5 CI running"), "{}", rows[2]);
             }
         }
     }
@@ -4946,7 +4938,7 @@ mod tests {
                 }
                 assert!(!text.contains("+100"));
                 for row in 1..6 {
-                    assert_eq!(buffer[(width - 1, row)].symbol(), "┃");
+                    assert_eq!(buffer[(width - 1, row)].symbol(), "│");
                 }
             }
         }
@@ -7877,6 +7869,7 @@ mod tests {
             crate::types::WorktreeStatus {
                 staged: 1,
                 unstaged: 0,
+                untracked: 0,
             },
         );
         act(&mut app, Action::OpenPruneDialog);
@@ -7899,6 +7892,7 @@ mod tests {
             crate::types::WorktreeStatus {
                 staged: 0,
                 unstaged: 0,
+                untracked: 0,
             },
         );
         app.project_mut().live.worktree_statuses.insert(
@@ -7906,6 +7900,7 @@ mod tests {
             crate::types::WorktreeStatus {
                 staged: 1,
                 unstaged: 0,
+                untracked: 0,
             },
         );
         act(&mut app, Action::OpenPruneDialog);

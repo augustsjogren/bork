@@ -2,60 +2,48 @@ use super::fork::mark;
 use super::*;
 
 #[test]
-fn a_member_card_names_its_mission_in_the_footer() {
+fn a_member_card_names_its_mission_in_the_top_border() {
     let (app, member) = member_card_app();
 
     let rows = card_rows(&app, &member, 44, crate::app::CardSize::Full);
 
-    let footer = &rows[rows.len() - 2];
-    assert!(footer.contains("◆ Roadmap"), "{footer}");
-    assert!(!footer.contains('◈'), "{footer}");
-    assert!(rows[0].contains("ENG-4140"), "{}", rows[0]);
+    assert!(rows[0].contains(" ENG-4140 "), "{}", rows[0]);
+    assert!(!rows[0].contains("bork-2"), "{}", rows[0]);
+    assert!(rows[0].contains("◆ Roadmap"), "{}", rows[0]);
+    assert!(!rows[1..].join("\n").contains('◆'), "{rows:?}");
 }
 
 #[test]
-fn the_mission_chip_hides_while_the_board_shows_only_that_mission() {
+fn the_mission_tag_stays_while_the_board_shows_only_that_mission() {
     let (mut app, member) = member_card_app();
     app.set_mission_filter(Some("bork-1".into()));
 
     let rows = card_rows(&app, &member, 44, crate::app::CardSize::Full);
 
-    assert!(
-        !rows[rows.len() - 2].contains('◆'),
-        "{}",
-        rows[rows.len() - 2]
-    );
+    assert!(rows[0].contains("◆ Roadmap"), "{}", rows[0]);
 }
 
 #[test]
-fn a_narrow_member_card_drops_the_mission_chip_before_the_linear_id() {
-    let (app, mut member) = member_card_app();
-    member
-        .linear_links
-        .push(LinkedLinear::from_identifier("ENG-4141".into()));
+fn a_narrow_member_card_cuts_the_mission_name_before_its_ids() {
+    let (app, member) = member_card_app();
 
     let too_narrow = card_rows(&app, &member, 24, crate::app::CardSize::Full);
     let just_enough = card_rows(&app, &member, 25, crate::app::CardSize::Full);
 
-    let footer = &too_narrow[too_narrow.len() - 2];
-    assert!(footer.contains("◈ ENG-4141"), "{footer}");
-    assert!(!footer.contains('◆'), "{footer}");
-    let footer = &just_enough[just_enough.len() - 2];
-    assert!(footer.contains("◈ ENG-4141 ◆ Roa..."), "{footer}");
+    assert!(too_narrow[0].contains("ENG-4140"), "{}", too_narrow[0]);
+    assert!(too_narrow[0].contains(" ◆ "), "{}", too_narrow[0]);
+    assert!(!too_narrow[0].contains("Roa"), "{}", too_narrow[0]);
+    assert!(just_enough[0].contains("◆ Roa..."), "{}", just_enough[0]);
 }
 
 #[test]
-fn a_member_of_a_done_mission_shows_no_mission_chip() {
+fn a_member_of_a_done_mission_shows_no_mission_tag() {
     let (mut app, member) = member_card_app();
     app.project_mut().issues[0].column = Column::Done;
 
     let rows = card_rows(&app, &member, 44, crate::app::CardSize::Full);
 
-    assert!(
-        !rows[rows.len() - 2].contains('◆'),
-        "{}",
-        rows[rows.len() - 2]
-    );
+    assert!(!rows.join("\n").contains('◆'), "{rows:?}");
 }
 
 #[test]
@@ -74,7 +62,7 @@ fn a_narrow_mission_card_keeps_its_id_with_the_short_badge() {
 }
 
 #[test]
-fn a_mission_card_has_a_double_border_and_a_marked_title() {
+fn a_mission_card_has_the_rounded_frame_and_a_marked_title() {
     let app = stack_test_app(2);
     let mission = Issue {
         kind: IssueKind::Mission,
@@ -91,10 +79,10 @@ fn a_mission_card_has_a_double_border_and_a_marked_title() {
     let mission_rows = unselected(&mission);
     let orchestrator_rows = unselected(&orchestrator);
 
-    assert!(mission_rows[0].starts_with('╔'), "{}", mission_rows[0]);
+    assert!(mission_rows[0].starts_with('╭'), "{}", mission_rows[0]);
     assert!(mission_rows[1].contains("[M] "), "{}", mission_rows[1]);
     assert!(
-        orchestrator_rows[0].starts_with('┌'),
+        orchestrator_rows[0].starts_with('╭'),
         "{}",
         orchestrator_rows[0]
     );
