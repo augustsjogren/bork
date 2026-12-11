@@ -223,3 +223,49 @@ fn a_done_review_asked_for_again_stays() {
 
     assert!(cleared_ids(&app, 2 * DAY).is_empty());
 }
+
+fn released_ids(app: &App, now: u64) -> Vec<String> {
+    app.project()
+        .done_worktrees_to_release(now)
+        .into_iter()
+        .map(|issue| issue.id)
+        .collect()
+}
+
+fn done_card_with_worktree(id: &str, done_at: u64) -> Issue {
+    let mut issue = done_card(id, done_at);
+    issue.worktree = Some(format!("{id}-work"));
+    issue
+}
+
+#[test]
+fn done_worktrees_past_the_ttl_are_released_and_fresh_ones_stay() {
+    let mut app = test_app(vec![
+        done_card_with_worktree("bork-1", 0),
+        done_card_with_worktree("bork-2", 3 * 3600),
+        done_card("bork-3", 0),
+    ]);
+    app.project_mut().config.done_worktree_ttl = 4 * 3600;
+
+    assert_eq!(released_ids(&app, 4 * 3600), vec!["bork-1"]);
+}
+
+#[test]
+fn a_card_the_clear_sweep_took_keeps_its_worktree_for_that_sweep() {
+    let mut app = test_app(vec![done_card_with_worktree("bork-1", 0)]);
+    let project = app.project_mut();
+    project.config.done_worktree_ttl = 3600;
+    project
+        .live
+        .done_clear_attempted
+        .insert("bork-1".to_string());
+
+    assert!(released_ids(&app, DAY).is_empty());
+}
+
+#[test]
+fn a_zero_done_worktree_ttl_keeps_every_worktree() {
+    let app = test_app(vec![done_card_with_worktree("bork-1", 0)]);
+
+    assert!(released_ids(&app, 100 * DAY).is_empty());
+}

@@ -129,4 +129,32 @@ impl Project {
             .cloned()
             .collect()
     }
+
+    /// Done cards past `done_worktree_ttl` whose worktree the background sweep
+    /// should remove, keeping the card. Skips the same cards as
+    /// `done_cards_to_clear`.
+    pub fn done_worktrees_to_release(&self, now: u64) -> Vec<Issue> {
+        let ttl = self.config.done_worktree_ttl;
+        if ttl == 0 {
+            return Vec::new();
+        }
+        self.issues
+            .iter()
+            .filter(|issue| {
+                issue.column == Column::Done
+                    && issue.worktree.is_some()
+                    && issue
+                        .done_at
+                        .is_some_and(|done_at| now.saturating_sub(done_at) >= ttl)
+                    && !self.needs_you(issue)
+                    && !self.is_session_alive(&issue.session_name(&self.config.project_name))
+                    && !self.marked_issues.contains(&issue.id.to_lowercase())
+                    && !self.worktrees_in_flight.contains(&issue.id)
+                    && !self.live.done_release_attempted.contains(&issue.id)
+                    // The clear sweep, run first, removes the worktree too.
+                    && !self.live.done_clear_attempted.contains(&issue.id)
+            })
+            .cloned()
+            .collect()
+    }
 }

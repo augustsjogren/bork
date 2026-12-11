@@ -181,6 +181,9 @@ pub struct LiveState {
     /// short (say, a dirty worktree) leaves the card in Done; without this it
     /// would retry every tick.
     pub done_clear_attempted: HashSet<String>,
+    /// Done cards whose worktree the TTL already tried to remove this run,
+    /// for the same reason.
+    pub done_release_attempted: HashSet<String>,
     /// Live run state of Cursor cloud agents, keyed by agent id. Never
     /// persisted; durable facts live on `Issue.cloud`.
     pub cloud_runs: HashMap<String, CloudRunInfo>,
@@ -2636,6 +2639,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         done_at: _,
         activity_at: _,
         pruned_at: _,
+        released_worktree: _,
         setup_ran: _,
         linear_links: _,
         linear_projects: _,
@@ -2694,6 +2698,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(done_at);
     merge_field!(activity_at);
     merge_field!(pruned_at);
+    merge_field!(released_worktree);
     merge_field!(setup_ran);
     merge_field!(linear_links);
     merge_field!(linear_projects);
@@ -3971,6 +3976,7 @@ mod tests {
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             done_card_ttl: 0,
+            done_worktree_ttl: 0,
             show_done_column: true,
             missions_column: false,
             debug: false,
@@ -8731,6 +8737,7 @@ mod tests {
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             done_card_ttl: 0,
+            done_worktree_ttl: 0,
             show_done_column: true,
             missions_column: false,
             debug: false,

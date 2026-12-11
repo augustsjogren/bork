@@ -294,6 +294,35 @@ pub fn create_worktree_with_branch(
     })
 }
 
+/// Put back the worktree an archive removed from `issue`
+/// (`Issue::released_worktree`): same directory, same branch, so a resumed
+/// agent finds the conversation it started there. Returns the directory, or
+/// `None` when the issue has a worktree or none was released.
+pub fn recreate_released(
+    config: &config::AppConfig,
+    issue: &Issue,
+) -> anyhow::Result<Option<String>> {
+    if issue.worktree.is_some() {
+        return Ok(None);
+    }
+    let Some(released) = &issue.released_worktree else {
+        return Ok(None);
+    };
+    // `create_worktree_with_branch` names the directory `<id>-<slug>`.
+    let slug = match released.dir.strip_prefix(&format!("{}-", issue.id)) {
+        Some(slug) => Some(slug),
+        None if released.dir == issue.id => None,
+        None => bail!(
+            "can't recreate '{}': it isn't named after {}",
+            released.dir,
+            issue.id
+        ),
+    };
+    let created =
+        create_worktree_with_branch(config, &issue.id, slug, None, None, Some(&released.branch))?;
+    Ok(Some(created.worktree_dir))
+}
+
 /// Branches carry the linked Linear ticket, or just the slug, and never the
 /// bork card id: the card id is local bookkeeping that means nothing to
 /// reviewers.
@@ -687,6 +716,7 @@ mod tests {
             base_fetch_interval_secs: 900,
             done_session_ttl: 300,
             done_card_ttl: 0,
+            done_worktree_ttl: 0,
             show_done_column: true,
             missions_column: false,
             debug: false,
@@ -965,6 +995,33 @@ mod tests {
         let list = git_in(&project.join("main"), &["worktree", "list", "--porcelain"]);
         let list = String::from_utf8_lossy(&list.stdout);
         assert!(!list.contains("bork-1-fix-bug"), "{list}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recreate_released_puts_the_worktree_back_on_its_branch() {
+        let (tmp, project, cfg) = setup_test_project();
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+        remove_worktree_in(&cfg, "bork-1", "bork-1-fix-bug", Removal::Safe).unwrap();
+        let mut issue = Issue::new(
+            "bork-1",
+            "Fix bug",
+            Column::Done,
+            crate::types::AgentKind::Claude,
+        );
+        issue.released_worktree = Some(crate::types::ReleasedWorktree {
+            dir: "bork-1-fix-bug".to_string(),
+            branch: "fix-bug".to_string(),
+        });
+
+        let dir = recreate_released(&cfg, &issue).unwrap();
+
+        assert_eq!(dir.as_deref(), Some("bork-1-fix-bug"));
+        let head = git_in(
+            &project.join("bork-1-fix-bug"),
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+        );
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "fix-bug");
         let _ = fs::remove_dir_all(&tmp);
     }
 

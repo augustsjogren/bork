@@ -13,7 +13,7 @@ use crate::global_config::ReloadResult;
 use crate::input::Action;
 use crate::types::{
     AgentKind, Column, DeletedIssue, GithubIssueSummary, Issue, IssueDraft, IssueKind,
-    LinkedGithubIssue, LinkedGithubPr, LinkedLinear, PrImportSource, PrState,
+    LinkedGithubIssue, LinkedGithubPr, LinkedLinear, PrImportSource, PrState, ReleasedWorktree,
 };
 use crate::undo::{self, Change, ColumnSnapshot, UndoEntry, UNDO_WINDOW};
 use crate::worktree::{ForceRequired, Removal};
@@ -3639,6 +3639,27 @@ pub fn auto_clear_done_card(
     result
 }
 
+/// The Done-worktree TTL sweep: archive the card's worktree, keeping the card
+/// in Done. One that stops short (a dirty worktree, a failing teardown) is
+/// kept with a warning instead of prompting to force it.
+pub fn auto_release_done_worktree(
+    config: &AppConfig,
+    project_id: &ProjectId,
+    issue: &Issue,
+) -> ActionResult {
+    let mut result = archive_issue_off_thread(config, project_id, issue, Removal::Safe);
+    if !result.force_archive_offers.is_empty() {
+        result.force_archive_offers.clear();
+        result.message = format!("Kept {}'s worktree: {}", issue.id, result.message);
+        result.message_kind = MessageKind::Warning;
+        return result;
+    }
+    if !result.issues_to_archive.is_empty() && result.message_kind == MessageKind::Info {
+        result.message = format!("Released {}'s worktree (Done TTL)", issue.id);
+    }
+    result
+}
+
 /// Apply a completed archive to the in-memory board: drop the worktree and
 /// move the issue to Done (stamping `done_at`). Mirrors `delete_issue_from_app`
 /// so state mutation happens on the main thread after the async teardown.
@@ -3654,7 +3675,21 @@ pub fn archive_issue_in_app(app: &mut App, project_id: &ProjectId, issue_id: &st
     else {
         return false;
     };
-    issue.worktree = None;
+    // Remember the branch, so the card's next launch can put the worktree
+    // back where its agent's conversation started.
+    if let Some(dir) = issue.worktree.take() {
+        let live = &project.live;
+        let branch = live
+            .worktree_branches
+            .get(&dir)
+            .or_else(|| live.frozen_worktree_branches.get(&dir));
+        if let Some(branch) = branch {
+            issue.released_worktree = Some(ReleasedWorktree {
+                dir,
+                branch: branch.clone(),
+            });
+        }
+    }
     issue.move_to_column(Column::Done, crate::app::unix_now());
     let archived_id = issue.id.clone();
     project.mission_notes.user_moved.insert(archived_id);
@@ -3893,6 +3928,7 @@ mod tests {
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             done_card_ttl: 0,
+            done_worktree_ttl: 0,
             show_done_column: true,
             missions_column: false,
             debug: false,
@@ -6290,6 +6326,28 @@ mod tests {
         assert!(app.project().state_dirty);
     }
 
+    #[test]
+    fn archive_issue_in_app_remembers_the_worktree_for_the_next_launch() {
+        let mut app = app_with_issues();
+        let project_id = app.project().id();
+        let project = app.project_mut();
+        project.issues[0].worktree = Some("bork-1-slug".to_string());
+        project
+            .live
+            .worktree_branches
+            .insert("bork-1-slug".to_string(), "slug".to_string());
+
+        archive_issue_in_app(&mut app, &project_id, "bork-1");
+
+        assert_eq!(
+            app.project().issues[0].released_worktree,
+            Some(ReleasedWorktree {
+                dir: "bork-1-slug".to_string(),
+                branch: "slug".to_string(),
+            })
+        );
+    }
+
     /// A project root with a real `main/` checkout and one worktree,
     /// `bork-1-slug`, holding an uncommitted file.
     fn project_with_dirty_worktree() -> (tempfile::TempDir, AppConfig) {
@@ -7104,6 +7162,7 @@ mod tests {
             base_fetch_interval_secs: 900,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             done_card_ttl: 0,
+            done_worktree_ttl: 0,
             show_done_column: true,
             missions_column: false,
             debug: false,

@@ -253,6 +253,21 @@ pub fn launch_session_with(
     config: &AppConfig,
     options: LaunchOptions,
 ) -> Result<LaunchOutcome, AppError> {
+    let recreated;
+    let issue = match crate::worktree::recreate_released(config, issue).map_err(|error| {
+        AppError::Launch(format!(
+            "couldn't recreate {}'s worktree: {error}",
+            issue.id
+        ))
+    })? {
+        Some(dir) => {
+            let mut copy = issue.clone();
+            copy.attach_worktree(dir);
+            recreated = copy;
+            &recreated
+        }
+        None => issue,
+    };
     let session_name = issue.session_name(&config.project_name);
     let session_dir = launch_dir(issue, config);
     let cwd = match &session_dir {
@@ -1831,6 +1846,7 @@ mod tests {
             base_fetch_interval_secs: 900,
             done_session_ttl: 300,
             done_card_ttl: 0,
+            done_worktree_ttl: 0,
             show_done_column: true,
             missions_column: false,
             debug: false,

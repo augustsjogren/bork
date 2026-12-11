@@ -51,6 +51,9 @@ pub struct AppConfig {
     /// Seconds a card stays in Done before bork clears it (teardown, worktree
     /// removal, soft delete). 0 keeps Done cards until cleared by hand.
     pub done_card_ttl: u64,
+    /// Seconds a card stays in Done before bork removes its worktree, keeping
+    /// the card; its next launch recreates the worktree. 0 keeps worktrees.
+    pub done_worktree_ttl: u64,
     /// Show the Done column; `v` toggles it for the session.
     pub show_done_column: bool,
     /// Lift open missions out of their status columns into a lane of their
@@ -206,6 +209,7 @@ impl Default for AppConfig {
             base_fetch_interval_secs: DEFAULT_BASE_FETCH_INTERVAL_SECS,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             done_card_ttl: 0,
+            done_worktree_ttl: 0,
             show_done_column: true,
             missions_column: false,
             debug: false,
@@ -381,6 +385,7 @@ pub struct PartialConfig {
     pub base_fetch_interval_secs: Option<u64>,
     pub done_session_ttl: Option<u64>,
     pub done_card_ttl: Option<u64>,
+    pub done_worktree_ttl: Option<u64>,
     pub show_done_column: Option<bool>,
     pub missions_column: Option<bool>,
     pub debug: Option<bool>,
@@ -460,6 +465,7 @@ impl PartialConfig {
                 .or(self.base_fetch_interval_secs),
             done_session_ttl: other.done_session_ttl.or(self.done_session_ttl),
             done_card_ttl: other.done_card_ttl.or(self.done_card_ttl),
+            done_worktree_ttl: other.done_worktree_ttl.or(self.done_worktree_ttl),
             show_done_column: other.show_done_column.or(self.show_done_column),
             missions_column: other.missions_column.or(self.missions_column),
             debug: other.debug.or(self.debug),
@@ -531,6 +537,7 @@ fn materialize(merged: PartialConfig, project_root: &Path) -> AppConfig {
             .unwrap_or(DEFAULT_BASE_FETCH_INTERVAL_SECS),
         done_session_ttl: merged.done_session_ttl.unwrap_or(DEFAULT_DONE_SESSION_TTL),
         done_card_ttl: merged.done_card_ttl.unwrap_or(0),
+        done_worktree_ttl: merged.done_worktree_ttl.unwrap_or(0),
         show_done_column: merged.show_done_column.unwrap_or(true),
         missions_column: merged.missions_column.unwrap_or(false),
         debug: merged.debug.unwrap_or(false),
@@ -661,6 +668,7 @@ fn partial_from_table(table: &Table) -> PartialConfig {
 
     let done_session_ttl = table.get("done_session_ttl").and_then(|v| v.as_u64());
     let done_card_ttl = table.get("done_card_ttl").and_then(|v| v.as_u64());
+    let done_worktree_ttl = table.get("done_worktree_ttl").and_then(|v| v.as_u64());
     let show_done_column = table.get("show_done_column").and_then(|v| v.as_bool());
     let missions_column = table.get("missions_column").and_then(|v| v.as_bool());
     let debug = table.get("debug").and_then(|v| v.as_bool());
@@ -703,6 +711,7 @@ fn partial_from_table(table: &Table) -> PartialConfig {
         base_fetch_interval_secs,
         done_session_ttl,
         done_card_ttl,
+        done_worktree_ttl,
         show_done_column,
         missions_column,
         debug,
@@ -1146,6 +1155,15 @@ done_session_ttl = "600"
         assert_eq!(
             parse_partial("done_card_ttl = 259200").done_card_ttl,
             Some(259_200)
+        );
+    }
+
+    #[test]
+    fn done_worktree_ttl_defaults_to_off_and_reads_seconds() {
+        assert_eq!(merge_to_app("", "").done_worktree_ttl, 0);
+        assert_eq!(
+            parse_partial("done_worktree_ttl = 14400").done_worktree_ttl,
+            Some(14_400)
         );
     }
 

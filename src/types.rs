@@ -624,6 +624,10 @@ pub struct Issue {
     /// Cleared when a new worktree is assigned.
     #[serde(default)]
     pub pruned_at: Option<u64>,
+    /// The worktree an archive removed while the card stayed, so the next
+    /// launch can recreate it. Cleared when a worktree is attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_worktree: Option<ReleasedWorktree>,
     /// Whether the worktree setup script has run for this issue. Set when a
     /// launch command that included the setup prefix was sent — independent
     /// of session-id capture, which is best effort and can miss.
@@ -764,6 +768,7 @@ impl Issue {
             sessions: BTreeMap::new(),
             session_dirs: BTreeMap::new(),
             pruned_at: None,
+            released_worktree: None,
             setup_ran: false,
             linear_links: Vec::new(),
             linear_projects: Vec::new(),
@@ -972,6 +977,7 @@ impl Issue {
         self.worktree = Some(worktree);
         self.pruned_at = None;
         self.setup_ran = false;
+        self.released_worktree = None;
     }
 
     pub fn detach_worktree(&mut self) {
@@ -1231,6 +1237,16 @@ pub enum MergeBlocker {
     /// `UNKNOWN`: GitHub is still computing the merge state, as it does right
     /// after every push.
     Computing,
+}
+
+/// Where an archived card's worktree was, for `worktree::recreate_released`
+/// to put it back at the same path on the same branch: agents scope
+/// resumable conversations to the directory they started in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasedWorktree {
+    /// Relative to the project root.
+    pub dir: String,
+    pub branch: String,
 }
 
 /// When bork ends a session it woke (`bork msg send --wake

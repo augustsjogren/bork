@@ -1806,6 +1806,7 @@ const CONFIG_KEYS: &[(&str, ConfigKeyKind)] = &[
     ("debug", ConfigKeyKind::Bool),
     ("done_session_ttl", ConfigKeyKind::U64),
     ("done_card_ttl", ConfigKeyKind::U64),
+    ("done_worktree_ttl", ConfigKeyKind::U64),
     ("show_done_column", ConfigKeyKind::Bool),
     ("missions_column", ConfigKeyKind::Bool),
     ("keep_deleted_days", ConfigKeyKind::U64),
@@ -1879,6 +1880,7 @@ fn resolved_config_value(config: &config::AppConfig, key: &str) -> Option<String
         "debug" => Some(config.debug.to_string()),
         "done_session_ttl" => Some(config.done_session_ttl.to_string()),
         "done_card_ttl" => Some(config.done_card_ttl.to_string()),
+        "done_worktree_ttl" => Some(config.done_worktree_ttl.to_string()),
         "show_done_column" => Some(config.show_done_column.to_string()),
         "missions_column" => Some(config.missions_column.to_string()),
         "keep_deleted_days" => Some(config.keep_deleted_days.to_string()),
@@ -3239,6 +3241,28 @@ fn drain_project_workers(
         thread::spawn(move || {
             for issue in stale_done {
                 let _ = tx.send(handler::auto_clear_done_card(&config, &project_id, &issue));
+            }
+        });
+    }
+
+    // --- Remove Done cards' worktrees past their TTL ---
+    // Same batching as the clear above; the cards stay in Done.
+    let stale_worktrees = project.done_worktrees_to_release(now);
+    if !stale_worktrees.is_empty() {
+        project
+            .live
+            .done_release_attempted
+            .extend(stale_worktrees.iter().map(|issue| issue.id.clone()));
+        let config = project.config.clone();
+        let project_id = project.id();
+        let tx = action_tx.clone();
+        thread::spawn(move || {
+            for issue in stale_worktrees {
+                let _ = tx.send(handler::auto_release_done_worktree(
+                    &config,
+                    &project_id,
+                    &issue,
+                ));
             }
         });
     }
