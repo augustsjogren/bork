@@ -1368,6 +1368,13 @@ impl Project {
 
         match pr.merge_blocker {
             Some(MergeBlocker::Conflicts) => Some(Attention::NeedsRebase),
+            // Trunk's ruleset blocks every PR on GitHub, so review threads are
+            // the only branch rule left to tell apart.
+            Some(MergeBlocker::Blocked)
+                if self.config.trunk_merge_queue && pr.unresolved_threads == 0 =>
+            {
+                Some(Attention::ReadyToMerge)
+            }
             Some(MergeBlocker::Blocked) => Some(Attention::Blocked),
             Some(MergeBlocker::Behind) => Some(Attention::NeedsUpdate),
             Some(MergeBlocker::Computing) => None,
@@ -3970,6 +3977,7 @@ mod tests {
             auto_import_reviews: true,
             auto_import_draft_prs: false,
             auto_import_authored_prs: true,
+            trunk_merge_queue: false,
             agents_allowlist: None,
             prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
             auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
@@ -4315,6 +4323,31 @@ mod tests {
         let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
         let mut pr = test_pr(7, "feature");
         pr.merge_blocker = Some(MergeBlocker::Blocked);
+        app.project_mut().live.user_prs = vec![pr];
+
+        assert_eq!(attention_of(&app), Some(Attention::Blocked));
+    }
+
+    #[test]
+    fn a_blocked_merge_under_trunk_is_ready_to_queue() {
+        // Trunk's ruleset lets only its app update the base branch, so
+        // GitHub reports BLOCKED on every PR, ready or not.
+        let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
+        app.project_mut().config.trunk_merge_queue = true;
+        let mut pr = test_pr(7, "feature");
+        pr.merge_blocker = Some(MergeBlocker::Blocked);
+        app.project_mut().live.user_prs = vec![pr];
+
+        assert_eq!(attention_of(&app), Some(Attention::ReadyToMerge));
+    }
+
+    #[test]
+    fn an_unresolved_thread_still_blocks_under_trunk() {
+        let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
+        app.project_mut().config.trunk_merge_queue = true;
+        let mut pr = test_pr(7, "feature");
+        pr.merge_blocker = Some(MergeBlocker::Blocked);
+        pr.unresolved_threads = 1;
         app.project_mut().live.user_prs = vec![pr];
 
         assert_eq!(attention_of(&app), Some(Attention::Blocked));
@@ -8704,6 +8737,7 @@ mod tests {
             auto_import_reviews: true,
             auto_import_draft_prs: false,
             auto_import_authored_prs: true,
+            trunk_merge_queue: false,
             agents_allowlist: None,
             prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
             auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,

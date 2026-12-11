@@ -475,6 +475,7 @@ setup_script     = "npm install"                     # run inside a fresh worktr
 teardown_script  = "docker compose down"             # run inside a worktree before `bork issue archive` removes it
 auto_import_reviews      = true                      # auto-create issues from PRs you're asked to review
 auto_import_authored_prs = true                      # auto-create issues from PRs you authored
+trunk_merge_queue = false                            # repo merges via Trunk: an approved, green PR GitHub calls BLOCKED is ready unless review threads are open
 done_session_ttl = 300                               # seconds a Done tmux session lingers
 done_card_ttl    = 0                                 # seconds before a Done card is cleared (teardown, worktree removed, card deleted); 0 keeps them
 show_done_column = true                              # show the Done column (`v` toggles it for the session)

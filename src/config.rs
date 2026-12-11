@@ -64,6 +64,11 @@ pub struct AppConfig {
     pub auto_import_draft_prs: bool,
     /// Auto-create issues from PRs the user has authored.
     pub auto_import_authored_prs: bool,
+    /// The repo merges through Trunk's merge queue. Trunk's ruleset lets only
+    /// its own app update the base branch, so GitHub reports every PR as
+    /// `BLOCKED`; an approved, green PR with no unresolved threads is then
+    /// ready to queue.
+    pub trunk_merge_queue: bool,
     /// Allowed agents for this project, if explicitly configured.
     /// `None` means "no restriction; use whatever is installed".
     pub agents_allowlist: Option<Vec<AgentKind>>,
@@ -207,6 +212,7 @@ impl Default for AppConfig {
             auto_import_reviews: true,
             auto_import_draft_prs: false,
             auto_import_authored_prs: true,
+            trunk_merge_queue: false,
             agents_allowlist: None,
             prune_threshold: DEFAULT_PRUNE_THRESHOLD,
             auto_prune_check_interval: DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
@@ -381,6 +387,7 @@ pub struct PartialConfig {
     pub auto_import_reviews: Option<bool>,
     pub auto_import_draft_prs: Option<bool>,
     pub auto_import_authored_prs: Option<bool>,
+    pub trunk_merge_queue: Option<bool>,
     pub agents_allowlist: Option<Vec<AgentKind>>,
     pub prune_threshold: Option<u64>,
     pub auto_prune_check_interval: Option<u64>,
@@ -461,6 +468,7 @@ impl PartialConfig {
             auto_import_authored_prs: other
                 .auto_import_authored_prs
                 .or(self.auto_import_authored_prs),
+            trunk_merge_queue: other.trunk_merge_queue.or(self.trunk_merge_queue),
             agents_allowlist: other.agents_allowlist.or(self.agents_allowlist),
             prune_threshold: other.prune_threshold.or(self.prune_threshold),
             auto_prune_check_interval: other
@@ -529,6 +537,7 @@ fn materialize(merged: PartialConfig, project_root: &Path) -> AppConfig {
         auto_import_reviews: merged.auto_import_reviews.unwrap_or(true),
         auto_import_draft_prs: merged.auto_import_draft_prs.unwrap_or(false),
         auto_import_authored_prs: merged.auto_import_authored_prs.unwrap_or(true),
+        trunk_merge_queue: merged.trunk_merge_queue.unwrap_or(false),
         agents_allowlist: merged.agents_allowlist,
         prune_threshold: merged.prune_threshold.unwrap_or(DEFAULT_PRUNE_THRESHOLD),
         auto_prune_check_interval: merged
@@ -660,6 +669,7 @@ fn partial_from_table(table: &Table) -> PartialConfig {
     let auto_import_authored_prs = table
         .get("auto_import_authored_prs")
         .and_then(|v| v.as_bool());
+    let trunk_merge_queue = table.get("trunk_merge_queue").and_then(|v| v.as_bool());
 
     let agents_allowlist = table.get("agents").and_then(|v| v.as_list()).map(|items| {
         items
@@ -699,6 +709,7 @@ fn partial_from_table(table: &Table) -> PartialConfig {
         auto_import_reviews,
         auto_import_draft_prs,
         auto_import_authored_prs,
+        trunk_merge_queue,
         agents_allowlist,
         prune_threshold,
         auto_prune_check_interval,
