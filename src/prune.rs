@@ -204,11 +204,12 @@ impl PruneOutcome {
     }
 }
 
-/// Run `git worktree remove` for each safe worktree and report each dirty
-/// one as skipped, so one bad worktree never sinks the rest of the batch.
-/// We deliberately never pass `--force`, so git itself refuses unsafe
-/// removals at execute time and we surface its stderr. Failures are also
-/// appended to the project's error log.
+/// Remove each safe worktree and report each dirty one as skipped, so one
+/// bad worktree never sinks the rest of the batch. Removal never forces:
+/// `remove_instantly` re-checks for changes, and `git worktree remove` (its
+/// fallback, without `--force`) refuses unsafe removals at execute time, so
+/// a worktree that changed since it was classified stays and we surface
+/// git's stderr. Failures are also appended to the project's error log.
 ///
 /// Each worktree's issue plan is saved first. A failed save keeps the
 /// worktree (`RemoveOutcome::PlanNotSaved`) unless `force_plans` is set, in
@@ -257,10 +258,14 @@ fn remove_worktree(
     }
 
     let worktree_path = project_root.join(&target.worktree);
-    let result = run_git_worktree(main_dir, "remove", &worktree_path).or_else(|first_err| {
-        run_git_worktree(main_dir, "repair", &worktree_path).map_err(|_| first_err)?;
-        run_git_worktree(main_dir, "remove", &worktree_path)
-    });
+    let result = if crate::worktree::remove_instantly(main_dir, &worktree_path, false) {
+        Ok(())
+    } else {
+        run_git_worktree(main_dir, "remove", &worktree_path).or_else(|first_err| {
+            run_git_worktree(main_dir, "repair", &worktree_path).map_err(|_| first_err)?;
+            run_git_worktree(main_dir, "remove", &worktree_path)
+        })
+    };
     match result {
         Ok(()) => {
             if let Some(error) = plan_error {

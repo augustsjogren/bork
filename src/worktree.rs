@@ -400,7 +400,8 @@ pub fn run_session_kill_script(config: &config::AppConfig, worktree_path: &Path)
 }
 
 /// Remove `issue_id`'s worktree: save its plan, run the configured teardown
-/// script inside it, then `git worktree remove` it from main/.
+/// script inside it, then remove it from main/: at once through
+/// `remove_instantly`, else with `git worktree remove`.
 ///
 /// The plan is saved before the teardown can touch it, and a failed save
 /// stops a safe removal before the teardown runs. A forced removal past a
@@ -469,6 +470,15 @@ pub fn remove_worktree_in(
         .into());
     }
 
+    if remove_instantly(&main_dir, &worktree_path, force) {
+        if let Some(error) = plan_error {
+            crate::issue_plan::log_dropped_plan(&config.project_root, worktree_dir, &error);
+        }
+        return Ok(Removed {
+            teardown_failed: teardown_failure,
+        });
+    }
+
     let worktree_arg = format!("../{}", worktree_dir);
     let mut args = vec!["worktree", "remove", worktree_arg.as_str()];
     if force {
@@ -507,6 +517,62 @@ pub fn remove_worktree_in(
     Ok(Removed {
         teardown_failed: teardown_failure,
     })
+}
+
+/// Remove a worktree of `main_dir` without waiting for its files: rename it
+/// into the trash, drop git's record of it, and delete the files at
+/// background priority (`trash`).
+///
+/// Returns false, touching nothing, when the folder isn't one of main's
+/// linked worktrees (a moved project, a standalone clone), is locked, holds
+/// changes and `force` isn't set, or can't be renamed (another volume). The
+/// caller then runs `git worktree remove`, which refuses with git's reason.
+pub(crate) fn remove_instantly(main_dir: &Path, worktree_path: &Path, force: bool) -> bool {
+    let Some(git_dir) = linked_worktree_git_dir(main_dir, worktree_path) else {
+        return false;
+    };
+    if git_dir.join("locked").exists() {
+        return false;
+    }
+    if !force && has_uncommitted_changes(worktree_path) {
+        return false;
+    }
+    let Ok(trashed) = crate::trash::move_aside(worktree_path) else {
+        return false;
+    };
+    // The folder is gone either way; a prune that fails leaves only stale
+    // metadata, which the next prune clears.
+    let _ = crate::external::git_command()
+        .args(["worktree", "prune"])
+        .current_dir(main_dir)
+        .status();
+    crate::trash::delete_in_background(&trashed);
+    true
+}
+
+/// The per-worktree git dir of `worktree_path` when it is a linked worktree
+/// of the repository in `main_dir`.
+fn linked_worktree_git_dir(main_dir: &Path, worktree_path: &Path) -> Option<PathBuf> {
+    let output = crate::external::git_command()
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .current_dir(worktree_path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    let git_dir = PathBuf::from(lines.next()?);
+    let common_dir = PathBuf::from(lines.next()?);
+    let main_git_dir = main_dir.join(".git").canonicalize().ok()?;
+    let linked = git_dir != common_dir && common_dir.canonicalize().ok()? == main_git_dir;
+    linked.then_some(git_dir)
 }
 
 /// Whether `git worktree remove --force` would discard anything in
@@ -884,6 +950,33 @@ mod tests {
         assert!(result.is_ok(), "remove failed: {:?}", result.err());
         assert!(!project.join("bork-1-fix-bug").exists());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_instantly_takes_a_clean_worktree_off_disk_and_off_gits_list() {
+        let (tmp, project, cfg) = setup_test_project();
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+        let worktree = project.join("bork-1-fix-bug");
+
+        assert!(remove_instantly(&project.join("main"), &worktree, false));
+
+        assert!(!worktree.exists());
+        let list = git_in(&project.join("main"), &["worktree", "list", "--porcelain"]);
+        let list = String::from_utf8_lossy(&list.stdout);
+        assert!(!list.contains("bork-1-fix-bug"), "{list}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_instantly_leaves_a_standalone_clone_alone() {
+        let (tmp, project, _cfg) = setup_test_project();
+        let clone = project.join("other-repo");
+        fs::create_dir_all(&clone).unwrap();
+        git_in(&clone, &["init", "-q"]);
+
+        assert!(!remove_instantly(&project.join("main"), &clone, true));
+        assert!(clone.exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 

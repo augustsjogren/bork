@@ -29,6 +29,7 @@ mod review_import;
 mod rex_sync;
 mod stack;
 mod toml_lite;
+mod trash;
 mod types;
 mod ui;
 mod undo;
