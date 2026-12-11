@@ -177,11 +177,14 @@ fn render_column(
             )
         })
         .collect();
+    // Mission cards stack without a gap: their coloured frames already keep
+    // them apart, and a gap under a one-line card is mostly air.
+    let gap = if lane == MISSIONS_LANE { 0 } else { CARD_GAP_Y };
     // Each card's height counts the gap below it, so the viewport leaves room
     // for the gaps between the cards it shows.
     let heights: Vec<u16> = contexts
         .iter()
-        .map(|ctx| card::card_height(ctx, card_size) + CARD_GAP_Y)
+        .map(|ctx| card::card_height(ctx, card_size) + gap)
         .collect();
 
     let border_style = styles::card_border_style(is_selected_col, false);
@@ -274,7 +277,7 @@ fn render_column(
             );
         }
 
-        let card_area = Rect::new(inner.x, card_y, inner.width, card_h - CARD_GAP_Y);
+        let card_area = Rect::new(inner.x, card_y, inner.width, card_h - gap);
         card::render_card(frame, ctx, card_area, card_size);
         below_cards = card_y + card_h;
     }

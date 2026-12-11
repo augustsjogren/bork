@@ -748,6 +748,34 @@ fn more_below_sits_right_under_the_last_card() {
 }
 
 #[test]
+fn mission_cards_stack_without_a_gap() {
+    let mut app = test_app();
+    app.project_mut().config.missions_column = true;
+    app.project_mut().issues = (1..=2)
+        .map(|n| Issue {
+            kind: IssueKind::Mission,
+            ..test_issue(&format!("bork-{n}"), Column::Todo)
+        })
+        .collect();
+    let (width, height) = (160, 18);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::render(frame, &app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..height)
+        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect();
+
+    let first_foot = rows
+        .iter()
+        .position(|row| row.contains('╰'))
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert!(rows[first_foot + 1].contains('╭'), "{rows:#?}");
+}
+
+#[test]
 fn a_running_session_is_marked_before_the_id() {
     use crate::ui::card::{render_card, CardContext};
     let app = test_app();
