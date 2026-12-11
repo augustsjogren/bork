@@ -1,2 +1,5 @@
 /target
 .claude/planning.md
+# Skills bork installs into its own project root
+/.claude/skills/
+/.agents/
