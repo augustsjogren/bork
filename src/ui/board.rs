@@ -2,7 +2,7 @@ use crate::lanes::MISSIONS_LANE;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, CardSize, Project};
@@ -211,7 +211,21 @@ fn render_column(
                 "no issues",
                 styles::dim_style().add_modifier(Modifier::ITALIC),
             ));
-            frame.render_widget(Paragraph::new(empty_msg), inner);
+            let mut placeholder = Paragraph::new(empty_msg);
+            let mut area = inner;
+            if is_selected_col {
+                // The column rule alone is easy to miss, so the cursor gets a
+                // card to sit on, framed like a selected card.
+                placeholder = placeholder.block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(styles::card_border_style(true, false))
+                        .padding(Padding::horizontal(1)),
+                );
+                area.height = area.height.min(3);
+            }
+            frame.render_widget(placeholder, area);
         }
         return;
     }

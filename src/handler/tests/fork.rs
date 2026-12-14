@@ -776,6 +776,33 @@ fn mission_cards_stack_without_a_gap() {
 }
 
 #[test]
+fn an_empty_selected_column_frames_its_placeholder() {
+    let mut app = test_app();
+    app.project_mut().issues.clear();
+    let (width, height) = (100, 12);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::render(frame, &app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..height)
+        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect();
+
+    let framed = rows
+        .iter()
+        .filter(|row| row.contains("│ no issues"))
+        .count();
+    assert_eq!(framed, 1, "{rows:#?}");
+    let placeholders: usize = rows
+        .iter()
+        .map(|row| row.matches("no issues").count())
+        .sum();
+    assert_eq!(placeholders, 4, "{rows:#?}");
+}
+
+#[test]
 fn a_running_session_is_marked_before_the_id() {
     use crate::ui::card::{render_card, CardContext};
     let app = test_app();
