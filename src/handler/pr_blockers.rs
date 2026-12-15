@@ -17,13 +17,12 @@ pub(super) fn fix_pr_blockers(
     ctx: &ActionContext,
     ch: &ActionChannels<'_>,
 ) -> PostAction {
-    let query = app.search_query.clone();
     let project = app.context_project(ctx);
     let mut skipped = Vec::new();
     let mut prompts = Vec::new();
     let mut to_start = Vec::new();
 
-    for issue in project.target_issues(&query) {
+    for issue in project.target_issues() {
         let blocked = project.pr_blockers(issue);
         if blocked.is_empty() {
             skipped.push(format!("{} has nothing blocking", issue.id));
@@ -61,7 +60,7 @@ pub(super) fn fix_pr_blockers(
         .map(|(_, issue, _)| issue.id.clone())
         .collect();
     app.context_project_mut(ctx)
-        .reopen_started_from_done(&starting, &query);
+        .reopen_started_from_done(&starting);
     announce(app, &starting, &skipped);
 
     let config = app.context_project(ctx).config.clone();

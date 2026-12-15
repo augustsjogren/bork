@@ -359,8 +359,10 @@ fn spawn_git_status_worker(
     pool: GitStatusPool,
     suspended: Arc<AtomicBool>,
     wake_rx: mpsc::Receiver<()>,
+    base_branch: String,
+    base_fetch_interval: Duration,
 ) -> mpsc::Receiver<GitPollResult> {
-    let mut git = GitPoller::new(config, pool);
+    let mut git = GitPoller::with_base_branch(config, pool, base_branch, base_fetch_interval);
     poller::spawn_every(
         GIT_POLL_INTERVAL,
         suspended,
@@ -2774,6 +2776,8 @@ fn spawn_project_workers(
         git_pool.clone(),
         suspended.clone(),
         git_wake_rx,
+        project.config.base_branch.clone(),
+        Duration::from_secs(project.config.base_fetch_interval_secs),
     );
 
     let (pr_wake_tx, pr_wake_rx) = mpsc::channel::<github_poll::Wake>();
@@ -3961,7 +3965,6 @@ impl Tui {
         {
             protected_imports.insert(id.clone());
         }
-        let query = app.search_query.clone();
         let focused = app.focused_project.clone();
         for (project_id, workers) in self.board_workers.boards() {
             let is_focused = *project_id == focused;
@@ -3972,7 +3975,7 @@ impl Tui {
                 continue;
             };
             let picker = picker_project.as_ref() == Some(project_id);
-            let outcome = project.keep_selection(&query, |project| {
+            let outcome = project.keep_selection(|project| {
                 drain_project_workers(project, workers, now, picker, &protected_imports)
             });
             self.needs_redraw |= apply_drain_outcome(app, project_id, outcome, &self.action_tx);

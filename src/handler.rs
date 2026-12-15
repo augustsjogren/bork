@@ -272,17 +272,11 @@ fn report_mark(app: &mut App, count: Option<usize>) {
 
 /// Run a column-move on the active project, record it for undo and report what
 /// moved. `suffix` is appended to the bulk message (e.g. " to done").
-fn bulk_move(
-    app: &mut App,
-    ctx: &ActionContext,
-    query: &str,
-    suffix: &str,
-    move_fn: fn(&mut Project, &str) -> usize,
-) {
+fn bulk_move(app: &mut App, ctx: &ActionContext, suffix: &str, move_fn: fn(&mut Project) -> usize) {
     let p = app.context_project_mut(ctx);
     let was_bulk = !p.marked_issues.is_empty();
     let before = ColumnSnapshot::take(&p.issues);
-    let moved = move_fn(p, query);
+    let moved = move_fn(p);
     p.mark_dirty();
     let changes = before.changes_since(&p.issues);
     let project_id = p.id();
@@ -315,7 +309,6 @@ fn undo_last(app: &mut App) {
         app.set_warning("Nothing to undo");
         return;
     };
-    let query = app.search_query.clone();
     let Some(project) = app.find_project_mut(&entry.project_id) else {
         app.set_warning("Nothing to undo");
         return;
@@ -328,7 +321,7 @@ fn undo_last(app: &mut App) {
         app.set_warning("Couldn't undo, the issues changed since");
         return;
     }
-    project.clamp_all_rows(&query);
+    project.clamp_all_rows();
     project.mark_dirty();
 
     let mut message = format!("Undone: {}", entry.label);
@@ -363,10 +356,9 @@ fn start_marked_sessions(
     let started_ids: Vec<String> = startable.iter().map(|issue| issue.id.clone()).collect();
     let started = spawn_launches(app, ch, &ctx.project_id, startable, config, false);
     let skipped = marked.len() - started;
-    let query = app.search_query.clone();
     let project = app.context_project_mut(ctx);
     project.clear_marks();
-    project.reopen_started_from_done(&started_ids, &query);
+    project.reopen_started_from_done(&started_ids);
 
     if started == 0 {
         app.set_warning("No marked issues could be started");
@@ -746,9 +738,8 @@ fn handle_normal(
     ctx: &ActionContext,
     ch: &ActionChannels<'_>,
 ) -> PostAction {
-    let q = app.search_query.clone();
     if action == Action::OpenReviewPR {
-        if let Some(issue) = app.context_project(ctx).selected_issue(&q).cloned() {
+        if let Some(issue) = app.context_project(ctx).selected_issue().cloned() {
             let several_prs = app
                 .context_project(ctx)
                 .detail_open_numbers(&issue)
@@ -761,7 +752,7 @@ fn handle_normal(
     match action {
         Action::ExpandStack => {
             let project = app.context_project(ctx);
-            let Some(issue) = project.selected_issue(&q) else {
+            let Some(issue) = project.selected_issue() else {
                 return PostAction::None;
             };
             if issue.github_stack.is_some()
@@ -794,15 +785,15 @@ fn handle_normal(
             PostAction::None
         }
         Action::MoveDown => {
-            app.context_project_mut(ctx).move_selection_down(&q);
+            app.context_project_mut(ctx).move_selection_down();
             PostAction::None
         }
         Action::JumpColumnLeft => {
-            app.context_project_mut(ctx).jump_column_left(&q);
+            app.context_project_mut(ctx).jump_column_left();
             PostAction::None
         }
         Action::JumpColumnRight => {
-            app.context_project_mut(ctx).jump_column_right(&q);
+            app.context_project_mut(ctx).jump_column_right();
             PostAction::None
         }
 
@@ -811,36 +802,36 @@ fn handle_normal(
             PostAction::None
         }
         Action::ScrollToBottom => {
-            app.context_project_mut(ctx).scroll_to_bottom(&q);
+            app.context_project_mut(ctx).scroll_to_bottom();
             PostAction::None
         }
 
         Action::MoveIssueRight => {
-            bulk_move(app, ctx, &q, "", Project::move_issue_right);
+            bulk_move(app, ctx, "", Project::move_issue_right);
             PostAction::None
         }
         Action::MoveIssueLeft => {
-            bulk_move(app, ctx, &q, "", Project::move_issue_left);
+            bulk_move(app, ctx, "", Project::move_issue_left);
             PostAction::None
         }
         Action::MoveIssueUp => {
             let p = app.context_project_mut(ctx);
-            p.move_issue_up(&q);
+            p.move_issue_up();
             p.mark_dirty();
             PostAction::None
         }
         Action::MoveIssueDown => {
             let p = app.context_project_mut(ctx);
-            p.move_issue_down(&q);
+            p.move_issue_down();
             p.mark_dirty();
             PostAction::None
         }
         Action::MoveToDone => {
-            bulk_move(app, ctx, &q, " to done", Project::move_to_done);
+            bulk_move(app, ctx, " to done", Project::move_to_done);
             PostAction::None
         }
         Action::MoveToTodo => {
-            bulk_move(app, ctx, &q, " to todo", Project::move_to_todo);
+            bulk_move(app, ctx, " to todo", Project::move_to_todo);
             PostAction::None
         }
 
@@ -850,19 +841,19 @@ fn handle_normal(
         }
 
         Action::ToggleMark => {
-            let count = app.context_project_mut(ctx).toggle_mark(&q);
+            let count = app.context_project_mut(ctx).toggle_mark();
             report_mark(app, count);
             PostAction::None
         }
         Action::MarkLinkedComponent => {
-            let count = app.context_project_mut(ctx).mark_linked_component(&q);
+            let count = app.context_project_mut(ctx).mark_linked_component();
             report_mark(app, count);
             PostAction::None
         }
 
         Action::KillSession => {
             let project = app.context_project(ctx);
-            let targets = project.target_issues(&q);
+            let targets = project.target_issues();
             if let [issue] = targets.as_slice() {
                 if issue.kind == IssueKind::Cloud {
                     let message = format!(
@@ -911,7 +902,7 @@ fn handle_normal(
         }
 
         Action::Mission => {
-            let Some(mission) = app.context_project(ctx).selected_issue(&q).cloned() else {
+            let Some(mission) = app.context_project(ctx).selected_issue().cloned() else {
                 return PostAction::None;
             };
             let has_marks = !app.context_project(ctx).marked_issues.is_empty();
@@ -982,7 +973,7 @@ fn handle_normal(
         }
 
         Action::EditIssue => {
-            let Some(idx) = app.context_project(ctx).selected_issue_index(&q) else {
+            let Some(idx) = app.context_project(ctx).selected_issue_index() else {
                 return PostAction::None;
             };
             let issue = app.context_project(ctx).issues[idx].clone();
@@ -992,7 +983,7 @@ fn handle_normal(
 
         Action::DeleteIssue => {
             let project = app.context_project(ctx);
-            let issues = project.target_issues(&q);
+            let issues = project.target_issues();
             let Some(message) = delete_confirm_message(project, &issues) else {
                 return PostAction::None;
             };
@@ -1011,7 +1002,7 @@ fn handle_normal(
 
         Action::ArchiveIssue => {
             let project = app.context_project(ctx);
-            let issues = project.target_issues(&q);
+            let issues = project.target_issues();
             let message = match issues.as_slice() {
                 [] => return PostAction::None,
                 [issue] => {
@@ -1113,12 +1104,15 @@ fn handle_normal(
             app.open_mission_notes(ctx);
             PostAction::None
         }
-        Action::ToggleAttentionFilter => {
-            app.toggle_attention_filter();
+        Action::ToggleRollUp => {
+            match app.context_project_mut(ctx).toggle_roll_up() {
+                Ok(message) => app.set_message(message),
+                Err(reason) => app.set_warning(reason),
+            }
             PostAction::None
         }
-        Action::ToggleDoneColumn => {
-            app.toggle_done_column();
+        Action::ToggleAttentionFilter => {
+            app.toggle_attention_filter();
             PostAction::None
         }
         Action::ToggleAgentPause => {
@@ -1127,7 +1121,7 @@ fn handle_normal(
                 Ok(()) => {
                     app.agents_paused = paused;
                     app.set_message(if paused {
-                        "Paused: bork won't start or wake agents on its own (Z resumes)"
+                        "Paused: bork won't start or wake agents on its own (S resumes)"
                     } else {
                         "Resumed: bork starts queued cards and wakes agents again"
                     });
@@ -1138,6 +1132,10 @@ fn handle_normal(
         }
         Action::TogglePopupWidth => {
             app.toggle_popup_width_mode();
+            PostAction::None
+        }
+        Action::ToggleCollapseDone => {
+            app.toggle_collapse_done();
             PostAction::None
         }
         Action::OpenLinkPicker => {
@@ -1162,12 +1160,12 @@ fn handle_normal(
         }
 
         Action::NextSwimlane => {
-            app.focus_swimlane(app.focused_swimlane + 1, &q);
+            app.focus_swimlane(app.focused_swimlane + 1);
             PostAction::None
         }
         Action::PrevSwimlane => {
             if let Some(lane) = app.focused_swimlane.checked_sub(1) {
-                app.focus_swimlane(lane, &q);
+                app.focus_swimlane(lane);
             }
             PostAction::None
         }
@@ -1214,7 +1212,7 @@ fn handle_normal(
         Action::OpenSession | Action::StartSession => {
             let open_popup = action == Action::OpenSession;
 
-            let Some(idx) = app.context_project(ctx).selected_issue_index(&q) else {
+            let Some(idx) = app.context_project(ctx).selected_issue_index() else {
                 return PostAction::None;
             };
             let issue = app.context_project(ctx).issues[idx].clone();
@@ -1290,7 +1288,7 @@ fn handle_normal(
             // it's also being dragged into the InProgress column.
             app.context_project_mut(ctx).queue_linear_start(idx);
             app.context_project_mut(ctx)
-                .reopen_started_from_done(&[issue_id], &q);
+                .reopen_started_from_done(&[issue_id]);
 
             app.set_message(if open_popup {
                 "Launching session..."
@@ -1305,7 +1303,7 @@ fn handle_normal(
             if !app.tools.tuicr {
                 return PostAction::None;
             }
-            let Some(issue) = app.context_project(ctx).selected_issue(&q) else {
+            let Some(issue) = app.context_project(ctx).selected_issue() else {
                 return PostAction::None;
             };
             let pr = if action == Action::OpenReviewPR {
@@ -1455,17 +1453,15 @@ fn handle_normal(
         }
 
         Action::PullBase => {
-            let config = &app.context_project(ctx).config;
-            let branch = config.base_branch.clone();
-            let main_dir = config.main_dir();
+            let main_dir = app.context_project(ctx).config.project_root.join("main");
 
             app.begin_busy();
-            app.set_message(format!("Pulling '{branch}'..."));
+            app.set_message("Pulling the main checkout...");
             let tx = ch.action_tx.clone();
             let git_wake_tx = ch.git_wake_tx.clone();
 
             thread::spawn(move || {
-                let outcome = crate::external::git::pull_base(&main_dir, &branch);
+                let outcome = crate::external::git::pull_base(&main_dir);
                 // Refresh the behind-count (and worktree statuses) right away
                 // rather than waiting out the poll interval.
                 let _ = git_wake_tx.send(());
@@ -1490,7 +1486,7 @@ fn handle_normal(
         // floods the browser. `O` is the deliberate "open them all".
         Action::OpenPR => {
             let project = app.context_project(ctx);
-            let Some(issue) = project.selected_issue(&q) else {
+            let Some(issue) = project.selected_issue() else {
                 return PostAction::None;
             };
             let stack_usable = issue.github_stack.is_some()
@@ -1513,7 +1509,7 @@ fn handle_normal(
 
         Action::OpenAllPRs => {
             let project = app.context_project(ctx);
-            let issues = project.target_issues(&q);
+            let issues = project.target_issues();
             let mut numbers: Vec<u32> = Vec::new();
             let mut failures = Vec::new();
             for issue in &issues {
@@ -1545,7 +1541,7 @@ fn handle_normal(
         Action::OpenLinear => {
             let project = app.context_project(ctx);
             let main_worktree = project.config.main_dir();
-            let issues = project.target_issues(&q);
+            let issues = project.target_issues();
             let mut links: Vec<(String, String)> = Vec::new();
             let mut skipped = 0;
             let mut unresolved: Option<&str> = None;
@@ -1630,7 +1626,7 @@ fn handle_normal(
         }
 
         Action::AssignWorktree => {
-            let Some(idx) = app.context_project(ctx).selected_issue_index(&q) else {
+            let Some(idx) = app.context_project(ctx).selected_issue_index() else {
                 return PostAction::None;
             };
             let old = app.context_project_mut(ctx).issues[idx].worktree.clone();
@@ -1651,7 +1647,7 @@ fn handle_normal(
         }
 
         Action::DetachWorktree => {
-            let Some(issue) = app.context_project(ctx).selected_issue(&q) else {
+            let Some(issue) = app.context_project(ctx).selected_issue() else {
                 return PostAction::None;
             };
             let issue_id = issue.id.clone();
@@ -1697,7 +1693,7 @@ fn handle_normal(
             if !app.context_project(ctx).config.debug {
                 return PostAction::None;
             }
-            let Some(issue) = app.context_project(ctx).selected_issue(&q).cloned() else {
+            let Some(issue) = app.context_project(ctx).selected_issue().cloned() else {
                 app.set_warning("No issue selected");
                 return PostAction::None;
             };
@@ -2224,7 +2220,7 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext, action_tx: &mpsc::Sender<Ac
     // Created while filtered to a mission, the card joins it; otherwise the
     // filter would hide the card that was just made.
     if !issue.kind.is_coordinator() {
-        issue.mission_id = p.mission_filter.clone();
+        issue.mission_id = p.filter.mission.clone();
     }
     p.add_issue(issue);
 
@@ -2406,6 +2402,7 @@ fn toggle_selected_link(app: &mut App, ctx: &ActionContext) {
     };
     let link = !anchor.is_linked_to(&candidate_id);
     if crate::ops::set_linked(&mut project.issues, &anchor_id, &candidate_id, link).is_ok() {
+        project.drop_marks_hidden_by_roll_up();
         project.mark_dirty();
     }
 }
@@ -3783,7 +3780,6 @@ pub fn auto_release_done_worktree(
 /// move the issue to Done (stamping `done_at`). Mirrors `delete_issue_from_app`
 /// so state mutation happens on the main thread after the async teardown.
 pub fn archive_issue_in_app(app: &mut App, project_id: &ProjectId, issue_id: &str) -> bool {
-    let query = app.search_query.clone();
     let Some(project) = app.find_project_mut(project_id) else {
         return false;
     };
@@ -3811,7 +3807,7 @@ pub fn archive_issue_in_app(app: &mut App, project_id: &ProjectId, issue_id: &st
     if let Some(worktree) = removed_worktree {
         project.forget_worktree(&worktree);
     }
-    project.clamp_all_rows(&query);
+    project.clamp_all_rows();
     project.mark_dirty();
     true
 }
@@ -3906,7 +3902,6 @@ pub fn delete_issue_from_app(
     project_id: &ProjectId,
     issue_id: &str,
 ) -> Option<DeletedIssue> {
-    let query = app.search_query.clone();
     let project = app.find_project_mut(project_id)?;
     let index = project
         .issues
@@ -3919,10 +3914,9 @@ pub fn delete_issue_from_app(
         index,
         crate::clock::unix_now(),
     );
-    let removed = &entry.issue;
     project.clear_stale_filters();
-    project.marked_issues.remove(&removed.id.to_lowercase());
-    project.clamp_all_rows(&query);
+    project.marked_issues.remove(&entry.issue.id.to_lowercase());
+    project.clamp_all_rows();
     project.mark_dirty();
     Some(entry)
 }
@@ -4744,7 +4738,6 @@ mod tests {
             pr: None,
             project: app.project(),
             ports: None,
-            search_query: "",
         };
         let height = card_height(&context, size);
         let mut terminal =
@@ -4913,7 +4906,6 @@ mod tests {
                 pr: None,
                 project: app.project(),
                 ports: None,
-                search_query: "",
             };
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 7)).unwrap();
@@ -4996,7 +4988,6 @@ mod tests {
                     pr: None,
                     project,
                     ports: None,
-                    search_query: "",
                 };
                 let mut terminal =
                     ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 7)).unwrap();
@@ -7370,7 +7361,7 @@ mod tests {
         act(&mut app, Action::SearchStart);
         act(&mut app, Action::SearchChar('a'));
         act(&mut app, Action::SearchChar('b'));
-        assert_eq!(app.search_query, "ab");
+        assert_eq!(app.search_query(), "ab");
     }
 
     #[test]
@@ -7380,7 +7371,7 @@ mod tests {
         act(&mut app, Action::SearchChar('a'));
         act(&mut app, Action::SearchChar('b'));
         act(&mut app, Action::SearchBackspace);
-        assert_eq!(app.search_query, "a");
+        assert_eq!(app.search_query(), "a");
     }
 
     #[test]
@@ -7390,7 +7381,7 @@ mod tests {
         act(&mut app, Action::SearchChar('x'));
         act(&mut app, Action::SearchConfirm);
         assert_eq!(app.input_mode(), InputMode::Normal);
-        assert_eq!(app.search_query, "x"); // query preserved
+        assert_eq!(app.search_query(), "x"); // query preserved
     }
 
     #[test]
@@ -7400,7 +7391,7 @@ mod tests {
         act(&mut app, Action::SearchChar('x'));
         act(&mut app, Action::SearchCancel);
         assert_eq!(app.input_mode(), InputMode::Normal);
-        assert_eq!(app.search_query, ""); // query cleared
+        assert_eq!(app.search_query(), ""); // query cleared
     }
 
     // ================================================================

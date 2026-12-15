@@ -15,7 +15,6 @@ pub(super) fn toggle_selected_mission(app: &mut App, ctx: &ActionContext, issue_
     };
     app.close_overlay();
 
-    let query = app.search_query.clone();
     let project = app.context_project_mut(ctx);
     let message = if all_members {
         let left = crate::ops::leave_mission_in(&mut project.issues, &mission_id, issue_ids);
@@ -30,7 +29,7 @@ pub(super) fn toggle_selected_mission(app: &mut App, ctx: &ActionContext, issue_
     };
     project.clear_marks();
     project.mark_dirty();
-    project.clamp_all_rows(&query);
+    project.clamp_all_rows();
     app.set_message(message);
 }
 

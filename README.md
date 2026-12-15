@@ -301,6 +301,7 @@ bork update --check   # force a fresh check without pulling
 | `O` | Open all PRs attached to the issue in browser, or a stack's open PRs (with marks: all marked issues' PRs) |
 | `t` | Open project-root terminal in tmux |
 | `/` | Search / filter board |
+| `Shift+Z` | Collapse or expand the Done column (a search expands it while active) |
 | `?` | Show keybinding help overlay |
 | `I` | Import issue from Linear |
 | `i` | Open linked Linear issue in browser (or all marked issues' Linear issues) |
@@ -328,6 +329,7 @@ bork update --check   # force a fresh check without pulling
 | `W` | Reassign worktree |
 | `Space` | Mark / unmark issue |
 | `m` | Mark linked group |
+| `z` | Roll up an orchestrator: hide the issues linked to it until you press `z` on it again |
 
 With issues marked, `H`, `L`, `D`, `T`, `Shift+Enter`, `O`, `i`, `x`, `d` and `A` act on all marked issues instead of the one under the cursor. `x`, `d` and `A` ask once for the whole batch. `Esc` clears the marks.
 
@@ -482,7 +484,6 @@ trunk_merge_queue = false                            # repo merges via Trunk: an
 done_session_ttl = 300                               # seconds a Done tmux session lingers
 done_card_ttl    = 0                                 # seconds before a Done card is cleared (teardown, worktree removed, card deleted); 0 keeps them
 done_worktree_ttl = 0                                # seconds before a Done card's clean worktree is removed once its PR is merged (card stays; its next launch recreates the worktree); 0 keeps them
-show_done_column = true                              # show the Done column (`v` toggles it for the session)
 missions_column  = false                             # open missions get their own lane on the left
 prune_threshold  = 10                                # offer to prune once this many worktrees are on disk
 auto_prune_check_interval = 86400                    # minimum seconds between prune prompts
@@ -547,7 +548,7 @@ Both keys accept a single shell command line and can live in either config layer
 
 bork puts agents to work on its own in two ways: an agent or a hook runs `bork issue start` (mission control spawning cards, for one), and bork types a one-line nudge into an idle agent that has unread messages or mission notes. Too many at once can choke the machine, so both can be paused and limited. Starts you make yourself, from the TUI or by typing `bork issue start` in your own terminal, are never held.
 
-- `Z` in the TUI, or `bork auto pause` / `bork auto resume`, pauses both on every project until resumed, across restarts. The header shows `⏸ agents paused`. `bork auto status` shows the state.
+- `S` in the TUI, or `bork auto pause` / `bork auto resume`, pauses both on every project until resumed, across restarts. The header shows `⏸ agents paused`. `bork auto status` shows the state.
 - `max_busy_agents` in the global config caps how many agents may be busy, counting launches still starting, before bork holds back more:
 
 ```toml

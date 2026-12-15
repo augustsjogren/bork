@@ -57,8 +57,6 @@ pub struct AppConfig {
     /// Seconds a card stays in Done before bork removes its worktree, keeping
     /// the card; its next launch recreates the worktree. 0 keeps worktrees.
     pub done_worktree_ttl: u64,
-    /// Show the Done column; `v` toggles it for the session.
-    pub show_done_column: bool,
     /// Lift open missions out of their status columns into a lane of their
     /// own on the board's left.
     pub missions_column: bool,
@@ -215,7 +213,6 @@ impl AppConfig {
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             done_card_ttl: 0,
             done_worktree_ttl: 0,
-            show_done_column: true,
             missions_column: false,
             debug: false,
             auto_import_reviews: true,
@@ -632,7 +629,6 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ConfigKey::new("done_session_ttl", Field::U64(slot!(done_session_ttl))),
     ConfigKey::new("done_card_ttl", Field::U64(slot!(done_card_ttl))),
     ConfigKey::new("done_worktree_ttl", Field::U64(slot!(done_worktree_ttl))),
-    ConfigKey::new("show_done_column", Field::Bool(slot!(show_done_column))),
     ConfigKey::new("missions_column", Field::Bool(slot!(missions_column))),
     ConfigKey::new(
         "popup_max_width_cols",
@@ -1208,7 +1204,6 @@ mod tests {
             ("done_session_ttl", "600", "600"),
             ("done_card_ttl", "86400", "86400"),
             ("done_worktree_ttl", "3600", "3600"),
-            ("show_done_column", "false", "false"),
             ("missions_column", "true", "true"),
             ("popup_max_width_cols", "160", "160"),
             ("prune_threshold", "15", "15"),

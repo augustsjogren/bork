@@ -144,9 +144,10 @@ fn map_normal_key(key: KeyEvent) -> Action {
         KeyCode::Char('F') => Action::ToggleMissionFilter,
         KeyCode::Char('b') => Action::FixPrBlockers,
         KeyCode::Char('N') => Action::OpenMissionNotes,
+        KeyCode::Char('z') => Action::ToggleRollUp,
         KeyCode::Char('!') => Action::ToggleAttentionFilter,
-        KeyCode::Char('v') => Action::ToggleDoneColumn,
-        KeyCode::Char('Z') => Action::ToggleAgentPause,
+        KeyCode::Char('Z') => Action::ToggleCollapseDone,
+        KeyCode::Char('S') => Action::ToggleAgentPause,
         KeyCode::Char('c') => Action::OpenLinkPicker,
 
         _ => Action::Noop,
@@ -494,6 +495,7 @@ mod tests {
     fn normal_external() {
         assert_eq!(map_normal_key(key(KeyCode::Char('P'))), Action::SyncPRs);
         assert_eq!(map_normal_key(key(KeyCode::Char('B'))), Action::BackupNow);
+        assert_eq!(map_normal_key(key(KeyCode::Char('p'))), Action::PullBase);
         assert_eq!(map_normal_key(key(KeyCode::Char('o'))), Action::OpenPR);
         assert_eq!(map_normal_key(key(KeyCode::Char('O'))), Action::OpenAllPRs);
         assert_eq!(map_normal_key(key(KeyCode::Char('i'))), Action::OpenLinear);
@@ -518,6 +520,10 @@ mod tests {
 
     #[test]
     fn normal_links() {
+        assert_eq!(
+            map_normal_key(key(KeyCode::Char('z'))),
+            Action::ToggleRollUp
+        );
         assert_eq!(
             map_normal_key(key(KeyCode::Char('f'))),
             Action::ToggleLinkFilter
@@ -545,6 +551,14 @@ mod tests {
         assert_eq!(
             map_normal_key(key(KeyCode::Char('!'))),
             Action::ToggleAttentionFilter
+        );
+    }
+
+    #[test]
+    fn normal_collapse_done() {
+        assert_eq!(
+            map_normal_key(key(KeyCode::Char('Z'))),
+            Action::ToggleCollapseDone
         );
     }
 
@@ -583,7 +597,7 @@ mod tests {
 
     #[test]
     fn normal_noop() {
-        assert_eq!(map_normal_key(key(KeyCode::Char('z'))), Action::Noop);
+        assert_eq!(map_normal_key(key(KeyCode::Char('y'))), Action::Noop);
         assert_eq!(map_normal_key(key(KeyCode::F(1))), Action::Noop);
         assert_eq!(map_normal_key(ctrl('x')), Action::Noop);
     }

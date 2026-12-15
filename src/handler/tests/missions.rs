@@ -311,13 +311,13 @@ fn sidebar_select_on_a_mission_toggles_its_filter() {
 
     assert!(matches!(post, PostAction::None));
     assert_eq!(
-        app.active_project().mission_filter.as_deref(),
+        app.active_project().filter.mission.as_deref(),
         Some("alpha-2")
     );
     assert_eq!(app.input_mode(), InputMode::Normal);
 
     handle_sidebar(&mut app, Action::SidebarSelect);
-    assert_eq!(app.active_project().mission_filter, None);
+    assert_eq!(app.active_project().filter.mission, None);
 }
 
 #[test]
@@ -397,8 +397,8 @@ fn deleting_the_filtered_mission_clears_the_filter() {
 
     assert!(delete_issue_from_app(&mut app, &project_id, "alpha-2").is_some());
 
-    assert_eq!(app.active_project().mission_filter, None);
-    let visible = app.active_project().issues_in_column(Column::Todo, "");
+    assert_eq!(app.active_project().filter.mission, None);
+    let visible = app.active_project().issues_in_column(Column::Todo);
     assert_eq!(visible.len(), 1);
 }
 

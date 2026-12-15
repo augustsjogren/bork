@@ -28,7 +28,6 @@ pub struct CardContext<'a> {
     pub pr: Option<&'a PrStatus>,
     pub project: &'a Project,
     pub ports: Option<&'a Vec<u16>>,
-    pub search_query: &'a str,
 }
 
 /// A card is as tall as what it has to say: its title, plus a status row,
@@ -99,7 +98,11 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
         title_style
     };
     let mut title: Vec<Span<'static>> = session_mark.into_iter().collect();
-    title.extend(highlight_spans(&id_text, ctx.search_query, heading_style));
+    title.extend(highlight_spans(
+        &id_text,
+        ctx.project.filter.query(),
+        heading_style,
+    ));
     if !type_label.is_empty() {
         title.push(Span::styled(type_label, type_style));
     }
@@ -238,7 +241,11 @@ fn card_title_line(ctx: &CardContext, max_width: usize, title_style: Style) -> L
     let title = display_title(&ctx.issue.title);
     if ctx.issue.kind != IssueKind::Mission {
         let title_text = styles::truncate(&title, max_width);
-        return Line::from(highlight_spans(&title_text, ctx.search_query, title_style));
+        return Line::from(highlight_spans(
+            &title_text,
+            ctx.project.filter.query(),
+            title_style,
+        ));
     }
 
     let mark_style = card_mission_color(ctx)
@@ -248,7 +255,11 @@ fn card_title_line(ctx: &CardContext, max_width: usize, title_style: Style) -> L
     let mark_width = Span::raw(MISSION_MARK).width();
     let title_text = styles::truncate(&title, max_width.saturating_sub(mark_width));
     let mut spans = vec![Span::styled(MISSION_MARK, mark_style)];
-    spans.extend(highlight_spans(&title_text, ctx.search_query, title_style));
+    spans.extend(highlight_spans(
+        &title_text,
+        ctx.project.filter.query(),
+        title_style,
+    ));
     Line::from(spans)
 }
 
@@ -288,6 +299,29 @@ fn link_badge(issue: &Issue) -> Option<Span<'static>> {
         format!("\u{221e}{}", issue.linked_issues.len()),
         Style::default().fg(Color::Cyan),
     ))
+}
+
+fn roll_up_spans(hidden: usize, need_you: usize, room: usize) -> Vec<Span<'static>> {
+    let styled = |count: String, attention: String| {
+        let mut spans = vec![Span::styled(count, Style::default().fg(Color::Cyan))];
+        if need_you > 0 {
+            spans.push(Span::styled(
+                attention,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans
+    };
+    let in_words = styled(
+        format!("\u{25b8} {hidden} hidden"),
+        format!(", {need_you} need you"),
+    );
+    if in_words.iter().map(Span::width).sum::<usize>() <= room {
+        return in_words;
+    }
+    styled(format!("\u{25b8}{hidden}"), format!(" !{need_you}"))
 }
 
 /// What the agent is doing and what the card asks of you, or `None` when
@@ -483,15 +517,20 @@ fn strip_commit_type(title: &str) -> Option<&str> {
 fn has_footer_chips(ctx: &CardContext) -> bool {
     let issue = ctx.issue;
     issue.linear_identifiers().len() > 1
+        || ctx.project.roll_up_summary(issue).is_some()
         || !issue.linear_projects.is_empty()
         || !issue.github_issue_links.is_empty()
 }
 
-/// The chip row: extra Linear tickets, Linear projects and GitHub issues, cut
-/// to `room`.
+/// The chip row: a roll-up's hidden count, extra Linear tickets, Linear
+/// projects and GitHub issues, cut to `room`.
 fn footer_chips(ctx: &CardContext, room: usize) -> Vec<Span<'static>> {
     let issue = ctx.issue;
     let mut left = Vec::new();
+    if let Some((hidden, need_you)) = ctx.project.roll_up_summary(issue) {
+        left.extend(roll_up_spans(hidden, need_you, room));
+        left.push(Span::raw(" "));
+    }
     let linear_style = Style::default().fg(Color::Blue);
     let tickets = issue.linear_identifiers();
     let extra_tickets = tickets.get(1..).unwrap_or_default();
@@ -947,6 +986,25 @@ mod tests {
         assert_eq!(left.len(), 3, "the second chip has no room left");
         assert!(width <= 13, "chip plus its trailing space fit: {width}");
         assert_eq!(left[1].content, "≡ 🚀🚀...");
+    }
+
+    fn roll_up_text(hidden: usize, need_you: usize, room: usize) -> String {
+        roll_up_spans(hidden, need_you, room)
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn roll_up_badge_spells_out_the_counts_when_there_is_room() {
+        assert_eq!(roll_up_text(5, 2, 40), "▸ 5 hidden, 2 need you");
+        assert_eq!(roll_up_text(5, 0, 40), "▸ 5 hidden");
+    }
+
+    #[test]
+    fn roll_up_badge_shortens_on_a_narrow_card() {
+        assert_eq!(roll_up_text(5, 2, 21), "▸5 !2");
+        assert_eq!(roll_up_text(5, 0, 9), "▸5");
     }
 
     #[test]

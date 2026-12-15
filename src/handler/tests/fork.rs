@@ -563,7 +563,6 @@ fn selected_card_is_drawn_in_the_accent_with_a_reversed_heading() {
             pr: None,
             project: app.project(),
             ports: None,
-            search_query: "",
         };
         let size = crate::app::CardSize::Full;
         let height = card_height(&context, size);
@@ -713,7 +712,6 @@ fn card_rows_with_agent(
         pr: None,
         project: app.project(),
         ports: None,
-        search_query: "",
     };
     let size = crate::app::CardSize::Full;
     let height = card_height(&context, size);
@@ -828,7 +826,6 @@ fn a_running_session_is_marked_before_the_id() {
             pr: None,
             project: app.project(),
             ports: None,
-            search_query: "",
         };
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 3)).unwrap();
@@ -945,7 +942,6 @@ fn the_needs_you_bar_is_red_when_broken_and_green_when_ready() {
             pr: None,
             project: app.project(),
             ports: None,
-            search_query: "",
         };
         let size = crate::app::CardSize::Full;
         let height = card_height(&context, size);

@@ -67,7 +67,7 @@ fn looked_up_tickets_fill_identifier_only_links_and_keep_imports_untouched() {
 fn moving_a_card_with_no_linear_link_queues_nothing() {
     let mut app = test_app(vec![test_issue("bork-1", Column::Todo)]);
 
-    app.project_mut().move_issue_right("");
+    app.project_mut().move_issue_right();
 
     assert!(app.project_mut().take_pending_linear_starts().is_empty());
 }
@@ -83,7 +83,7 @@ fn moving_a_linked_card_to_in_progress_queues_a_linear_start() {
     });
     let mut app = test_app(vec![issue]);
 
-    app.project_mut().move_issue_right("");
+    app.project_mut().move_issue_right();
 
     assert_eq!(
         app.project_mut().take_pending_linear_starts(),
@@ -105,7 +105,7 @@ fn moving_a_manually_attached_linear_card_also_queues_a_start() {
     });
     let mut app = test_app(vec![issue]);
 
-    app.project_mut().move_issue_right("");
+    app.project_mut().move_issue_right();
 
     assert_eq!(
         app.project_mut().take_pending_linear_starts(),
@@ -124,9 +124,9 @@ fn moving_past_in_progress_does_not_re_queue() {
     });
     let mut app = test_app(vec![issue]);
 
-    app.project_mut().move_issue_right(""); // Todo -> InProgress
+    app.project_mut().move_issue_right(); // Todo -> InProgress
     app.project_mut().take_pending_linear_starts();
-    app.project_mut().move_issue_right(""); // InProgress -> CodeReview
+    app.project_mut().move_issue_right(); // InProgress -> CodeReview
 
     assert!(app.project_mut().take_pending_linear_starts().is_empty());
 }
@@ -144,7 +144,7 @@ fn starting_an_already_assigned_linked_card_does_not_requeue_assign() {
     app.project_mut().live.linear_issues =
         vec![test_linear_issue("linear-uuid", "ENG-42", "Already mine")];
 
-    app.project_mut().move_issue_right("");
+    app.project_mut().move_issue_right();
 
     assert!(app.project_mut().take_pending_linear_assigns().is_empty());
 }
@@ -161,7 +161,7 @@ fn starting_an_unassigned_linked_card_also_queues_a_self_assign() {
     let mut app = test_app(vec![issue]);
     // Not in live.linear_issues: not yours yet.
 
-    app.project_mut().move_issue_right("");
+    app.project_mut().move_issue_right();
 
     assert_eq!(
         app.project_mut().take_pending_linear_assigns(),

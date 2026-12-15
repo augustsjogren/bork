@@ -89,6 +89,7 @@ const SECTIONS: &[Section] = &[
             ("c", "Link issues"),
             ("f", "Filter to linked"),
             ("F", "Filter to card's mission"),
+            ("z", "Roll up an orchestrator's linked"),
         ],
     },
     Section {
@@ -96,11 +97,11 @@ const SECTIONS: &[Section] = &[
         bindings: &[
             ("/", "Search"),
             ("!", "Only cards that need you"),
-            ("v", "Show or hide the Done column"),
-            ("Z", "Pause agents starting or waking on their own"),
+            ("Shift+Z", "Collapse or expand Done"),
+            ("S", "Pause agents starting or waking on their own"),
             ("P", "Sync PRs"),
             ("Shift+B", "Back up now"),
-            ("p", "Pull base branch in main checkout"),
+            ("p", "Pull the main checkout's branch"),
             ("W", "Prune worktrees"),
             ("o", "Open PR (picker if several)"),
             ("O", "Open all PRs"),

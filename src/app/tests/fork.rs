@@ -459,7 +459,7 @@ fn review_imports_sort_below_own_work_in_a_column() {
 
     let ids: Vec<&str> = app
         .project()
-        .issues_in_column(Column::CodeReview, "")
+        .issues_in_column(Column::CodeReview)
         .into_iter()
         .map(|(_, issue)| issue.id.as_str())
         .collect();

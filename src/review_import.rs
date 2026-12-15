@@ -270,7 +270,7 @@ impl Project {
             changed = true;
         }
         if changed {
-            self.clamp_all_rows("");
+            self.clamp_all_rows();
         }
         changed
     }

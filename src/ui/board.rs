@@ -17,6 +17,8 @@ const CARD_GAP_TOP: u16 = 1;
 const COLUMN_GAP: u16 = 3;
 /// Blank rows between stacked cards.
 const CARD_GAP_Y: u16 = 1;
+/// Fits the " Done " title on its rule.
+const COLLAPSED_COLUMN_WIDTH: u16 = 8;
 
 pub fn render_board(
     frame: &mut Frame,
@@ -27,7 +29,6 @@ pub fn render_board(
     is_focused_lane: bool,
 ) {
     let swimlane_count = app.visible_swimlane_count();
-    let search_query = &app.search_query;
 
     if swimlane_count > 1 {
         if area.height < MIN_SWIMLANE_HEIGHT {
@@ -60,23 +61,9 @@ pub fn render_board(
         ]);
         frame.render_widget(Paragraph::new(header_line), header_area);
 
-        render_columns(
-            frame,
-            project,
-            board_area,
-            card_size,
-            is_focused_lane,
-            search_query,
-        );
+        render_columns(frame, project, board_area, card_size, is_focused_lane);
     } else {
-        render_columns(
-            frame,
-            project,
-            area,
-            card_size,
-            is_focused_lane,
-            search_query,
-        );
+        render_columns(frame, project, area, card_size, is_focused_lane);
     }
 }
 
@@ -86,13 +73,15 @@ fn render_columns(
     area: Rect,
     card_size: CardSize,
     is_focused_lane: bool,
-    search_query: &str,
 ) {
     let lanes = project.lane_order();
-    let missions_width = missions_lane_width(project, search_query, area.width);
+    let missions_width = missions_lane_width(project, area.width);
+    let done_collapsed = project.filter.done_collapsed();
     let widths = lanes.iter().map(|&lane| {
         if lane == MISSIONS_LANE {
             Constraint::Length(missions_width)
+        } else if done_collapsed && lane == Column::Done.index() {
+            Constraint::Length(COLLAPSED_COLUMN_WIDTH)
         } else {
             Constraint::Fill(1)
         }
@@ -100,16 +89,30 @@ fn render_columns(
     let areas = Layout::horizontal(widths).spacing(COLUMN_GAP).split(area);
 
     for (&lane, &lane_area) in lanes.iter().zip(areas.iter()) {
-        render_column(
-            frame,
-            project,
-            lane,
-            lane_area,
-            is_focused_lane,
-            card_size,
-            search_query,
-        );
+        if done_collapsed && lane == Column::Done.index() {
+            render_collapsed_column(frame, project, Column::Done, lane_area);
+            continue;
+        }
+        render_column(frame, project, lane, lane_area, is_focused_lane, card_size);
     }
+}
+
+/// A collapsed column keeps its title on the rule and its card count under
+/// it, so the board still says how much is in there.
+fn render_collapsed_column(frame: &mut Frame, project: &Project, column: Column, area: Rect) {
+    let count = project.issues_in_column(column).len();
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(styles::card_border_style(false, false, false))
+        .padding(Padding::top(CARD_GAP_TOP))
+        .title(Span::styled(
+            format!(" {column} "),
+            styles::column_header_style(false),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let count_line = Line::from(Span::styled(count.to_string(), styles::dim_style())).centered();
+    frame.render_widget(Paragraph::new(count_line), inner);
 }
 
 /// Narrowest and widest the Missions lane gets.
@@ -122,9 +125,9 @@ const MISSIONS_LANE_CHROME: usize = 2 + 2 + 4;
 /// Mission cards hold a title and their Linear projects, so their lane is as
 /// wide as the longest of those needs, within bounds and never more than a
 /// fifth of the board, and the status columns get the rest.
-fn missions_lane_width(project: &Project, search_query: &str, board_width: u16) -> u16 {
+fn missions_lane_width(project: &Project, board_width: u16) -> u16 {
     let longest = project
-        .lane_issues(MISSIONS_LANE, search_query)
+        .lane_issues(MISSIONS_LANE)
         .iter()
         .map(|(_, issue)| {
             let title = format!("[M] {}", card::display_title(&issue.title));
@@ -159,22 +162,16 @@ fn render_column(
     area: Rect,
     is_focused_lane: bool,
     card_size: CardSize,
-    search_query: &str,
 ) {
     let is_selected_col = is_focused_lane && lane == project.cursor.lane;
-    let issues = project.lane_issues(lane, search_query);
+    let issues = project.lane_issues(lane);
     let count = issues.len();
     let selected_row = project.cursor.rows[lane];
     let contexts: Vec<card::CardContext> = issues
         .iter()
         .enumerate()
         .map(|(row, (_, issue))| {
-            card_context(
-                project,
-                issue,
-                is_selected_col && row == selected_row,
-                search_query,
-            )
+            card_context(project, issue, is_selected_col && row == selected_row)
         })
         .collect();
     // Mission cards stack without a gap: their coloured frames already keep
@@ -314,7 +311,6 @@ fn card_context<'a>(
     project: &'a Project,
     issue: &'a crate::types::Issue,
     selected: bool,
-    search_query: &'a str,
 ) -> card::CardContext<'a> {
     card::CardContext {
         issue,
@@ -327,7 +323,6 @@ fn card_context<'a>(
         pr: project.pr_for(issue),
         project,
         ports: project.listening_ports_for(issue),
-        search_query,
     }
 }
 
@@ -386,6 +381,7 @@ fn compute_viewport(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{test_app, test_issue_titled};
 
     fn missions_board(titles: &[&str]) -> Project {
         use crate::config::{AppConfig, AppState};
@@ -423,19 +419,15 @@ mod tests {
         let medium = missions_board(&["Triage", "Search index migration"]);
         let long = missions_board(&["A mission title that goes on for far too long to fit"]);
 
-        assert_eq!(missions_lane_width(&short, "", 240), MISSIONS_LANE_MIN);
+        assert_eq!(missions_lane_width(&short, 240), MISSIONS_LANE_MIN);
         assert_eq!(
-            missions_lane_width(&medium, "", 240),
+            missions_lane_width(&medium, 240),
             ("[M] Search index migration".len() + MISSIONS_LANE_CHROME) as u16
         );
-        assert_eq!(missions_lane_width(&long, "", 260), MISSIONS_LANE_MAX);
+        assert_eq!(missions_lane_width(&long, 260), MISSIONS_LANE_MAX);
+        assert_eq!(missions_lane_width(&long, 200), 40, "a fifth of the board");
         assert_eq!(
-            missions_lane_width(&long, "", 200),
-            40,
-            "a fifth of the board"
-        );
-        assert_eq!(
-            missions_lane_width(&long, "", 100),
+            missions_lane_width(&long, 100),
             MISSIONS_LANE_MIN,
             "never below the minimum"
         );
@@ -556,5 +548,49 @@ mod tests {
             card_y + card_h <= inner_height,
             "selected card at row {card_y} (height {card_h}) overflows inner_height {inner_height}"
         );
+    }
+
+    fn board_text(app: &App) -> String {
+        crate::ui::test_screen(120, 12, |frame| {
+            render_board(
+                frame,
+                app.project(),
+                app,
+                frame.area(),
+                CardSize::Medium,
+                true,
+            )
+        })
+        .join("\n")
+    }
+
+    fn app_with_done_issue() -> App {
+        test_app(vec![test_issue_titled(
+            "bork-1",
+            "Shipped thing",
+            Column::Done,
+        )])
+    }
+
+    #[test]
+    fn collapsed_done_hides_its_cards() {
+        let mut app = app_with_done_issue();
+        assert!(board_text(&app).contains("Shipped thing"));
+
+        app.toggle_collapse_done();
+
+        let text = board_text(&app);
+        assert!(!text.contains("Shipped thing"));
+        assert!(text.contains(" Done "));
+    }
+
+    #[test]
+    fn search_shows_cards_in_collapsed_done() {
+        let mut app = app_with_done_issue();
+        app.toggle_collapse_done();
+
+        app.set_search_query("shipped");
+
+        assert!(board_text(&app).contains("Shipped thing"));
     }
 }

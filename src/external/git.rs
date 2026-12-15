@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -94,9 +95,10 @@ pub struct GitPollResult {
     /// Every worktree this poll saw. Wider than `branches`, which omits a
     /// worktree sitting on a detached HEAD (mid-rebase, for instance).
     pub existing: HashSet<String>,
-    /// How far the main checkout is behind `origin/<base_branch>`. `None`
-    /// when the remote branch cannot be resolved (no remote, unfetched, or a
-    /// differently named default branch).
+    /// How far the main checkout is behind the origin counterpart of the
+    /// branch it is on. `None` when that remote branch cannot be resolved
+    /// (no remote, unfetched, or a detached HEAD with no matching remote
+    /// branch).
     pub base: Option<BaseSync>,
 }
 
@@ -124,6 +126,14 @@ struct WorktreeState {
 pub struct GitPoller {
     config: AppConfig,
     pool: GitStatusPool,
+    /// Configured base branch, used as the fallback for the base-sync
+    /// indicator when the main checkout is on a detached HEAD. `None` turns
+    /// base tracking off (one-shot callers like `bork prune` shouldn't fetch).
+    base_branch: Option<String>,
+    base_fetch_interval: Duration,
+    /// Set while a background `git fetch` runs, so a slow network never
+    /// stacks up fetches or blocks the poll cycle.
+    base_fetch_in_flight: Arc<AtomicBool>,
     /// Monotonic cycle counter driving cold-worktree scheduling.
     cycle: u32,
     /// Per-worktree schedule + cached status, keyed by directory name.
@@ -139,10 +149,34 @@ pub struct GitPoller {
 }
 
 impl GitPoller {
+    /// A poller without base-branch tracking: it never fetches and reports
+    /// no `base`. Only tests poll without one now.
+    #[cfg(test)]
     pub fn new(config: AppConfig, pool: GitStatusPool) -> Self {
+        Self::build(config, pool, None, Duration::ZERO)
+    }
+
+    pub fn with_base_branch(
+        config: AppConfig,
+        pool: GitStatusPool,
+        base_branch: String,
+        base_fetch_interval: Duration,
+    ) -> Self {
+        Self::build(config, pool, Some(base_branch), base_fetch_interval)
+    }
+
+    fn build(
+        config: AppConfig,
+        pool: GitStatusPool,
+        base_branch: Option<String>,
+        base_fetch_interval: Duration,
+    ) -> Self {
         GitPoller {
             config,
             pool,
+            base_branch,
+            base_fetch_interval,
+            base_fetch_in_flight: Arc::new(AtomicBool::new(false)),
             cycle: 0,
             worktrees: HashMap::new(),
             branch_fallback: HashMap::new(),
@@ -162,7 +196,7 @@ impl GitPoller {
 
         // One `git worktree list --porcelain` resolves every worktree's branch,
         // instead of a `git rev-parse` subprocess per directory per poll.
-        let mut batched_branches = list_worktree_branches(&self.config.main_dir());
+        let mut batched_branches = list_worktree_branches(&self.config.project_root);
 
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -212,19 +246,34 @@ impl GitPoller {
         }
     }
 
-    /// Refresh the base-branch position: fetch `origin/<base_branch>` when the
-    /// fetch interval has elapsed, then recompute the behind-count locally.
+    /// Refresh the base-branch position: start a background fetch of the main
+    /// checkout's branch when the fetch interval has elapsed, then recompute
+    /// the behind-count from local refs. The fetch's result shows up on a
+    /// later cycle, so the network never holds up worktree statuses.
     fn poll_base(&mut self) -> Option<BaseSync> {
-        let branch = self.config.base_branch.clone();
+        let base_branch = self.base_branch.as_ref()?;
         let main_dir = self.config.main_dir();
 
-        let interval = Duration::from_secs(self.config.base_fetch_interval_secs);
+        // Follow the checkout's actual branch (e.g. 'master' while the
+        // configured base_branch is 'main'). A detached HEAD has nothing to
+        // pull; fall back to the configured base branch there.
+        let branch = match git_stdout(&main_dir, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+            Ok(head) if head.trim() != "HEAD" => head.trim().to_string(),
+            _ => base_branch.clone(),
+        };
+
         let fetch_due = self
             .last_base_fetch
-            .is_none_or(|last| last.elapsed() >= interval);
-        if fetch_due {
-            let _ = git_stdout(&main_dir, &["fetch", "--quiet", "origin", &branch]);
+            .is_none_or(|last| last.elapsed() >= self.base_fetch_interval);
+        if fetch_due && !self.base_fetch_in_flight.swap(true, Ordering::AcqRel) {
             self.last_base_fetch = Some(Instant::now());
+            let in_flight = Arc::clone(&self.base_fetch_in_flight);
+            let fetch_dir = main_dir.clone();
+            let fetch_branch = branch.clone();
+            std::thread::spawn(move || {
+                let _ = git_stdout(&fetch_dir, &["fetch", "--quiet", "origin", &fetch_branch]);
+                in_flight.store(false, Ordering::Release);
+            });
         }
 
         let behind = base_behind(&main_dir, &branch)?;
@@ -307,21 +356,19 @@ pub fn base_behind(main_dir: &Path, branch: &str) -> Option<u64> {
     stdout.trim().parse().ok()
 }
 
-/// Fast-forward the checkout at `main_dir` to `origin/<branch>`. Refuses when
-/// the checkout is on another branch or dirty — pulling under someone's feet
-/// is worse than asking them to do it themselves.
-pub fn pull_base(main_dir: &Path, branch: &str) -> Result<String, String> {
-    let head = git_stdout(main_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+/// Fast-forward the checkout at `main_dir` to the origin counterpart of the
+/// branch it is on. Refuses when the checkout is dirty — pulling under
+/// someone's feet is worse than asking them to do it themselves.
+pub fn pull_base(main_dir: &Path) -> Result<String, String> {
+    // Pull whatever branch the main checkout is actually on (e.g. a repo
+    // whose default branch is 'master' while bork's base_branch is 'main').
+    let branch = git_stdout(main_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map_err(|_| "Cannot resolve the main checkout's branch".to_string())?;
-    if head != branch {
-        return Err(format!(
-            "Main checkout is on '{head}', not '{branch}' — pull skipped"
-        ));
-    }
+    let branch = branch.trim();
 
     let status = git_stdout(main_dir, &["status", "--porcelain"])
         .map_err(|_| "Cannot read the main checkout's status".to_string())?;
-    if !status.is_empty() {
+    if !status.trim().is_empty() {
         return Err(format!(
             "Main checkout has uncommitted changes — pull '{branch}' yourself when it is clean"
         ));
@@ -344,8 +391,9 @@ pub fn pull_base(main_dir: &Path, branch: &str) -> Result<String, String> {
     }
 }
 
-fn list_worktree_branches(main_dir: &Path) -> HashMap<String, String> {
-    let Ok(stdout) = git_stdout(main_dir, &["worktree", "list", "--porcelain"]) else {
+fn list_worktree_branches(project_root: &Path) -> HashMap<String, String> {
+    let main_dir = project_root.join("main");
+    let Ok(stdout) = git_stdout(&main_dir, &["worktree", "list", "--porcelain"]) else {
         return HashMap::new();
     };
     parse_worktree_list(&stdout)
@@ -646,11 +694,13 @@ detached
     #[test]
     fn test_poll_skips_classified_worktrees() {
         let pool = GitStatusPool::new(2);
-        let config = AppConfig {
-            project_root: std::path::PathBuf::from("/nonexistent"),
-            ..AppConfig::for_tests()
-        };
-        let mut poller = GitPoller::new(config, pool);
+        let mut poller = GitPoller::new(
+            AppConfig {
+                project_root: std::path::PathBuf::from("/nonexistent"),
+                ..AppConfig::for_tests()
+            },
+            pool,
+        );
         let result = poller.poll(&|_| PollClass::Skip, false);
         assert!(result.statuses.is_empty());
         assert!(result.branches.is_empty());
@@ -782,6 +832,98 @@ detached
     }
 
     #[test]
+    fn poll_base_follows_the_checkouts_branch() {
+        let (_tmp, _origin, main) = fixture_repo();
+        let pool = GitStatusPool::new(1);
+        let mut poller = GitPoller::with_base_branch(
+            AppConfig {
+                project_root: main.parent().unwrap().to_path_buf(),
+                ..AppConfig::for_tests()
+            },
+            pool,
+            "main".to_string(),
+            Duration::from_secs(900),
+        );
+
+        // A checkout on 'master' (base_branch is 'main') is measured against
+        // 'origin/master' and reported under 'master'.
+        for args in [
+            vec!["checkout", "-q", "-b", "master"],
+            vec!["push", "-q", "origin", "master"],
+        ] {
+            let out = crate::external::git_command()
+                .arg("-C")
+                .arg(&main)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let sync = poller
+            .poll(&|_| PollClass::Skip, false)
+            .base
+            .expect("base sync");
+        assert_eq!(sync.branch, "master");
+        assert_eq!(sync.behind, 0);
+    }
+
+    #[test]
+    fn poll_does_not_wait_for_a_slow_base_fetch() {
+        let (_tmp, _origin, main) = fixture_repo();
+        // Make the fetch hang well past what a poll cycle may take.
+        let out = crate::external::git_command()
+            .arg("-C")
+            .arg(&main)
+            .args([
+                "config",
+                "remote.origin.uploadpack",
+                "sleep 10; git-upload-pack",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let mut poller = GitPoller::with_base_branch(
+            AppConfig {
+                project_root: main.parent().unwrap().to_path_buf(),
+                ..AppConfig::for_tests()
+            },
+            GitStatusPool::new(1),
+            "main".to_string(),
+            Duration::from_secs(900),
+        );
+
+        let started = Instant::now();
+        let sync = poller.poll(&|_| PollClass::Skip, false).base;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "poll took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            sync,
+            Some(BaseSync {
+                branch: "main".to_string(),
+                behind: 0
+            })
+        );
+    }
+
+    #[test]
+    fn poller_without_a_base_branch_reports_no_base() {
+        let (_tmp, _origin, main) = fixture_repo();
+        let mut poller = GitPoller::new(
+            AppConfig {
+                project_root: main.parent().unwrap().to_path_buf(),
+                ..AppConfig::for_tests()
+            },
+            GitStatusPool::new(1),
+        );
+        assert_eq!(poller.poll(&|_| PollClass::Skip, false).base, None);
+    }
+
+    #[test]
     fn base_behind_is_none_without_the_remote_branch() {
         let (_tmp, _origin, main) = fixture_repo();
         assert_eq!(base_behind(&main, "trunk"), None);
@@ -800,28 +942,45 @@ detached
         assert!(out.status.success());
         assert_eq!(base_behind(&main, "main"), Some(1));
 
-        assert_eq!(pull_base(&main, "main"), Ok("Pulled 'main'".to_string()));
+        assert_eq!(pull_base(&main), Ok("Pulled 'main'".to_string()));
         assert_eq!(base_behind(&main, "main"), Some(0));
 
         assert_eq!(
-            pull_base(&main, "main"),
+            pull_base(&main),
             Ok("'main' already up to date".to_string())
         );
     }
 
     #[test]
-    fn pull_base_refuses_another_branch() {
+    fn pull_base_pulls_whatever_branch_the_checkout_is_on() {
         let (_tmp, _origin, main) = fixture_repo();
-        let out = crate::external::git_command()
-            .arg("-C")
-            .arg(&main)
-            .args(["checkout", "-q", "-b", "feature"])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
+        // A checkout on a non-base branch (e.g. 'master') still gets pulled.
+        for args in [
+            vec!["checkout", "-q", "-b", "master"],
+            vec![
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=T",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "on master",
+            ],
+            vec!["push", "-q", "origin", "master"],
+            vec!["reset", "-q", "--hard", "HEAD~1"],
+        ] {
+            let out = crate::external::git_command()
+                .arg("-C")
+                .arg(&main)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
 
-        let err = pull_base(&main, "main").unwrap_err();
-        assert!(err.contains("on 'feature', not 'main'"), "{err}");
+        assert_eq!(pull_base(&main), Ok("Pulled 'master'".to_string()));
     }
 
     #[test]
@@ -829,7 +988,7 @@ detached
         let (_tmp, _origin, main) = fixture_repo();
         std::fs::write(main.join("dirty.txt"), "x").unwrap();
 
-        let err = pull_base(&main, "main").unwrap_err();
+        let err = pull_base(&main).unwrap_err();
         assert!(err.contains("uncommitted changes"), "{err}");
     }
 }

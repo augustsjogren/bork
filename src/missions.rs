@@ -448,7 +448,8 @@ const MISSION_NOTES_SHOWN: usize = 50;
 
 impl Project {
     pub fn is_mission_filtered(&self, mission_id: &str) -> bool {
-        self.mission_filter
+        self.filter
+            .mission
             .as_deref()
             .is_some_and(|id| id.eq_ignore_ascii_case(mission_id))
     }
@@ -481,11 +482,10 @@ impl App {
     }
 
     pub fn set_mission_filter(&mut self, mission_id: Option<String>) {
-        let query = self.search_query.clone();
         let ctx = self.action_context();
         let project = self.context_project_mut(&ctx);
-        project.mission_filter = mission_id;
-        project.clamp_all_rows(&query);
+        project.filter.mission = mission_id;
+        project.clamp_all_rows();
     }
 
     pub(crate) fn select_sidebar_mission(&mut self, mission_id: &str) {
@@ -502,8 +502,7 @@ impl App {
     /// Toggle the board filter to the selected card's mission: the mission
     /// itself when a mission card is selected, otherwise the one it belongs to.
     pub fn toggle_mission_filter(&mut self, ctx: &ActionContext) {
-        let query = self.search_query.clone();
-        let mission_id = if self.context_project(ctx).mission_filter.is_some() {
+        let mission_id = if self.context_project(ctx).filter.mission.is_some() {
             None
         } else {
             let Some(mission) = self.selected_card_mission(ctx) else {
@@ -513,8 +512,8 @@ impl App {
             Some(mission.id.clone())
         };
         let project = self.context_project_mut(ctx);
-        project.mission_filter = mission_id;
-        project.clamp_all_rows(&query);
+        project.filter.mission = mission_id;
+        project.clamp_all_rows();
     }
 
     /// Show the newest notes of the filtered mission, or else of the selected
@@ -522,7 +521,8 @@ impl App {
     pub fn open_mission_notes(&mut self, ctx: &ActionContext) {
         let project = self.context_project(ctx);
         let filtered = project
-            .mission_filter
+            .filter
+            .mission
             .as_deref()
             .and_then(|id| project.issues.iter().find(|issue| issue.id == id));
         let Some(mission) = filtered.or_else(|| self.selected_card_mission(ctx)) else {
@@ -562,8 +562,7 @@ impl App {
         };
         let card_id = card_id.to_string();
         self.close_overlay();
-        let query = self.search_query.clone();
-        if !self.context_project_mut(ctx).select_issue(&card_id, &query) {
+        if !self.context_project_mut(ctx).select_issue(&card_id) {
             self.set_warning(format!("{card_id} isn't on the board"));
         }
     }
@@ -571,7 +570,7 @@ impl App {
     /// The selected card's mission: the card itself when it is a mission.
     fn selected_card_mission(&self, ctx: &ActionContext) -> Option<&Issue> {
         let project = self.context_project(ctx);
-        let issue = project.selected_issue(&self.search_query)?;
+        let issue = project.selected_issue()?;
         if issue.kind == IssueKind::Mission {
             return Some(issue);
         }
@@ -582,9 +581,8 @@ impl App {
     /// selected card or every marked one. Missions themselves can't join a
     /// mission, so they are left out of the targets.
     pub fn open_mission_picker(&mut self, ctx: &ActionContext) {
-        let query = self.search_query.clone();
         let project = self.context_project(ctx);
-        let Some(anchor) = project.selected_issue(&query) else {
+        let Some(anchor) = project.selected_issue() else {
             return;
         };
         if project.open_missions().next().is_none() {
@@ -592,7 +590,7 @@ impl App {
             return;
         }
         let issue_ids: Vec<String> = project
-            .target_issues(&query)
+            .target_issues()
             .into_iter()
             .filter(|issue| !issue.kind.is_coordinator())
             .map(|issue| issue.id.clone())

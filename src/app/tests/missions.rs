@@ -27,7 +27,7 @@ fn moves_by_the_user_or_by_a_busy_mission_control_are_not_noted() {
     let mut app = mission_notes_app();
     app.project_mut().collect_mission_notes();
 
-    app.project_mut().move_issue_right("");
+    app.project_mut().move_issue_right();
     app.project_mut().collect_mission_notes();
     set_status(&mut app, 1, AgentStatus::Busy);
     app.project_mut().issues[0].column = Column::CodeReview;
@@ -242,7 +242,7 @@ fn missions_sort_to_the_top_of_their_column() {
 
     let ids: Vec<&str> = app
         .project()
-        .issues_in_column(Column::Todo, "")
+        .issues_in_column(Column::Todo)
         .into_iter()
         .map(|(_, issue)| issue.id.as_str())
         .collect();
@@ -259,11 +259,11 @@ fn a_card_does_not_move_up_past_a_mission() {
     let mut app = test_app(vec![mission, test_issue("bork-2", Column::Todo)]);
     app.project_mut().cursor.rows[0] = 1;
 
-    app.project_mut().move_issue_up("");
+    app.project_mut().move_issue_up();
 
     let ids: Vec<&str> = app
         .project()
-        .issues_in_column(Column::Todo, "")
+        .issues_in_column(Column::Todo)
         .into_iter()
         .map(|(_, issue)| issue.id.as_str())
         .collect();
@@ -297,7 +297,7 @@ fn mission_filter_shows_the_mission_and_its_members() {
     let project = app.active_project();
     let visible: Vec<&str> = Column::ALL
         .iter()
-        .flat_map(|column| project.issues_in_column(*column, ""))
+        .flat_map(|column| project.issues_in_column(*column))
         .map(|(_, issue)| issue.id.as_str())
         .collect();
     assert_eq!(visible, vec!["bork-3", "bork-1", "bork-2"]);
@@ -330,16 +330,16 @@ fn toggle_mission_filter_follows_the_selected_card_and_clears_again() {
 
     app.toggle_mission_filter(&ctx);
     assert_eq!(
-        app.active_project().mission_filter.as_deref(),
+        app.active_project().filter.mission.as_deref(),
         Some("bork-1")
     );
     app.toggle_mission_filter(&ctx);
-    assert_eq!(app.active_project().mission_filter, None);
+    assert_eq!(app.active_project().filter.mission, None);
 
     app.project_mut().cursor.lane = 1;
     app.toggle_mission_filter(&ctx);
     assert_eq!(
-        app.active_project().mission_filter.as_deref(),
+        app.active_project().filter.mission.as_deref(),
         Some("bork-1")
     );
 }
@@ -352,7 +352,7 @@ fn toggle_mission_filter_warns_on_a_card_outside_any_mission() {
 
     app.toggle_mission_filter(&ctx);
 
-    assert_eq!(app.active_project().mission_filter, None);
+    assert_eq!(app.active_project().filter.mission, None);
     assert!(app.message().is_some());
 }
 
@@ -386,7 +386,7 @@ fn enter_on_a_note_moves_the_cursor_to_its_card() {
     assert_eq!(app.input_mode(), InputMode::Normal);
     assert_eq!(
         app.active_project()
-            .selected_issue("")
+            .selected_issue()
             .map(|issue| issue.id.as_str()),
         Some("bork-1")
     );
@@ -405,7 +405,7 @@ fn esc_clears_the_mission_filter() {
 
     app.clear_search(&ctx);
 
-    assert_eq!(app.active_project().mission_filter, None);
+    assert_eq!(app.active_project().filter.mission, None);
 }
 
 #[test]
@@ -418,7 +418,7 @@ fn external_merge_clears_a_mission_filter_whose_mission_is_gone() {
         ..Default::default()
     });
 
-    assert_eq!(app.active_project().mission_filter, None);
+    assert_eq!(app.active_project().filter.mission, None);
 }
 
 fn written(due: &crate::mission_notes::DueNotes) -> Vec<String> {
