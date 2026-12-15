@@ -346,7 +346,7 @@ fn partial_poll_keeps_status_of_unpolled_worktrees() {
 }
 
 /// A poll where every worktree is on a branch, which is the ordinary case.
-fn poll(
+pub(super) fn poll(
     statuses: &[(&str, WorktreeStatus)],
     branches: &[&str],
 ) -> crate::external::git::GitPollResult {

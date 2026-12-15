@@ -1,4 +1,4 @@
-use super::fork::{done_card, rerequested_review_in_done, DAY};
+use super::fork::{done_card, poll, rerequested_review_in_done, DAY};
 use super::*;
 use crate::activity::parse_github_timestamp;
 
@@ -293,4 +293,28 @@ fn a_zero_done_worktree_ttl_keeps_every_worktree() {
     let app = test_app(vec![done_card_with_worktree("bork-1", 0)]);
 
     assert!(released_ids(&app, 100 * DAY).is_empty());
+}
+
+#[test]
+fn a_released_worktree_remembers_its_branch_after_the_poll_drops_it() {
+    let mut app = test_app(vec![done_card_with_worktree("bork-1", 0)]);
+    let project = app.project_mut();
+    project.config.done_worktree_ttl = 3600;
+    project
+        .live
+        .worktree_branches
+        .insert("bork-1-work".to_string(), "work".to_string());
+    let project_id = project.id();
+
+    project.begin_done_worktree_release(DAY);
+    apply_git_poll(&mut app.project_mut().live, poll(&[], &[]));
+    crate::handler::archive_issue_in_app(&mut app, &project_id, "bork-1");
+
+    assert_eq!(
+        app.project().issues[0].released_worktree,
+        Some(crate::types::ReleasedWorktree {
+            dir: "bork-1-work".to_string(),
+            branch: "work".to_string(),
+        })
+    );
 }

@@ -130,6 +130,21 @@ impl Project {
             .collect()
     }
 
+    /// Hand the Done-worktree sweep its cards, marking each attempted. Each
+    /// branch is frozen first: the git poll drops a worktree once it's
+    /// removed, and the archive that follows needs the branch to record
+    /// `released_worktree`.
+    pub fn begin_done_worktree_release(&mut self, now: u64) -> Vec<Issue> {
+        let stale = self.done_worktrees_to_release(now);
+        for issue in &stale {
+            self.live.done_release_attempted.insert(issue.id.clone());
+            if let Some(worktree) = &issue.worktree {
+                self.freeze_worktree_status(worktree);
+            }
+        }
+        stale
+    }
+
     /// Done cards past `done_worktree_ttl` whose worktree the background sweep
     /// should remove, keeping the card. Skips the same cards as
     /// `done_cards_to_clear`.

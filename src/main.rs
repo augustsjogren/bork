@@ -3247,12 +3247,8 @@ fn drain_project_workers(
 
     // --- Remove Done cards' worktrees past their TTL ---
     // Same batching as the clear above; the cards stay in Done.
-    let stale_worktrees = project.done_worktrees_to_release(now);
+    let stale_worktrees = project.begin_done_worktree_release(now);
     if !stale_worktrees.is_empty() {
-        project
-            .live
-            .done_release_attempted
-            .extend(stale_worktrees.iter().map(|issue| issue.id.clone()));
         let config = project.config.clone();
         let project_id = project.id();
         let tx = action_tx.clone();
