@@ -263,6 +263,19 @@ fn done_card_with_worktree(id: &str, done_at: u64) -> Issue {
     issue
 }
 
+fn link_pr(app: &mut App, index: usize, state: PrState) {
+    let number = index as u32 + 1;
+    let project = app.project_mut();
+    project.issues[index].github_pr_links.push(LinkedGithubPr {
+        number,
+        imported: false,
+        import_source: None,
+    });
+    let mut pr = test_pr(number, "feature");
+    pr.state = state;
+    project.live.pr_statuses_by_number.insert(number, pr);
+}
+
 #[test]
 fn done_worktrees_past_the_ttl_are_released_and_fresh_ones_stay() {
     let mut app = test_app(vec![
@@ -270,9 +283,25 @@ fn done_worktrees_past_the_ttl_are_released_and_fresh_ones_stay() {
         done_card_with_worktree("bork-2", 3 * 3600),
         done_card("bork-3", 0),
     ]);
+    link_pr(&mut app, 0, PrState::Merged);
+    link_pr(&mut app, 1, PrState::Merged);
     app.project_mut().config.done_worktree_ttl = 4 * 3600;
 
     assert_eq!(released_ids(&app, 4 * 3600), vec!["bork-1"]);
+}
+
+#[test]
+fn done_worktrees_stay_until_their_pr_is_merged() {
+    let mut app = test_app(vec![
+        done_card_with_worktree("bork-1", 0),
+        done_card_with_worktree("bork-2", 0),
+        done_card_with_worktree("bork-3", 0),
+    ]);
+    link_pr(&mut app, 0, PrState::Open);
+    link_pr(&mut app, 1, PrState::Closed);
+    app.project_mut().config.done_worktree_ttl = 3600;
+
+    assert!(released_ids(&app, DAY).is_empty());
 }
 
 #[test]
@@ -298,6 +327,7 @@ fn a_zero_done_worktree_ttl_keeps_every_worktree() {
 #[test]
 fn a_released_worktree_remembers_its_branch_after_the_poll_drops_it() {
     let mut app = test_app(vec![done_card_with_worktree("bork-1", 0)]);
+    link_pr(&mut app, 0, PrState::Merged);
     let project = app.project_mut();
     project.config.done_worktree_ttl = 3600;
     project

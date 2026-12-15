@@ -2,7 +2,7 @@
 //! Progress cards have gone stale, and which Done cards the TTL sweep clears.
 
 use crate::app::Project;
-use crate::types::{Column, Issue};
+use crate::types::{Column, Issue, PrState};
 
 /// How long an In Progress card can go without agent or PR activity before it
 /// sinks to the bottom of its column.
@@ -145,9 +145,9 @@ impl Project {
         stale
     }
 
-    /// Done cards past `done_worktree_ttl` whose worktree the background sweep
-    /// should remove, keeping the card. Skips the same cards as
-    /// `done_cards_to_clear`.
+    /// Done cards past `done_worktree_ttl` whose PR is merged and whose
+    /// worktree the background sweep should remove, keeping the card. Skips
+    /// the same cards as `done_cards_to_clear`.
     pub fn done_worktrees_to_release(&self, now: u64) -> Vec<Issue> {
         let ttl = self.config.done_worktree_ttl;
         if ttl == 0 {
@@ -161,6 +161,9 @@ impl Project {
                     && issue
                         .done_at
                         .is_some_and(|done_at| now.saturating_sub(done_at) >= ttl)
+                    && self
+                        .pr_for(issue)
+                        .is_some_and(|pr| pr.state == PrState::Merged)
                     && !self.needs_you(issue)
                     && !self.is_session_alive(&issue.session_name(&self.config.project_name))
                     && !self.marked_issues.contains(&issue.id.to_lowercase())
