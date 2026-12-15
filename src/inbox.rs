@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::app::{unix_now, Project};
+use crate::app::Project;
+use crate::clock::unix_now;
 use crate::types::{AgentStatus, Column, PrState};
 
 /// Longest message, in characters.

@@ -9,10 +9,11 @@ use std::thread;
 
 use clap::Subcommand;
 
-use crate::app::{ActionContext, App, InputMode, LinkPickerState, PickerPurpose, Project};
+use crate::app::{ActionContext, App, LinkPickerState, LinkPurpose, Project};
 use crate::config;
 use crate::external::agent;
 use crate::ops::*;
+use crate::overlay::Overlay;
 use crate::types::{Column, Issue, IssueKind};
 
 /// The mission `issue` belongs to, when its `mission_id` still names a
@@ -30,7 +31,7 @@ pub fn is_mission(issues: &[Issue], issue_id: &str) -> bool {
 }
 
 pub(crate) fn find_mission<'a>(issues: &'a [Issue], mission_id: &str) -> Option<&'a Issue> {
-    let idx = find_issue_index(issues, mission_id)?;
+    let idx = find_issue_index(issues, mission_id).ok()?;
     Some(&issues[idx]).filter(|mission| mission.kind == IssueKind::Mission)
 }
 
@@ -89,8 +90,7 @@ pub fn assign_mission_in(
 
     let mut member_indexes = Vec::with_capacity(issue_ids.len());
     for issue_id in issue_ids {
-        let idx = find_issue_index(issues, issue_id)
-            .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
+        let idx = find_issue_index(issues, issue_id)?;
         if issues[idx].kind.is_coordinator() {
             anyhow::bail!(
                 "{} is itself a {}, so it can't join a mission",
@@ -133,8 +133,7 @@ pub fn set_mission_notes(
 ) -> anyhow::Result<String> {
     let mut state = config::load_state(project_root);
     let mission_id = require_mission(&state.issues, mission_id)?.id.clone();
-    let idx = find_issue_index(&state.issues, &mission_id)
-        .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", mission_id))?;
+    let idx = find_issue_index(&state.issues, &mission_id)?;
     state.issues[idx].mission_notes_off = !on;
     config::save_state(&state, project_root)?;
     Ok(mission_id)
@@ -142,8 +141,7 @@ pub fn set_mission_notes(
 
 pub fn leave_mission(project_root: &Path, issue_id: &str) -> anyhow::Result<Issue> {
     let mut state = config::load_state(project_root);
-    let idx = find_issue_index(&state.issues, issue_id)
-        .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
+    let idx = find_issue_index(&state.issues, issue_id)?;
 
     if mission_of(&state.issues, &state.issues[idx]).is_none() {
         anyhow::bail!("{} is not in a mission", state.issues[idx].id);
@@ -221,7 +219,7 @@ pub fn append_mission_notes(
         .create(true)
         .append(true)
         .open(dir.join(crate::backup::MISSION_NOTES_NAME))?;
-    let now = local_minute(crate::app::unix_now());
+    let now = local_minute(crate::clock::unix_now());
     for note in notes {
         writeln!(file, "- [{now}] {note}")?;
     }
@@ -354,6 +352,7 @@ pub fn restart_mission(project_root: &Path, mission_id: &str) -> anyhow::Result<
     let mut state = config::load_state(project_root);
     let config = config::load_config_from(project_root);
     let idx = find_issue_index(&state.issues, mission_id)
+        .ok()
         .filter(|&idx| state.issues[idx].kind == IssueKind::Mission)
         .ok_or_else(|| anyhow::anyhow!("{} is not a mission", mission_id))?;
 
@@ -423,7 +422,7 @@ pub fn show_mission(project_root: &Path, mission_id: &str) -> anyhow::Result<Str
     if members.is_empty() {
         let _ = writeln!(out, "  none");
     } else {
-        out.push_str(&format_issue_table(&members, "")?);
+        out.push_str(&format_issue_table(&members));
         out.push('\n');
     }
 
@@ -483,7 +482,8 @@ impl App {
 
     pub fn set_mission_filter(&mut self, mission_id: Option<String>) {
         let query = self.search_query.clone();
-        let project = self.active_project_mut();
+        let ctx = self.action_context();
+        let project = self.context_project_mut(&ctx);
         project.mission_filter = mission_id;
         project.clamp_all_rows(&query);
     }
@@ -542,7 +542,9 @@ impl App {
             ),
             Ok(notes) => {
                 self.open_text_popup(title, notes.join("\n"));
-                self.debug_inspector_cursor = Some(0);
+                if let Some(inspector) = self.debug_inspector_mut() {
+                    inspector.cursor = Some(0);
+                }
             }
             Err(e) => self.set_warning(format!("Couldn't read the mission's notes: {e:#}")),
         }
@@ -551,16 +553,15 @@ impl App {
     /// Close the notes popup and move the board cursor to the card the
     /// selected note is about.
     pub fn open_card_from_note(&mut self, ctx: &ActionContext) {
-        let line = self.debug_inspector_cursor.and_then(|cursor| {
-            self.debug_inspector_json
-                .as_deref()
-                .and_then(|text| text.lines().nth(cursor))
+        let line = self.debug_inspector().and_then(|inspector| {
+            let cursor = inspector.cursor?;
+            inspector.json.lines().nth(cursor)
         });
         let Some(card_id) = line.and_then(crate::mission_notes::note_card_id) else {
             return;
         };
         let card_id = card_id.to_string();
-        self.close_debug_inspector();
+        self.close_overlay();
         let query = self.search_query.clone();
         if !self.context_project_mut(ctx).select_issue(&card_id, &query) {
             self.set_warning(format!("{card_id} isn't on the board"));
@@ -600,13 +601,12 @@ impl App {
             self.set_warning("Orchestrators and missions can't join a mission");
             return;
         }
-        self.link_picker = Some(LinkPickerState {
+        self.overlay = Overlay::LinkPicker(LinkPickerState {
             anchor_id: anchor.id.clone(),
             search: String::new(),
             selected: 0,
-            purpose: PickerPurpose::Mission { issue_ids },
+            purpose: LinkPurpose::Mission { issue_ids },
         });
-        self.input_mode = InputMode::LinkPicker;
     }
 }
 

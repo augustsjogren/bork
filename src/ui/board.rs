@@ -161,10 +161,10 @@ fn render_column(
     card_size: CardSize,
     search_query: &str,
 ) {
-    let is_selected_col = is_focused_lane && lane == project.selected_column;
+    let is_selected_col = is_focused_lane && lane == project.cursor.lane;
     let issues = project.lane_issues(lane, search_query);
     let count = issues.len();
-    let selected_row = project.selected_row[lane];
+    let selected_row = project.cursor.rows[lane];
     let contexts: Vec<card::CardContext> = issues
         .iter()
         .enumerate()
@@ -187,7 +187,7 @@ fn render_column(
         .map(|ctx| card::card_height(ctx, card_size) + gap)
         .collect();
 
-    let border_style = styles::card_border_style(is_selected_col, false);
+    let border_style = styles::card_border_style(is_selected_col, false, false);
     let title_style = styles::column_header_style(is_selected_col);
     let title = Line::from(vec![
         Span::styled(format!(" {} ", lane_title(lane)), title_style),
@@ -220,7 +220,7 @@ fn render_column(
                     Block::default()
                         .borders(Borders::ALL)
                         .border_type(BorderType::Rounded)
-                        .border_style(styles::card_border_style(true, false))
+                        .border_style(styles::card_border_style(true, false, false))
                         .padding(Padding::horizontal(1)),
                 );
                 area.height = area.height.min(3);

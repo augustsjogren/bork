@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn the_done_ttl_keeps_a_dirty_worktree_without_asking() {
-    let (root, config) = project_with_dirty_worktree();
+    let (root, config, _) = project_with_dirty_worktree();
     let project_id = root.path().to_path_buf();
     let mut issue = Issue::new("bork-1", "Dirty", Column::Done, config.agent_kind);
     issue.worktree = Some("bork-1-slug".into());

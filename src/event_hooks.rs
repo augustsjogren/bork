@@ -464,9 +464,7 @@ pub fn fire_by_hand(
         .filter(|command| !command.is_empty())
         .ok_or_else(|| anyhow::anyhow!("No hooks.{} command is configured", event.name()))?;
     let state = crate::config::load_state(project_root);
-    let issue = crate::ops::find_issue_index(&state.issues, issue_id)
-        .map(|idx| &state.issues[idx])
-        .ok_or_else(|| anyhow::anyhow!("Issue '{issue_id}' not found"))?;
+    let issue = crate::ops::find_issue(&state.issues, issue_id)?;
 
     let branch = issue
         .worktree_path_in(project_root)

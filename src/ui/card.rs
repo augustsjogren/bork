@@ -55,9 +55,9 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     let border_style = match mission_frame {
         Some(color) if !ctx.selected && !ctx.marked => Style::default().fg(color),
         _ if ctx.issue.kind.is_coordinator() => {
-            styles::orchestrator_card_border_style(ctx.selected, ctx.marked)
+            styles::card_border_style(ctx.selected, ctx.marked, true)
         }
-        _ => styles::card_border_style(ctx.selected, ctx.marked),
+        _ => styles::card_border_style(ctx.selected, ctx.marked, false),
     };
     let title_style = styles::card_title_style(ctx.selected);
 
@@ -551,7 +551,7 @@ fn bottom_indicators(ctx: &CardContext, room: usize) -> Vec<Span<'static>> {
     if ctx.ports.is_some_and(|ports| !ports.is_empty()) {
         indicators.push("🔌".to_string());
     }
-    if let Some(idle) = ctx.project.idle_for(issue, crate::app::unix_now()) {
+    if let Some(idle) = ctx.project.idle_for(issue, crate::clock::unix_now()) {
         indicators.push(format!("idle {}d", idle / 86_400));
     }
     if let Some(changes) = ctx
@@ -588,7 +588,7 @@ fn pruned_indicator_text(issue: &Issue) -> Option<String> {
         return None;
     }
     let pruned_at = issue.pruned_at?;
-    let now = crate::app::unix_now();
+    let now = crate::clock::unix_now();
     Some(format!(
         "pruned {}",
         humanize_age(now.saturating_sub(pruned_at))
@@ -983,12 +983,7 @@ mod tests {
         Issue {
             worktree: worktree.map(String::from),
             pruned_at,
-            ..Issue::new(
-                "bork-1",
-                "t",
-                crate::types::Column::Done,
-                crate::types::AgentKind::OpenCode,
-            )
+            ..crate::test_support::test_issue("bork-1", crate::types::Column::Done)
         }
     }
 

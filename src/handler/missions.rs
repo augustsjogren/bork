@@ -6,14 +6,14 @@ use super::*;
 /// in it (its row is ticked), otherwise put them all in it, then close the
 /// picker and drop the marks.
 pub(super) fn toggle_selected_mission(app: &mut App, ctx: &ActionContext, issue_ids: &[String]) {
-    let Some(picker) = &app.link_picker else {
+    let Some(selected) = app.link_picker().map(|picker| picker.selected) else {
         return;
     };
     let candidates = app.link_picker_candidates();
-    let Some((mission_id, _, all_members)) = candidates.get(picker.selected).cloned() else {
+    let Some((mission_id, _, all_members)) = candidates.get(selected).cloned() else {
         return;
     };
-    app.close_link_picker();
+    app.close_overlay();
 
     let query = app.search_query.clone();
     let project = app.context_project_mut(ctx);
@@ -52,7 +52,7 @@ pub(super) fn restart_mission_in_app(
     project_id: &ProjectId,
     mission_id: &str,
 ) {
-    if app.launches_in_flight.contains(mission_id) {
+    if app.is_launching(&LaunchKey::new(project_id, mission_id)) {
         app.set_warning("A launch for this mission is already in progress; try again once it's up");
         return;
     }
@@ -78,6 +78,14 @@ pub(super) fn restart_mission_in_app(
         replace_running: true,
         ..Default::default()
     };
-    spawn_launches_with(app, action_tx, vec![fresh], config, options);
+    spawn_launches_with(
+        app,
+        action_tx,
+        project_id,
+        vec![fresh],
+        config,
+        false,
+        options,
+    );
     app.set_message("Restarting mission control with a fresh session...");
 }

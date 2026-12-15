@@ -44,7 +44,8 @@ pub(super) fn fix_pr_blockers(
 
     let to_start: Vec<_> = to_start
         .into_iter()
-        .filter(|(issue, _)| app.launches_in_flight.insert(issue.id.clone()))
+        .map(|(issue, prompt)| (LaunchKey::new(&ctx.project_id, &issue.id), issue, prompt))
+        .filter(|(key, issue, _)| app.begin_launch(key.clone(), issue.popup_title(), false))
         .collect();
 
     if prompts.is_empty() && to_start.is_empty() {
@@ -55,11 +56,10 @@ pub(super) fn fix_pr_blockers(
         return PostAction::None;
     }
 
-    let launches: Vec<(String, String)> = to_start
+    let starting: Vec<String> = to_start
         .iter()
-        .map(|(issue, _)| (issue.id.clone(), issue.popup_title()))
+        .map(|(_, issue, _)| issue.id.clone())
         .collect();
-    let starting = launched_ids(&launches);
     app.context_project_mut(ctx)
         .reopen_started_from_done(&starting, &query);
     announce(app, &starting, &skipped);
@@ -67,15 +67,14 @@ pub(super) fn fix_pr_blockers(
     let config = app.context_project(ctx).config.clone();
     let project_root = config.project_root.clone();
     let tx = ch.action_tx.clone();
-    for _ in 0..=to_start.len() {
-        app.begin_busy();
-    }
+    // The launches keep their own spinner; this one waits for the prompts.
+    app.begin_busy();
     thread::spawn(move || {
         let mut prompts = prompts;
         let mut problems = skipped;
-        for (issue, prompt) in to_start {
+        for (key, issue, prompt) in to_start {
             let issue_id = issue.id.clone();
-            let launch = launch_and_report_with(issue, config.clone(), Default::default());
+            let launch = launch_and_report(key, issue, config.clone(), Default::default());
             let launched = launch.message_kind != MessageKind::Error;
             let _ = tx.send(launch);
             if !launched {
@@ -90,13 +89,7 @@ pub(super) fn fix_pr_blockers(
         let _ = tx.send(send_prompts(&project_root, prompts, problems));
     });
 
-    if launches.is_empty() {
-        return PostAction::None;
-    }
-    PostAction::Launch {
-        launches,
-        open_popup: false,
-    }
+    PostAction::None
 }
 
 fn announce(app: &mut App, starting: &[String], skipped: &[String]) {

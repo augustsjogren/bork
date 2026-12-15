@@ -43,7 +43,6 @@ fn looked_up_tickets_fill_identifier_only_links_and_keep_imports_untouched() {
         identifier: "ENG-4140".into(),
         title: "Pagination".into(),
         url: "https://linear.app/acme/issue/ENG-4140".into(),
-        branch_name: String::new(),
         priority: 0,
         state_name: "In Review".into(),
         team_key: "DOCS".into(),

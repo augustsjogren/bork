@@ -83,7 +83,7 @@ impl Slots {
         Slots::new(
             app.agents_paused,
             crate::config::max_busy_agents(),
-            busy + app.launches_in_flight.len(),
+            busy + app.launches.len(),
         )
     }
 

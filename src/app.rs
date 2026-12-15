@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Minimum on-screen time for the busy spinner. Holds the spinner visible
 /// for this long after the last in-flight action finishes so very fast
@@ -26,6 +26,7 @@ use crate::external::git::PollClass;
 use crate::external::linear::{LinearIssue, LinearProject};
 use crate::mission_notes::MissionNotes;
 use crate::prune::{PruneAction, PruneCandidate};
+use crate::text::count_of;
 use crate::types::{
     cloud_card_status, AgentKind, AgentStatus, AgentStatusInfo, ChecksStatus, CloudAgent,
     CloudRunInfo, Column, DeletedIssue, GithubIssueSummary, GithubStack, Issue, IssueKind,
@@ -37,12 +38,36 @@ use crate::worktree::ForceRequired;
 
 pub type ProjectId = PathBuf;
 
-pub(crate) fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+/// Names one session launch. Issue ids are only unique within a project.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LaunchKey {
+    pub project_id: ProjectId,
+    pub issue_id: String,
 }
+
+impl LaunchKey {
+    pub fn new(project_id: &ProjectId, issue_id: &str) -> Self {
+        LaunchKey {
+            project_id: project_id.clone(),
+            issue_id: issue_id.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch {
+    Running {
+        popup_title: String,
+        /// Show the session once it's up (Open, not Start).
+        open_popup: bool,
+    },
+    /// The session was killed while launching (kill, delete, archive, done
+    /// TTL). The result is discarded when it lands: the setup may have been
+    /// cut short and a detected session id belongs to a dead pane.
+    Invalidated,
+}
+
+use crate::clock::unix_now;
 
 /// Order-independent fingerprint of a collection: hash each item on its own and
 /// XOR the results, so iteration order (e.g. `HashMap` traversal) doesn't affect
@@ -57,6 +82,8 @@ fn xor_fingerprint<T: Hash>(items: impl Iterator<Item = T>) -> u64 {
     })
 }
 
+/// Which key map applies. Derived from the open overlay (`App::input_mode`),
+/// never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
     Normal,
@@ -108,6 +135,45 @@ pub fn apply_git_poll(live: &mut LiveState, result: crate::external::git::GitPol
     live.worktree_existing = existing;
     live.git_poll_done = true;
     changed
+}
+
+/// The board cursor: the selected lane and the row each lane was left on.
+/// A lane is a status column's `Column::index`, or `MISSIONS_LANE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardCursor {
+    pub lane: usize,
+    /// One row per lane, indexed by lane.
+    pub rows: [usize; LANE_COUNT],
+}
+
+impl Default for BoardCursor {
+    fn default() -> Self {
+        Self {
+            lane: Column::Todo.index(),
+            rows: [0; LANE_COUNT],
+        }
+    }
+}
+
+impl BoardCursor {
+    /// The selected status column, or `None` on the Missions lane.
+    pub fn column(&self) -> Option<Column> {
+        Column::from_index(self.lane)
+    }
+
+    /// The row in the selected lane.
+    pub fn row(&self) -> usize {
+        self.rows[self.lane]
+    }
+
+    fn row_mut(&mut self) -> &mut usize {
+        &mut self.rows[self.lane]
+    }
+
+    fn place(&mut self, lane: usize, row: usize) {
+        self.lane = lane;
+        *self.row_mut() = row;
+    }
 }
 
 #[derive(Default)]
@@ -255,8 +321,7 @@ pub struct Project {
     pub issues: Vec<Issue>,
     pub config: AppConfig,
     pub available_agents: Vec<AgentKind>,
-    pub selected_column: usize,
-    pub selected_row: [usize; LANE_COUNT],
+    pub cursor: BoardCursor,
     /// Whether the board shows the Done column. Starts from
     /// `config.show_done_column`; `v` flips it for the session.
     pub show_done_column: bool,
@@ -283,11 +348,10 @@ pub struct Project {
     pub mission_notes: MissionNotes,
     /// How each card looked at the last hook check, see `collect_hook_runs`.
     pub hook_snapshots: HookSnapshots,
-    pub linear_available: bool,
-    pub tuicr_available: bool,
     pub github_available: bool,
     pub live: LiveState,
     pub state_dirty: bool,
+    pub save_retry_at: Option<Instant>,
     pub base_issues: Vec<Issue>,
     /// Deleted issues that can still be restored (persisted in state.json).
     pub deleted_issues: Vec<DeletedIssue>,
@@ -359,8 +423,7 @@ impl Project {
             issues,
             config,
             available_agents: Vec::new(),
-            selected_column: 0,
-            selected_row: [0; LANE_COUNT],
+            cursor: BoardCursor::default(),
             show_done_column,
             marked_issues: HashSet::new(),
             link_filter: None,
@@ -370,11 +433,10 @@ impl Project {
             handoffs_requested: HashMap::new(),
             mission_notes: MissionNotes::default(),
             hook_snapshots: HookSnapshots::default(),
-            linear_available: false,
-            tuicr_available: false,
             github_available: false,
             live: LiveState::default(),
             state_dirty: false,
+            save_retry_at: None,
             base_issues,
             last_state_mtime,
             last_prune_at,
@@ -453,6 +515,25 @@ impl Project {
 
     pub fn mark_dirty(&mut self) {
         self.state_dirty = true;
+    }
+
+    /// Add a card the user just created or imported: put it on the board,
+    /// move the cursor to it (the last row of its column) and mark the state
+    /// dirty. The cursor stays put when the board's filters hide the column's
+    /// cards. Cards added in the background (auto-imports, merges) push to
+    /// `issues` directly, so they don't move the cursor.
+    pub fn add_issue(&mut self, issue: Issue) {
+        let lane = if self.config.missions_column && crate::lanes::in_missions_lane(&issue) {
+            crate::lanes::MISSIONS_LANE
+        } else {
+            issue.column.index()
+        };
+        self.issues.push(issue);
+        let count = self.lane_issues(lane, "").len();
+        if count > 0 {
+            self.cursor.place(lane, count - 1);
+        }
+        self.mark_dirty();
     }
 
     pub fn to_state(&self) -> AppState {
@@ -701,81 +782,41 @@ impl Project {
     }
 
     pub fn selected_issue(&self, query: &str) -> Option<&Issue> {
-        let items = self.lane_issues(self.selected_column, query);
-        let row = self.selected_row[self.selected_column];
-        items.get(row).map(|(_, issue)| *issue)
+        let items = self.lane_issues(self.cursor.lane, query);
+        items.get(self.cursor.row()).map(|(_, issue)| *issue)
     }
 
     pub fn selected_issue_index(&self, query: &str) -> Option<usize> {
-        let items = self.lane_issues(self.selected_column, query);
-        let row = self.selected_row[self.selected_column];
-        items.get(row).map(|(idx, _)| *idx)
+        let items = self.lane_issues(self.cursor.lane, query);
+        items.get(self.cursor.row()).map(|(idx, _)| *idx)
     }
 
     pub fn move_selection_up(&mut self) {
-        let row = &mut self.selected_row[self.selected_column];
+        let row = self.cursor.row_mut();
         if *row > 0 {
             *row -= 1;
         }
     }
 
     pub fn move_selection_down(&mut self, query: &str) {
-        let count = self.lane_issues(self.selected_column, query).len();
-        let row = &mut self.selected_row[self.selected_column];
+        let count = self.lane_issues(self.cursor.lane, query).len();
+        let row = self.cursor.row_mut();
         if count > 0 && *row < count - 1 {
             *row += 1;
         }
     }
 
     pub fn jump_column_left(&mut self, query: &str) {
-        if let Some(lane) = self.neighbour_lane(self.selected_column, -1) {
-            self.selected_column = lane;
+        if let Some(lane) = self.neighbour_lane(self.cursor.lane, -1) {
+            self.cursor.lane = lane;
             self.clamp_row(query);
         }
     }
 
     pub fn jump_column_right(&mut self, query: &str) {
-        if let Some(lane) = self.neighbour_lane(self.selected_column, 1) {
-            self.selected_column = lane;
+        if let Some(lane) = self.neighbour_lane(self.cursor.lane, 1) {
+            self.cursor.lane = lane;
             self.clamp_row(query);
-        }
-    }
-
-    pub fn focus_left(&mut self, query: &str) {
-        let row = self.selected_row[self.selected_column];
-        if row > 0 {
-            self.selected_row[self.selected_column] = row - 1;
-        } else {
-            let mut lane = self.selected_column;
-            while let Some(left) = self.neighbour_lane(lane, -1) {
-                lane = left;
-                let count = self.column_count(lane, query);
-                if count > 0 {
-                    self.selected_column = lane;
-                    self.selected_row[lane] = count - 1;
-                    return;
-                }
-            }
-        }
-    }
-
-    pub fn focus_right(&mut self, query: &str) {
-        let count = self.lane_issues(self.selected_column, query).len();
-        let row = self.selected_row[self.selected_column];
-
-        if count > 0 && row < count - 1 {
-            self.selected_row[self.selected_column] = row + 1;
-        } else {
-            let mut lane = self.selected_column;
-            while let Some(right) = self.neighbour_lane(lane, 1) {
-                lane = right;
-                let count = self.column_count(lane, query);
-                if count > 0 {
-                    self.selected_column = lane;
-                    self.selected_row[lane] = 0;
-                    return;
-                }
-            }
         }
     }
 
@@ -784,13 +825,13 @@ impl Project {
     }
 
     pub fn scroll_to_top(&mut self) {
-        self.selected_row[self.selected_column] = 0;
+        *self.cursor.row_mut() = 0;
     }
 
     pub fn scroll_to_bottom(&mut self, query: &str) {
-        let count = self.lane_issues(self.selected_column, query).len();
+        let count = self.lane_issues(self.cursor.lane, query).len();
         if count > 0 {
-            self.selected_row[self.selected_column] = count - 1;
+            *self.cursor.row_mut() = count - 1;
         }
     }
 
@@ -928,11 +969,11 @@ impl Project {
     }
 
     fn reorder_issue(&mut self, query: &str, direction: isize) {
-        let Some(column) = Column::from_index(self.selected_column) else {
+        let Some(column) = self.cursor.column() else {
             return;
         };
         let items = self.issues_in_column(column, query);
-        let row = self.selected_row[self.selected_column];
+        let row = self.cursor.row();
         if row >= items.len() {
             return;
         }
@@ -956,7 +997,7 @@ impl Project {
         }
         let (a, b) = (items[row].0, items[target_row].0);
         self.issues.swap(a, b);
-        self.selected_row[self.selected_column] = target_row;
+        *self.cursor.row_mut() = target_row;
     }
 
     /// Move an issue back to `from` and restore its `done_at`, but only if it
@@ -1105,10 +1146,6 @@ impl Project {
         xor_fingerprint(self.live.listening_ports.iter())
     }
 
-    pub fn worktree_for<'a>(&self, issue: &'a Issue) -> Option<&'a str> {
-        issue.worktree.as_deref()
-    }
-
     /// Finds a worktree directory by dash-bounded substring match of the issue ID.
     /// Shortest match wins (e.g. `bork-1` preferred over `bork-1-extended`).
     pub(crate) fn detect_worktree(&self, issue: &Issue) -> Option<String> {
@@ -1176,7 +1213,7 @@ impl Project {
     }
 
     pub fn worktree_status_for(&self, issue: &Issue) -> Option<&WorktreeStatus> {
-        let wt = self.worktree_for(issue)?;
+        let wt = issue.worktree.as_deref()?;
         let live = &self.live;
         if issue.column == Column::Done {
             if let Some(frozen) = live.frozen_worktree_statuses.get(wt) {
@@ -1190,7 +1227,7 @@ impl Project {
     /// from its background poll: a read-only stand-in for
     /// `auto_assign_worktrees`, which only runs once the project is shown.
     fn resolved_worktree<'a>(&'a self, issue: &'a Issue) -> Option<&'a str> {
-        if let Some(wt) = self.worktree_for(issue) {
+        if let Some(wt) = issue.worktree.as_deref() {
             return Some(wt);
         }
         if issue.kind.is_coordinator() {
@@ -1843,32 +1880,19 @@ impl Project {
 
         let mut parts: Vec<String> = Vec::new();
         if added > 0 {
-            parts.push(format!(
-                "Imported {} PR{}",
-                added,
-                if added == 1 { "" } else { "s" }
-            ));
+            parts.push(format!("Imported {}", count_of(added, "PR")));
         }
         if removed > 0 {
-            parts.push(format!(
-                "Removed {} stale PR{}",
-                removed,
-                if removed == 1 { "" } else { "s" }
-            ));
+            parts.push(format!("Removed {}", count_of(removed, "stale PR")));
         }
         if parked > 0 {
             parts.push(format!(
-                "Moved {} closed PR{} to Done, session still running",
-                parked,
-                if parked == 1 { "" } else { "s" }
+                "Moved {} to Done, session still running",
+                count_of(parked, "closed PR")
             ));
         }
         if completed > 0 {
-            parts.push(format!(
-                "Completed {} review{}",
-                completed,
-                if completed == 1 { "" } else { "s" }
-            ));
+            parts.push(format!("Completed {}", count_of(completed, "review")));
         }
         if reopened > 0 {
             parts.push(format!(
@@ -1981,6 +2005,26 @@ impl Project {
     pub fn unfreeze_worktree_status(&mut self, worktree: &str) {
         self.live.frozen_worktree_statuses.remove(worktree);
         self.live.frozen_worktree_branches.remove(worktree);
+    }
+
+    /// Record a finished prune: the removed worktrees leave their issues
+    /// and the git poll cache.
+    pub fn apply_prune_outcome(&mut self, outcome: &crate::prune::PruneOutcome, now: u64) {
+        crate::prune::apply_outcome_to_issues(&mut self.issues, outcome, now);
+        for worktree in outcome.removed_worktrees() {
+            self.forget_worktree(worktree);
+        }
+        self.last_prune_at = Some(now);
+        self.mark_dirty();
+    }
+
+    /// Drop a removed worktree from the git poll cache. Until the next poll
+    /// the cache still lists it, and `auto_assign_worktrees` would hand it
+    /// straight back to its issue.
+    pub fn forget_worktree(&mut self, worktree: &str) {
+        self.live.worktree_statuses.remove(worktree);
+        self.live.worktree_branches.remove(worktree);
+        self.unfreeze_worktree_status(worktree);
     }
 
     pub fn issues_needing_session_cleanup(&self, now: u64) -> Vec<usize> {
@@ -2143,8 +2187,10 @@ impl Project {
         );
         numbers.sort_unstable();
         numbers.dedup();
-        let mut prs: Vec<_> = numbers
+        // Newest first.
+        numbers
             .into_iter()
+            .rev()
             .map(|number| GithubPickerEntry {
                 number,
                 status: self.pr_by_number(number),
@@ -2158,9 +2204,7 @@ impl Project {
                             || pr.head_branch.to_lowercase().contains(&query)
                     })
             })
-            .collect();
-        prs.sort_by_key(|pr| std::cmp::Reverse(pr.number));
-        prs
+            .collect()
     }
 
     /// The picker's GitHub Issues rows: the repo's open issues, filtered by
@@ -2215,11 +2259,11 @@ impl Project {
         let result = change(self);
 
         let row = self
-            .lane_issues(self.selected_column, query)
+            .lane_issues(self.cursor.lane, query)
             .iter()
             .position(|(_, issue)| Some(&issue.id) == selected.as_ref());
         if let Some(row) = row {
-            self.selected_row[self.selected_column] = row;
+            *self.cursor.row_mut() = row;
         }
         self.clamp_all_rows(query);
         result
@@ -2235,8 +2279,8 @@ impl Project {
             else {
                 continue;
             };
-            self.selected_column = lane;
-            self.selected_row[lane] = row;
+            self.cursor.lane = lane;
+            self.cursor.rows[lane] = row;
             return true;
         }
         false
@@ -2247,28 +2291,27 @@ impl Project {
         for col in 0..LANE_COUNT {
             let count = self.column_count(col, query);
             if count == 0 {
-                self.selected_row[col] = 0;
-            } else if self.selected_row[col] >= count {
-                self.selected_row[col] = count - 1;
+                self.cursor.rows[col] = 0;
+            } else if self.cursor.rows[col] >= count {
+                self.cursor.rows[col] = count - 1;
             }
         }
     }
 
     fn clamp_row(&mut self, query: &str) {
-        let count = self.lane_issues(self.selected_column, query).len();
-        let row = &mut self.selected_row[self.selected_column];
-        if count == 0 {
-            *row = 0;
-        } else if *row >= count {
-            *row = count - 1;
-        }
+        self.clamp_row_in(self.cursor.lane, query);
+    }
+
+    fn clamp_row_in(&mut self, lane: usize, query: &str) {
+        let count = self.column_count(lane, query);
+        let row = &mut self.cursor.rows[lane];
+        *row = (*row).min(count.saturating_sub(1));
     }
 
     fn focus_first_match(&mut self, query: &str) {
-        for col in self.lane_order() {
-            if self.column_count(col, query) > 0 {
-                self.selected_column = col;
-                self.selected_row[col] = 0;
+        for lane in self.lane_order() {
+            if self.column_count(lane, query) > 0 {
+                self.cursor.place(lane, 0);
                 return;
             }
         }
@@ -2298,16 +2341,16 @@ fn match_worktree<'a>(
     best
 }
 
+/// The project list. Whether it is open is part of `App::overlay`
+/// (`App::sidebar_open`).
 pub struct SidebarState {
-    pub visible: bool,
-    pub focused: bool,
     pub selected: usize,
     pub swimlanes: Vec<ProjectId>,
-    pub rename: Option<ProjectRename>,
 }
 
 /// Rename in progress. Holds the project id so a reload that shifts the
 /// list can't move the rename onto another row.
+#[derive(Debug)]
 pub struct ProjectRename {
     pub project_id: ProjectId,
     pub buffer: String,
@@ -2351,9 +2394,15 @@ impl GithubPickerEntry<'_> {
 pub struct LinearPickerState {
     pub search: String,
     pub selected: usize,
+    pub purpose: crate::overlay::PickerPurpose,
     pub linear_filter: LinearIssueFilter,
 }
 
+impl LinearPickerState {
+    pub fn is_attach(&self) -> bool {
+        matches!(self.purpose, crate::overlay::PickerPurpose::Attach(_))
+    }
+}
 /// Which Linear issues the picker's Linear tab shows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LinearIssueFilter {
@@ -2373,14 +2422,6 @@ impl LinearIssueFilter {
             LinearIssueFilter::Unassigned => LinearIssueFilter::All,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            LinearIssueFilter::All => "All",
-            LinearIssueFilter::Mine => "Mine",
-            LinearIssueFilter::Unassigned => "Unassigned",
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -2390,12 +2431,12 @@ pub struct LinkPickerState {
     pub anchor_id: String,
     pub search: String,
     pub selected: usize,
-    pub purpose: PickerPurpose,
+    pub purpose: LinkPurpose,
 }
 
 /// What the link picker's Enter does.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PickerPurpose {
+pub enum LinkPurpose {
     /// Toggle a symmetric link between the anchor and the candidate.
     Link,
     /// Put `issue_ids` (the selected card, or every marked one) into the
@@ -2409,6 +2450,7 @@ pub struct PruneDialogState {
     pub candidates: Vec<PruneCandidate>,
     pub selected: usize,
     pub error: Option<String>,
+    pub loading: bool,
 }
 
 impl PruneDialogState {
@@ -2418,6 +2460,31 @@ impl PruneDialogState {
             candidates,
             selected: 0,
             error: None,
+            loading: false,
+        }
+    }
+
+    pub fn unknown_status_names(&self) -> Vec<String> {
+        self.candidates
+            .iter()
+            .filter(|c| c.status.is_none())
+            .map(|c| c.worktree.clone())
+            .collect()
+    }
+
+    pub fn apply_statuses(&mut self, mut statuses: HashMap<String, WorktreeStatus>) {
+        self.loading = false;
+        for candidate in &mut self.candidates {
+            if candidate.status.is_some() {
+                continue;
+            }
+            let Some(status) = statuses.remove(&candidate.worktree) else {
+                continue;
+            };
+            candidate.status = Some(status);
+            if !candidate.touched {
+                candidate.action = candidate.default_action();
+            }
         }
     }
 
@@ -2441,6 +2508,7 @@ impl PruneDialogState {
             PruneAction::Keep => PruneAction::Remove,
             PruneAction::Remove => PruneAction::Keep,
         };
+        candidate.touched = true;
         self.error = None;
     }
 
@@ -2455,6 +2523,7 @@ impl PruneDialogState {
     fn set_all(&mut self, action: PruneAction) {
         for candidate in &mut self.candidates {
             candidate.action = action;
+            candidate.touched = true;
         }
         self.error = None;
     }
@@ -2497,13 +2566,7 @@ pub enum ConfirmAction {
     ArchiveIssue {
         issue_ids: Vec<String>,
         project_id: ProjectId,
-        /// Go past what stopped the first attempt and discard uncommitted
-        /// changes. The teardown is skipped, since it already ran, except
-        /// for `teardown_due`.
-        force: bool,
-        /// Forced issues whose first attempt stopped before the teardown (an
-        /// unsaved plan), so the forced archive still runs it.
-        teardown_due: Vec<String>,
+        attempt: ArchiveAttempt,
     },
     /// Remove worktrees a prune kept because their issue plan couldn't be
     /// saved, losing the plans.
@@ -2535,18 +2598,24 @@ pub enum ConfirmAction {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveAttempt {
+    /// Stops short when the worktree can't be removed without losing
+    /// something.
+    First,
+    /// Retry of an attempt that stopped short: go past what stopped it and
+    /// discard uncommitted changes. The teardown is skipped, since it
+    /// already ran, except for the issues in `teardown_due`, whose first
+    /// attempt stopped before it (an unsaved plan).
+    Forced { teardown_due: Vec<String> },
+}
+
 impl ConfirmAction {
     /// Whether Enter answers yes. A delete needs an explicit `y`, so a stray
     /// Enter (right after `d`, next to `D` for Move to Done) can't confirm it.
     pub fn enter_confirms(&self) -> bool {
         !matches!(self, ConfirmAction::DeleteIssue { .. })
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinearPickerContext {
-    Import,
-    Attach,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2569,6 +2638,7 @@ impl ImportSource {
 }
 
 pub use crate::dialog_state::{DialogField, DialogState};
+pub use crate::overlay::{Overlay, PickerPurpose};
 
 /// 3-way merge of the deleted list, keyed by id and delete time. An entry
 /// either side added since base is kept; one either side removed since base
@@ -2602,9 +2672,7 @@ fn merge_deleted_issues(
         }
         let mut kept = entry.clone();
         for linked_id in &file_entry.issue.linked_issues {
-            if !kept.issue.is_linked_to(linked_id) {
-                kept.issue.linked_issues.push(linked_id.clone());
-            }
+            kept.issue.add_link(linked_id);
         }
         merged.push(kept);
     }
@@ -2620,12 +2688,12 @@ fn merge_deleted_issues(
     merged
 }
 
-/// 3-way field merge: for each field, if file diverged from base but memory didn't,
-/// take the file value. If both diverged, memory wins.
 fn crossed_orchestrator_boundary(issue: &Issue, base: &Issue) -> bool {
     base.kind_change_resets_session(issue.kind)
 }
 
+/// 3-way field merge: for each field, if file diverged from base but memory didn't,
+/// take the file value. If both diverged, memory wins.
 fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     // Compile-time coverage guard: destructuring forces a build error when
     // `Issue` grows a field, so nobody can add one that silently falls through
@@ -2827,32 +2895,43 @@ pub enum MessageKind {
     Error,
 }
 
+/// The status bar message together with when it goes away, so a message
+/// can't be shown without its timer or keep a stale one.
+struct StatusMessage {
+    text: String,
+    kind: MessageKind,
+    expires_at: Instant,
+}
+
+/// Optional tools that are installed and set up on this machine. The same
+/// for every project. Each stays false until its startup check has come
+/// back, and a tool that isn't there never flips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tools {
+    pub linear: bool,
+    pub tuicr: bool,
+}
+
 pub struct App {
     pub projects: Vec<Project>,
     pub focused_project: ProjectId,
     pub focused_swimlane: usize,
     pub sidebar: Option<SidebarState>,
-    pub input_mode: InputMode,
+    /// What is open over the board, and so where key presses go.
+    pub overlay: Overlay,
     pub search_query: String,
-    pub confirm_message: Option<String>,
-    pub pending_confirm: Option<ConfirmAction>,
     /// Archives that stopped short and wait to be offered as a force archive
     /// once the board is back in Normal mode.
     pub queued_force_archives: Vec<(ProjectId, String, ForceRequired)>,
     /// Worktrees a prune kept because their plan couldn't be saved, waiting
     /// to be offered for removal anyway, like `queued_force_archives`.
     pub queued_force_prunes: Vec<(ProjectId, Vec<crate::prune::PruneTarget>)>,
-    /// Mode to go back to when the confirm prompt closes.
-    confirm_return_mode: InputMode,
     /// Done cards Ctrl+d could not clear, waiting the same way.
     pub queued_force_clears: Vec<(ProjectId, String, ForceRequired)>,
-    pub dialog: Option<DialogState>,
-    pub prune_dialog: Option<PruneDialogState>,
     pub should_quit: bool,
     pub close_window_requested: bool,
-    pub message: Option<(String, MessageKind)>,
-    pub message_set_at: Option<Instant>,
-    pub message_ttl: Duration,
+    /// Set with `show_message` and friends, read with `message()`.
+    message: Option<StatusMessage>,
     /// The last undoable action, cleared once undone.
     pub undo: Option<UndoEntry>,
     pub busy_count: usize,
@@ -2861,29 +2940,21 @@ pub struct App {
     /// quick actions don't blink in and out.
     pub busy_visible_since: Option<Instant>,
     pub spinner_tick: usize,
-    /// Issue IDs with a session launch currently in flight. Guards against
-    /// double-launch races from repeated keypresses.
-    pub launches_in_flight: HashSet<String>,
     /// Automatic agent work is paused (`automation::paused`), refreshed from
     /// the switch file on the state poll so a CLI `bork auto` shows up.
     pub agents_paused: bool,
-    /// Issue IDs whose in-flight launch was invalidated (session killed
-    /// mid-detection). The landing result's session id and setup flag are
-    /// discarded — the pane the detectors were watching is gone.
-    pub launches_invalidated: HashSet<String>,
-    pub linear_picker: Option<LinearPickerState>,
-    pub stack_details: Option<StackDetailsState>,
-    pub linear_picker_context: LinearPickerContext,
+    /// Change it through `begin_launch`, `invalidate_launch` and
+    /// `finish_launch`.
+    pub launches: HashMap<LaunchKey, Launch>,
+    /// Issues whose session is being killed so a saved edit can switch
+    /// agent or kind. They can't launch until the kill's result arrives, or
+    /// the launch would reattach to the session that is going away.
+    pub session_resets: HashSet<LaunchKey>,
+    /// The import picker's tab. Kept while the picker is closed, so it
+    /// reopens on the tab it was left on.
     pub picker_tab: ImportSource,
-    pub link_picker: Option<LinkPickerState>,
-    pub debug_inspector_json: Option<String>,
-    /// Popup title; the inspector also shows a mission's notes.
-    pub debug_inspector_title: String,
-    pub debug_inspector_scroll: usize,
-    /// The selected line while the popup shows mission notes, which Enter
-    /// follows to its card.
-    pub debug_inspector_cursor: Option<usize>,
     pub update_available: bool,
+    pub tools: Tools,
     /// Latest backup worker status; only warnings render.
     pub backup: crate::backup::schedule::BackupIndicator,
     /// A "back up now" is in flight (owns one `busy_count`).
@@ -2911,38 +2982,24 @@ impl App {
             focused_project: focused_id,
             focused_swimlane: 0,
             sidebar: None,
-            input_mode: InputMode::Normal,
+            overlay: Overlay::None,
             search_query: String::new(),
-            confirm_message: None,
-            pending_confirm: None,
             queued_force_archives: Vec::new(),
             queued_force_prunes: Vec::new(),
-            confirm_return_mode: InputMode::Normal,
             queued_force_clears: Vec::new(),
-            dialog: None,
-            prune_dialog: None,
             should_quit: false,
             close_window_requested: false,
             message: None,
-            message_set_at: None,
-            message_ttl: MESSAGE_TTL,
             undo: None,
             busy_count: 0,
             busy_visible_since: None,
             spinner_tick: 0,
-            launches_in_flight: HashSet::new(),
             agents_paused: crate::automation::paused(),
-            launches_invalidated: HashSet::new(),
-            linear_picker: None,
-            stack_details: None,
-            linear_picker_context: LinearPickerContext::Import,
+            launches: HashMap::new(),
+            session_resets: HashSet::new(),
             picker_tab: ImportSource::Linear,
-            link_picker: None,
-            debug_inspector_json: None,
-            debug_inspector_title: String::new(),
-            debug_inspector_scroll: 0,
-            debug_inspector_cursor: None,
             update_available: false,
+            tools: Tools::default(),
             backup: Default::default(),
             backup_manual_pending: false,
             backup_warning: None,
@@ -2959,11 +3016,8 @@ impl App {
     pub fn enable_sidebar(&mut self) {
         if self.projects.len() > 1 {
             self.sidebar = Some(SidebarState {
-                visible: false,
-                focused: false,
                 selected: 0,
                 swimlanes: vec![self.focused_project.clone()],
-                rename: None,
             });
         }
     }
@@ -3137,13 +3191,6 @@ impl App {
         self.find_project(&id).expect("active project not found")
     }
 
-    #[allow(dead_code)] // Core navigation accessor; actions currently go through context_project_mut
-    pub fn active_project_mut(&mut self) -> &mut Project {
-        let id = self.active_project_id();
-        self.find_project_mut(&id)
-            .expect("active project not found")
-    }
-
     pub fn action_context(&self) -> ActionContext {
         ActionContext {
             project_id: self.active_project_id(),
@@ -3179,6 +3226,19 @@ impl App {
         vec![self.focused_project.clone()]
     }
 
+    pub fn focus_swimlane(&mut self, lane: usize, query: &str) {
+        let Some(target_id) = self.visible_swimlanes().get(lane).cloned() else {
+            return;
+        };
+        let selected_lane = self.active_project().cursor.lane;
+        self.focused_swimlane = lane;
+        if let Some(project) = self.find_project_mut(&target_id) {
+            project.cursor.lane = selected_lane;
+            project.keep_selected_lane_visible();
+            project.clamp_row(query);
+        }
+    }
+
     pub fn visible_swimlane_count(&self) -> usize {
         if let Some(ref sidebar) = self.sidebar {
             if !sidebar.swimlanes.is_empty() {
@@ -3204,9 +3264,22 @@ impl App {
     }
 
     pub fn show_message_for(&mut self, msg: impl Into<String>, kind: MessageKind, ttl: Duration) {
-        self.message = Some((msg.into(), kind));
-        self.message_set_at = Some(Instant::now());
-        self.message_ttl = ttl;
+        self.message = Some(StatusMessage {
+            text: msg.into(),
+            kind,
+            expires_at: Instant::now() + ttl,
+        });
+    }
+
+    /// The status bar message, until it expires or is cleared.
+    pub fn message(&self) -> Option<(&str, MessageKind)> {
+        self.message
+            .as_ref()
+            .map(|message| (message.text.as_str(), message.kind))
+    }
+
+    pub fn clear_message(&mut self) {
+        self.message = None;
     }
 
     /// Fold a backup worker report in. A new failure from a real check goes
@@ -3312,7 +3385,7 @@ impl App {
     fn finish_manual_backup(&mut self) {
         if self.backup_manual_pending {
             self.backup_manual_pending = false;
-            self.busy_count = self.busy_count.saturating_sub(1);
+            self.end_busy();
         }
     }
 
@@ -3336,14 +3409,14 @@ impl App {
     }
 
     pub fn clear_expired_message(&mut self) -> bool {
-        if let Some(set_at) = self.message_set_at {
-            if set_at.elapsed() >= self.message_ttl {
-                self.message = None;
-                self.message_set_at = None;
-                return true;
-            }
+        let expired = self
+            .message
+            .as_ref()
+            .is_some_and(|message| Instant::now() >= message.expires_at);
+        if expired {
+            self.message = None;
         }
-        false
+        expired
     }
 
     /// Increment the busy counter and start (or extend) the spinner's
@@ -3351,21 +3424,54 @@ impl App {
     /// directly so quick actions still show the spinner long enough to
     /// register visually.
     pub fn begin_busy(&mut self) {
-        if self.busy_count == 0 && self.busy_visible_since.is_none() {
-            self.busy_visible_since = Some(Instant::now());
-        }
+        self.show_spinner();
         self.busy_count += 1;
     }
 
-    /// Mark an issue's in-flight launch as invalidated (its session was
-    /// killed mid-detection), so the landing handler drops the result's
-    /// session id and setup flag. Guarded on the launch actually being in
-    /// flight — an unconditional insert would leave a stale entry that
-    /// poisons the issue's next launch.
-    pub fn invalidate_inflight_launch(&mut self, issue_id: &str) {
-        if self.launches_in_flight.contains(issue_id) {
-            self.launches_invalidated.insert(issue_id.to_string());
+    pub fn end_busy(&mut self) {
+        self.busy_count = self.busy_count.saturating_sub(1);
+    }
+
+    fn show_spinner(&mut self) {
+        if !self.is_busy() && self.busy_visible_since.is_none() {
+            self.busy_visible_since = Some(Instant::now());
         }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy_count > 0 || !self.launches.is_empty()
+    }
+
+    /// Record a launch about to start. False when the issue is already
+    /// launching or its session is being reset, and the caller must not
+    /// start one.
+    pub fn begin_launch(&mut self, key: LaunchKey, popup_title: String, open_popup: bool) -> bool {
+        if self.launches.contains_key(&key) || self.session_resets.contains(&key) {
+            return false;
+        }
+        self.show_spinner();
+        self.launches.insert(
+            key,
+            Launch::Running {
+                popup_title,
+                open_popup,
+            },
+        );
+        true
+    }
+
+    pub fn invalidate_launch(&mut self, project_id: &ProjectId, issue_id: &str) {
+        if let Some(launch) = self.launches.get_mut(&LaunchKey::new(project_id, issue_id)) {
+            *launch = Launch::Invalidated;
+        }
+    }
+
+    pub fn finish_launch(&mut self, key: &LaunchKey) -> Option<Launch> {
+        self.launches.remove(key)
+    }
+
+    pub fn is_launching(&self, key: &LaunchKey) -> bool {
+        self.launches.contains_key(key)
     }
 
     pub fn github_loading_visible(&self) -> bool {
@@ -3379,7 +3485,7 @@ impl App {
     /// background action is in flight, and for at least `BUSY_MIN_VISIBLE`
     /// after the last one finishes.
     pub fn is_busy_visible(&self) -> bool {
-        if self.busy_count > 0 {
+        if self.is_busy() {
             return true;
         }
         match self.busy_visible_since {
@@ -3392,7 +3498,7 @@ impl App {
     /// new work is in flight. Returns `true` if state changed (and the UI
     /// should redraw to hide the spinner).
     pub fn tick_busy_visibility(&mut self) -> bool {
-        if self.busy_count == 0 {
+        if !self.is_busy() {
             if let Some(started) = self.busy_visible_since {
                 if started.elapsed() >= BUSY_MIN_VISIBLE {
                     self.busy_visible_since = None;
@@ -3434,41 +3540,24 @@ impl App {
             p.default_agent(),
             crate::ops::default_agent_mode(&p.config, p.default_agent()),
             p.available_agents.clone(),
-            p.linear_available,
+            self.tools.linear,
             github_available,
         );
         state.target_column = Some(column);
-        self.dialog = Some(state);
-        self.input_mode = InputMode::Dialog;
+        self.overlay = Overlay::Dialog(Box::new(state));
     }
 
-    pub fn open_edit_dialog(&mut self, issue: &Issue, index: usize, ctx: &ActionContext) {
+    /// `lost_sessions` is filled in afterwards by `handler::open_edit_dialog`.
+    pub fn open_edit_dialog(&mut self, issue: &Issue, _index: usize, ctx: &ActionContext) {
         let p = self.context_project(ctx);
         let github_available = p.can_browse_github() || issue.has_pr();
-        let live = &p.live;
-        let mut dialog = DialogState::from_issue(
+        let dialog = DialogState::from_issue(
             issue,
-            index,
             p.available_agents.clone(),
-            p.linear_available,
+            self.tools.linear,
             github_available,
-            live,
         );
-        dialog.lost_sessions = issue
-            .sessions
-            .iter()
-            .filter(|(agent, sid)| {
-                !crate::external::agent::provider(**agent).has_session(&p.config.project_root, sid)
-            })
-            .map(|(agent, sid)| (*agent, sid.clone()))
-            .collect();
-        self.dialog = Some(dialog);
-        self.input_mode = InputMode::Dialog;
-    }
-
-    pub fn close_dialog(&mut self) {
-        self.dialog = None;
-        self.input_mode = InputMode::Normal;
+        self.overlay = Overlay::Dialog(Box::new(dialog));
     }
 
     pub fn open_prune_dialog(&mut self, ctx: &ActionContext) {
@@ -3477,80 +3566,69 @@ impl App {
             self.set_message("No worktrees to prune");
             return;
         }
-        self.prune_dialog = Some(PruneDialogState::new(ctx.project_id.clone(), candidates));
-        self.input_mode = InputMode::PruneDialog;
+        self.overlay =
+            Overlay::PruneDialog(PruneDialogState::new(ctx.project_id.clone(), candidates));
     }
 
-    pub fn close_prune_dialog(&mut self) {
-        self.prune_dialog = None;
-        self.input_mode = InputMode::Normal;
-    }
-
+    /// Open the picker to create a card from what is picked.
     pub fn open_import_picker(&mut self, ctx: &ActionContext) {
-        self.open_import_picker_with_context(LinearPickerContext::Import, ctx);
+        let tabs = Self::import_tabs(self.context_project(ctx));
+        if self.choose_picker_tab(&tabs) {
+            self.show_picker(PickerPurpose::Import);
+        }
     }
 
-    pub fn open_import_picker_with_context(
-        &mut self,
-        context: LinearPickerContext,
-        ctx: &ActionContext,
-    ) {
-        let tabs = self.picker_tabs_for(self.context_project(ctx), context);
+    /// Open the picker over the issue dialog, to attach what is picked to it.
+    pub fn open_attach_picker(&mut self, ctx: &ActionContext) {
+        let Overlay::Dialog(dialog) = &self.overlay else {
+            return;
+        };
+        let projects_allowed = dialog.kind.links_linear_projects();
+        let tabs = Self::picker_tabs_for(self.context_project(ctx), projects_allowed);
+        if !self.choose_picker_tab(&tabs) {
+            return;
+        }
+        if let Some(dialog) = self.take_dialog() {
+            self.show_picker(PickerPurpose::Attach(dialog));
+        }
+    }
+
+    /// Keep the remembered tab when it has something to pick, else move to
+    /// the first that does. False, with a warning, when none does.
+    fn choose_picker_tab(&mut self, tabs: &[ImportSource]) -> bool {
         let Some(&first_tab) = tabs.first() else {
-            if self.context_project(ctx).linear_available {
+            if self.tools.linear {
                 self.set_warning("No issues loaded yet");
             } else {
                 self.set_warning("No import sources available");
             }
-            return;
+            return false;
         };
-
         if !tabs.contains(&self.picker_tab) {
             self.picker_tab = first_tab;
         }
+        true
+    }
 
+    fn show_picker(&mut self, purpose: PickerPurpose) {
         self.message = None;
-        self.linear_picker_context = context;
-        self.linear_picker = Some(LinearPickerState {
+        self.overlay = Overlay::ImportPicker(LinearPickerState {
             search: String::new(),
             selected: 0,
+            purpose,
             linear_filter: LinearIssueFilter::default(),
         });
-        self.input_mode = InputMode::LinearPicker;
-    }
-
-    #[cfg(test)]
-    pub fn open_linear_picker(&mut self, ctx: &ActionContext) {
-        self.open_import_picker_with_context(LinearPickerContext::Import, ctx);
-    }
-
-    pub fn open_linear_picker_with_context(
-        &mut self,
-        context: LinearPickerContext,
-        ctx: &ActionContext,
-    ) {
-        self.open_import_picker_with_context(context, ctx);
-    }
-
-    pub fn close_linear_picker(&mut self) {
-        self.linear_picker = None;
-        if self.linear_picker_context == LinearPickerContext::Attach && self.dialog.is_some() {
-            self.input_mode = InputMode::Dialog;
-        } else {
-            self.input_mode = InputMode::Normal;
-        }
-        self.linear_picker_context = LinearPickerContext::Import;
     }
 
     pub fn filtered_linear_issues(&self) -> Vec<&LinearIssue> {
-        let Some(picker) = &self.linear_picker else {
+        let Some(picker) = self.import_picker() else {
             return Vec::new();
         };
         self.active_project().filtered_linear_issues(picker)
     }
 
     pub fn filtered_linear_projects(&self) -> Vec<&LinearProject> {
-        let Some(picker) = &self.linear_picker else {
+        let Some(picker) = self.import_picker() else {
             return Vec::new();
         };
         self.active_project().filtered_linear_projects(picker)
@@ -3558,23 +3636,30 @@ impl App {
 
     /// Tabs the open picker can show, in display order.
     pub fn picker_tabs(&self) -> Vec<ImportSource> {
-        self.picker_tabs_for(self.active_project(), self.linear_picker_context)
+        let Some(picker) = self.import_picker() else {
+            return Vec::new();
+        };
+        match &picker.purpose {
+            PickerPurpose::Import => Self::import_tabs(self.active_project()),
+            PickerPurpose::Attach(dialog) => {
+                Self::picker_tabs_for(self.active_project(), dialog.kind.links_linear_projects())
+            }
+        }
+    }
+
+    /// Importing also offers the repo's GitHub issues, next to its PRs.
+    /// Attaching one goes through the CLI (`bork integration attach-gh`).
+    fn import_tabs(project: &Project) -> Vec<ImportSource> {
+        let mut tabs = Self::picker_tabs_for(project, true);
+        if let Some(prs) = tabs.iter().position(|tab| *tab == ImportSource::GitHub) {
+            tabs.insert(prs + 1, ImportSource::GitHubIssue);
+        }
+        tabs
     }
 
     /// Sources with something to pick. Projects can only be attached from an
     /// orchestrator's dialog, since only orchestrators carry project links.
-    fn picker_tabs_for(
-        &self,
-        project: &Project,
-        context: LinearPickerContext,
-    ) -> Vec<ImportSource> {
-        let projects_allowed = match context {
-            LinearPickerContext::Import => true,
-            LinearPickerContext::Attach => self
-                .dialog
-                .as_ref()
-                .is_some_and(|d| d.kind.links_linear_projects()),
-        };
+    fn picker_tabs_for(project: &Project, projects_allowed: bool) -> Vec<ImportSource> {
         let mut tabs = Vec::new();
         if !project.live.linear_issues.is_empty() {
             tabs.push(ImportSource::Linear);
@@ -3584,44 +3669,34 @@ impl App {
         }
         if project.can_browse_github() {
             tabs.push(ImportSource::GitHub);
-            // Issues import is pick-from-scratch work, so the tab is only in
-            // the import context; attaching a GitHub issue goes through the
-            // CLI (`bork integration attach-gh`).
-            if context == LinearPickerContext::Import {
-                tabs.push(ImportSource::GitHubIssue);
-            }
         }
         tabs
     }
 
     pub fn filtered_github_prs(&self) -> Vec<GithubPickerEntry<'_>> {
-        let Some(picker) = &self.linear_picker else {
+        let Some(picker) = self.import_picker() else {
             return Vec::new();
         };
         let project = self.active_project();
         let mut prs = project.filtered_github_prs(picker);
-        if self.linear_picker_context == LinearPickerContext::Attach {
-            if let Some(dialog) = &self.dialog {
-                let mut attached: HashSet<u32> =
-                    dialog.github_prs.iter().map(|pr| pr.number).collect();
-                if let Some(stack) = project
-                    .live
-                    .github_stacks
-                    .iter()
-                    .find(|stack| Some(stack.number) == dialog.github_stack)
-                {
-                    attached.extend(stack.pull_requests.iter().map(|pr| pr.number));
-                }
-                prs.sort_by_key(|pr| {
-                    (!attached.contains(&pr.number), std::cmp::Reverse(pr.number))
-                });
+        if let PickerPurpose::Attach(dialog) = &picker.purpose {
+            let mut attached: HashSet<u32> = dialog.github_prs.iter().map(|pr| pr.number).collect();
+            if let Some(stack) = project
+                .live
+                .github_stacks
+                .iter()
+                .find(|stack| Some(stack.number) == dialog.github_stack)
+            {
+                attached.extend(stack.pull_requests.iter().map(|pr| pr.number));
             }
+            // Stable, so each group keeps the newest-first order.
+            prs.sort_by_key(|pr| !attached.contains(&pr.number));
         }
         prs
     }
 
     pub fn filtered_github_issues(&self) -> Vec<&GithubIssueSummary> {
-        let Some(picker) = &self.linear_picker else {
+        let Some(picker) = self.import_picker() else {
             return Vec::new();
         };
         self.active_project().filtered_github_issues(picker)
@@ -3632,67 +3707,13 @@ impl App {
             .filtered_github_prs()
             .iter()
             .position(|pr| pr.number == number);
-        if let (Some(picker), Some(selected)) = (&mut self.linear_picker, selected) {
+        if let (Some(picker), Some(selected)) = (self.import_picker_mut(), selected) {
             picker.selected = selected;
         }
     }
 
-    pub fn open_help(&mut self) {
-        self.input_mode = InputMode::Help;
-    }
-
-    pub fn close_help(&mut self) {
-        self.input_mode = InputMode::Normal;
-    }
-
-    pub fn open_debug_inspector(&mut self, json: String) {
-        self.open_text_popup("Debug: Issue".into(), json);
-    }
-
-    /// Show `text` in the scrollable inspector popup under `title`.
-    pub fn open_text_popup(&mut self, title: String, text: String) {
-        self.debug_inspector_title = title;
-        self.debug_inspector_json = Some(text);
-        self.debug_inspector_scroll = 0;
-        self.debug_inspector_cursor = None;
-        self.input_mode = InputMode::DebugInspector;
-    }
-
-    pub fn close_debug_inspector(&mut self) {
-        self.debug_inspector_json = None;
-        self.debug_inspector_scroll = 0;
-        self.debug_inspector_cursor = None;
-        self.input_mode = InputMode::Normal;
-    }
-
-    pub fn debug_inspector_line_count(&self) -> usize {
-        self.debug_inspector_json
-            .as_ref()
-            .map(|j| j.lines().count())
-            .unwrap_or(0)
-    }
-
-    pub fn start_confirm(&mut self, message: String, action: ConfirmAction) {
-        self.confirm_return_mode = self.input_mode;
-        self.input_mode = InputMode::Confirm;
-        self.confirm_message = Some(message);
-        self.pending_confirm = Some(action);
-    }
-
-    pub fn cancel_confirm(&mut self) {
-        self.input_mode = self.confirm_return_mode;
-        self.confirm_message = None;
-        self.pending_confirm = None;
-    }
-
-    pub fn take_confirm_action(&mut self) -> Option<ConfirmAction> {
-        self.input_mode = self.confirm_return_mode;
-        self.confirm_message = None;
-        self.pending_confirm.take()
-    }
-
     pub fn start_search(&mut self) {
-        self.input_mode = InputMode::Search;
+        self.overlay = Overlay::Search;
     }
 
     pub fn search_push_char(&mut self, c: char, ctx: &ActionContext) {
@@ -3705,7 +3726,7 @@ impl App {
 
     pub fn search_delete_char(&mut self, ctx: &ActionContext) {
         if self.search_query.is_empty() {
-            self.cancel_search(ctx);
+            self.cancel_search();
             return;
         }
         self.search_query.pop();
@@ -3715,16 +3736,12 @@ impl App {
         p.focus_first_match(&query);
     }
 
-    pub fn confirm_search(&mut self) {
-        self.input_mode = InputMode::Normal;
-    }
-
-    pub fn cancel_search(&mut self, _ctx: &ActionContext) {
+    pub fn cancel_search(&mut self) {
         self.search_query.clear();
         for project in &mut self.projects {
             project.clamp_all_rows("");
         }
-        self.input_mode = InputMode::Normal;
+        self.close_overlay();
     }
 
     pub fn clear_search(&mut self, ctx: &ActionContext) {
@@ -3815,17 +3832,16 @@ impl App {
             }
         }
         let project_root = self.project().config.project_root.clone();
-        if let Err(error) = crate::config::set_config_value(
-            &project_root,
-            true,
-            "show_done_column",
-            &show.to_string(),
-        ) {
+        let key = crate::config::find_config_key("show_done_column")
+            .expect("show_done_column is a config key");
+        if let Err(error) =
+            crate::config::set_config_value(&project_root, true, key, &show.to_string())
+        {
             self.set_warning(format!("Couldn't save the Done column choice: {error}"));
         }
     }
 
-    pub fn toggle_attention_filter(&mut self, _ctx: &ActionContext) {
+    pub fn toggle_attention_filter(&mut self) {
         if self.attention_filter_active() {
             self.set_attention_filter(false);
             return;
@@ -3858,25 +3874,19 @@ impl App {
             return;
         };
         let anchor_id = issue.id.clone();
-        self.link_picker = Some(LinkPickerState {
+        self.overlay = Overlay::LinkPicker(LinkPickerState {
             anchor_id,
             search: String::new(),
             selected: 0,
-            purpose: PickerPurpose::Link,
+            purpose: LinkPurpose::Link,
         });
-        self.input_mode = InputMode::LinkPicker;
-    }
-
-    pub fn close_link_picker(&mut self) {
-        self.link_picker = None;
-        self.input_mode = InputMode::Normal;
     }
 
     /// Candidates for the picker, filtered by its search (matches id or
     /// title), each with whether the anchor already has it: every other issue
     /// in the anchor's project for links, the open missions for missions.
     pub fn link_picker_candidates(&self) -> Vec<(String, String, bool)> {
-        let Some(picker) = &self.link_picker else {
+        let Some(picker) = self.link_picker() else {
             return Vec::new();
         };
         let project = self.active_project();
@@ -3891,7 +3901,7 @@ impl App {
                 || i.title.to_lowercase().contains(&query)
         };
 
-        if let PickerPurpose::Mission { issue_ids } = &picker.purpose {
+        if let LinkPurpose::Mission { issue_ids } = &picker.purpose {
             let targets: Vec<&Issue> = project
                 .issues
                 .iter()
@@ -3924,7 +3934,7 @@ impl App {
 
     pub fn link_picker_move_down(&mut self) {
         let count = self.link_picker_candidates().len();
-        if let Some(picker) = &mut self.link_picker {
+        if let Some(picker) = self.link_picker_mut() {
             if picker.selected + 1 < count {
                 picker.selected += 1;
             }
@@ -3932,20 +3942,20 @@ impl App {
     }
 
     pub fn link_picker_move_up(&mut self) {
-        if let Some(picker) = &mut self.link_picker {
+        if let Some(picker) = self.link_picker_mut() {
             picker.selected = picker.selected.saturating_sub(1);
         }
     }
 
     pub fn link_picker_push_char(&mut self, c: char) {
-        if let Some(picker) = &mut self.link_picker {
+        if let Some(picker) = self.link_picker_mut() {
             picker.search.push(c);
             picker.selected = 0;
         }
     }
 
     pub fn link_picker_delete_char(&mut self) {
-        if let Some(picker) = &mut self.link_picker {
+        if let Some(picker) = self.link_picker_mut() {
             picker.search.pop();
             picker.selected = 0;
         }
@@ -3957,7 +3967,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::config::DEFAULT_DONE_SESSION_TTL;
+    use crate::test_support::{test_config, test_config_named, test_issue, test_issue_titled};
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
 
     mod activity;
@@ -3965,43 +3975,6 @@ mod tests {
     mod fork;
     mod linear_start;
     mod missions;
-
-    fn test_config() -> AppConfig {
-        AppConfig {
-            project_name: "bork".into(),
-            project_root: PathBuf::from("/tmp/test-bork"),
-            agent_kind: AgentKind::OpenCode,
-            agent_mode: None,
-            default_prompt: None,
-            review_prompt: None,
-            stack_review_prompt: None,
-            orchestrator_prompt: None,
-            mission_prompt: None,
-            setup_script: None,
-            teardown_script: None,
-            session_kill_script: None,
-            base_branch: "main".to_string(),
-            base_fetch_interval_secs: 900,
-            done_session_ttl: DEFAULT_DONE_SESSION_TTL,
-            done_card_ttl: 0,
-            done_worktree_ttl: 0,
-            show_done_column: true,
-            missions_column: false,
-            debug: false,
-            auto_import_reviews: true,
-            auto_import_draft_prs: false,
-            auto_import_authored_prs: true,
-            trunk_merge_queue: false,
-            agents_allowlist: None,
-            prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
-            auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
-            keep_deleted_days: crate::config::DEFAULT_KEEP_DELETED_DAYS,
-            cloud_agents: false,
-            popup_max_width_cols: crate::config::DEFAULT_POPUP_MAX_WIDTH_COLS,
-            agent_launch: std::collections::HashMap::new(),
-            hooks: std::collections::BTreeMap::new(),
-        }
-    }
 
     #[test]
     fn background_project_uses_its_own_agent_allowlist() {
@@ -4039,21 +4012,6 @@ mod tests {
             project.config.agent_mode,
             Some(crate::types::AgentMode::Build)
         );
-    }
-
-    fn test_issue(id: &str, column: Column) -> Issue {
-        Issue::new(
-            id,
-            format!("Test issue {}", id),
-            column,
-            AgentKind::OpenCode,
-        )
-    }
-
-    fn test_issue_titled(id: &str, title: &str, column: Column) -> Issue {
-        let mut issue = test_issue(id, column);
-        issue.title = title.to_string();
-        issue
     }
 
     #[test]
@@ -4442,9 +4400,8 @@ mod tests {
         // Turning it on with nothing actionable would blank the board, which
         // reads as data loss rather than good news.
         let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
-        let ctx = app.action_context();
 
-        app.toggle_attention_filter(&ctx);
+        app.toggle_attention_filter();
 
         assert!(!app.project().attention_filter);
     }
@@ -4459,17 +4416,16 @@ mod tests {
         ]);
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
         assert!(app.project_mut().select_issue("bork-4", ""));
-        let ctx = app.action_context();
         let selected = |app: &App| app.project().selected_issue("").unwrap().id.clone();
         assert_eq!(selected(&app), "bork-4");
 
-        app.toggle_attention_filter(&ctx);
+        app.toggle_attention_filter();
         assert_eq!(selected(&app), "bork-4");
 
         app.project_mut().move_selection_up();
         assert_eq!(selected(&app), "bork-2");
 
-        app.toggle_attention_filter(&ctx);
+        app.toggle_attention_filter();
         assert!(!app.project().attention_filter);
         assert_eq!(selected(&app), "bork-2");
     }
@@ -4479,9 +4435,8 @@ mod tests {
         let (mut app, ids) = attention_app(&["alpha", "beta"]);
         app.find_project_mut(&ids[0]).unwrap().live.user_prs = vec![test_pr(7, "feature")];
         app.sidebar.as_mut().unwrap().swimlanes = vec![ids[0].clone(), ids[1].clone()];
-        let ctx = app.action_context();
 
-        app.toggle_attention_filter(&ctx);
+        app.toggle_attention_filter();
 
         assert!(app.find_project(&ids[0]).unwrap().attention_filter);
         assert!(app.find_project(&ids[1]).unwrap().attention_filter);
@@ -4492,7 +4447,7 @@ mod tests {
         let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
         let ctx = app.action_context();
-        app.toggle_attention_filter(&ctx);
+        app.toggle_attention_filter();
         assert!(app.project().attention_filter);
 
         app.clear_search(&ctx);
@@ -4526,8 +4481,7 @@ mod tests {
 
         assert_eq!(app.visible_attention_count(), 2);
 
-        let ctx = app.action_context();
-        app.toggle_attention_filter(&ctx);
+        app.toggle_attention_filter();
 
         assert!(app.find_project(&ids[0]).unwrap().attention_filter);
         assert!(app.find_project(&ids[1]).unwrap().attention_filter);
@@ -4542,8 +4496,7 @@ mod tests {
 
         assert_eq!(app.visible_attention_count(), 0);
 
-        let ctx = app.action_context();
-        app.toggle_attention_filter(&ctx);
+        app.toggle_attention_filter();
 
         assert!(!app.attention_filter_active());
         assert!(!app.find_project(&ids[1]).unwrap().attention_filter);
@@ -4650,14 +4603,14 @@ mod tests {
 
         assert!(app.apply_backup_report(backup_report(backup_failure("a"), None, false)));
         assert_eq!(
-            app.message,
-            Some(("Backup failed: a".into(), MessageKind::Error))
+            app.message(),
+            Some(("Backup failed: a", MessageKind::Error))
         );
-        app.message = None;
+        app.clear_message();
 
         // The hourly check failing the same way stays quiet.
         assert!(!app.apply_backup_report(backup_report(backup_failure("a"), None, false)));
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
         assert_eq!(error_log(dir.path()).matches("backup failed: a").count(), 1);
 
         app.apply_backup_report(backup_report(backup_failure("b"), None, false));
@@ -4681,9 +4634,9 @@ mod tests {
         }));
 
         assert_eq!(
-            app.message,
+            app.message(),
             Some((
-                "Backup written. Could not record backup status: disk full".into(),
+                "Backup written. Could not record backup status: disk full",
                 MessageKind::Warning
             ))
         );
@@ -4695,7 +4648,7 @@ mod tests {
         assert_eq!(logged(dir.path()), 1);
 
         // The hourly run hitting the same problem stays quiet.
-        app.message = None;
+        app.clear_message();
         let scheduled = Report {
             indicator: BackupIndicator::Ok {
                 last_success_at: Some(1),
@@ -4704,7 +4657,7 @@ mod tests {
             ..Default::default()
         };
         app.apply_backup_report(scheduled.clone());
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
         assert_eq!(logged(dir.path()), 1);
 
         // A changed problem from a scheduled run flashes and logs once.
@@ -4713,9 +4666,9 @@ mod tests {
             ..scheduled
         });
         assert_eq!(
-            app.message,
+            app.message(),
             Some((
-                "Backup done, but could not record backup status: read-only".into(),
+                "Backup done, but could not record backup status: read-only",
                 MessageKind::Warning
             ))
         );
@@ -4746,12 +4699,12 @@ mod tests {
 
         assert!(app.apply_backup_report(backup_report(backup_failure("old"), None, true)));
         assert_eq!(app.backup, backup_failure("old"));
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
         assert_eq!(error_log(dir.path()), "");
 
         // The first real check failing the same way is not new either.
         app.apply_backup_report(backup_report(backup_failure("old"), None, false));
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
         assert_eq!(error_log(dir.path()), "");
     }
 
@@ -4771,21 +4724,21 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            app.message,
+            app.message(),
             Some((
-                "Backup skips 1 git repo with no remote: /p/plans/scratch".into(),
+                "Backup skips 1 git repo with no remote: /p/plans/scratch",
                 MessageKind::Warning
             ))
         );
 
         // The hourly check with the same list stays quiet.
-        app.message = None;
+        app.clear_message();
         app.apply_backup_report(Report {
             indicator: ok.clone(),
             local_only_repos: skipped.clone(),
             ..Default::default()
         });
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
 
         // A failure in between doesn't make the next success warn again.
         app.apply_backup_report(Report {
@@ -4795,13 +4748,13 @@ mod tests {
             },
             ..Default::default()
         });
-        app.message = None;
+        app.clear_message();
         app.apply_backup_report(Report {
             indicator: ok.clone(),
             local_only_repos: skipped.clone(),
             ..Default::default()
         });
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
 
         // `B` always says it.
         app.apply_backup_report(Report {
@@ -4811,9 +4764,9 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            app.message,
+            app.message(),
             Some((
-                "Backup written. Backup skips 1 git repo with no remote: /p/plans/scratch".into(),
+                "Backup written. Backup skips 1 git repo with no remote: /p/plans/scratch",
                 MessageKind::Warning
             ))
         );
@@ -4829,7 +4782,7 @@ mod tests {
 
         assert!(!app.backup_manual_pending);
         assert_eq!(app.busy_count, 0);
-        assert!(matches!(app.message, Some((_, MessageKind::Error))));
+        assert!(matches!(app.message(), Some((_, MessageKind::Error))));
     }
 
     #[test]
@@ -4849,10 +4802,7 @@ mod tests {
         ));
         assert!(!app.backup_manual_pending);
         assert_eq!(app.busy_count, 0);
-        assert_eq!(
-            app.message,
-            Some(("Backup written".into(), MessageKind::Info))
-        );
+        assert_eq!(app.message(), Some(("Backup written", MessageKind::Info)));
 
         // A manual failure shows the manual message, not a second flash.
         app.apply_backup_report(backup_report(
@@ -4862,8 +4812,8 @@ mod tests {
         ));
         assert_eq!(app.busy_count, 0);
         assert_eq!(
-            app.message,
-            Some(("Backup failed: tar failed".into(), MessageKind::Error))
+            app.message(),
+            Some(("Backup failed: tar failed", MessageKind::Error))
         );
     }
 
@@ -4910,7 +4860,6 @@ mod tests {
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
         app.project_mut().link_filter = Some("bork-1".into());
         app.project_mut().attention_filter = true;
-        app.input_mode = InputMode::Normal;
         let ctx = app.action_context();
         assert!(footer_text(&app).contains("linked: bork-1"));
 
@@ -4938,8 +4887,8 @@ mod tests {
             test_pr(9, "third"),
         ];
         app.project_mut().attention_filter = true;
-        app.project_mut().selected_column = Column::CodeReview.index();
-        app.project_mut().selected_row[Column::CodeReview.index()] = 1;
+        app.project_mut().cursor.lane = Column::CodeReview.index();
+        app.project_mut().cursor.rows[Column::CodeReview.index()] = 1;
         assert_eq!(app.project().selected_issue("").unwrap().id, "bork-2");
 
         app.project_mut().keep_selection("", |project| {
@@ -4954,7 +4903,7 @@ mod tests {
         let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
         app.project_mut().attention_filter = true;
-        app.project_mut().selected_column = Column::CodeReview.index();
+        app.project_mut().cursor.lane = Column::CodeReview.index();
 
         app.project_mut().keep_selection("", |project| {
             project.live.user_prs[0].checks = Some(ChecksStatus::Pending);
@@ -5655,6 +5604,35 @@ mod tests {
     }
 
     #[test]
+    fn a_pruned_worktree_is_not_reassigned_from_the_stale_poll_cache() {
+        use crate::prune::{PruneOutcome, PruneResult, RemoveOutcome};
+
+        let mut issue = test_issue("bork-8", Column::InProgress);
+        issue.worktree = Some("bork-8-init-cli".into());
+        let mut app = test_app(vec![issue]);
+        let project = app.project_mut();
+        project
+            .live
+            .worktree_branches
+            .insert("bork-8-init-cli".into(), "bork-8/init-cli".into());
+        project.move_issue_to_column(0, Column::Done);
+
+        let outcome = PruneOutcome {
+            results: vec![PruneResult {
+                worktree: "bork-8-init-cli".into(),
+                outcome: RemoveOutcome::Removed,
+            }],
+        };
+        project.apply_prune_outcome(&outcome, 1_700_000_000);
+        project.auto_assign_worktrees();
+
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.worktree, None);
+        assert_eq!(issue.pruned_at, Some(1_700_000_000));
+        assert_eq!(app.project().last_prune_at, Some(1_700_000_000));
+    }
+
+    #[test]
     fn test_auto_assign_clears_pruned_at() {
         let mut issue = test_issue("bork-8", Column::InProgress);
         issue.pruned_at = Some(1_700_000_000);
@@ -5814,23 +5792,6 @@ mod tests {
         let app = test_app(vec![test_issue("bork-1", Column::InProgress)]);
         // worktree is already None, should not count as changed
         assert!(app.project().issues[0].worktree.is_none());
-    }
-
-    #[test]
-    fn test_worktree_for_returns_persisted_value() {
-        let mut issue = test_issue("bork-1", Column::InProgress);
-        issue.worktree = Some("bork-1-custom".into());
-        let app = test_app(vec![issue]);
-        assert_eq!(
-            app.project().worktree_for(&app.project().issues[0]),
-            Some("bork-1-custom")
-        );
-    }
-
-    #[test]
-    fn test_worktree_for_returns_none_when_unset() {
-        let app = test_app(vec![test_issue("bork-1", Column::InProgress)]);
-        assert_eq!(app.project().worktree_for(&app.project().issues[0]), None);
     }
 
     // ================================================================
@@ -6282,7 +6243,7 @@ mod tests {
         app.project_mut().github_available = true;
         let ctx = app.action_context();
         app.open_import_picker(&ctx);
-        assert_eq!(app.input_mode, InputMode::LinearPicker);
+        assert_eq!(app.input_mode(), InputMode::LinearPicker);
         assert_eq!(app.picker_tab, ImportSource::GitHub);
     }
 
@@ -6642,7 +6603,7 @@ mod tests {
     fn dialog_claude_mode_cycles_plan_build_yolo() {
         let mut d = claude_dialog();
         assert_eq!(d.agent_mode, crate::types::AgentMode::Plan);
-        d.focused_field = 2; // Mode field (Kind, Agent, Mode)
+        d.focused = DialogField::Mode;
         d.push_char(' ');
         assert_eq!(d.agent_mode, crate::types::AgentMode::Build);
         d.push_char(' ');
@@ -6654,7 +6615,7 @@ mod tests {
     #[test]
     fn dialog_opencode_mode_cycles_plan_build_only() {
         let mut d = opencode_dialog();
-        d.focused_field = 2; // Mode field (Kind, Agent, Mode)
+        d.focused = DialogField::Mode;
         d.push_char(' ');
         assert_eq!(d.agent_mode, crate::types::AgentMode::Build);
         d.push_char(' ');
@@ -6666,7 +6627,7 @@ mod tests {
     #[test]
     fn dialog_codex_mode_cycles_plan_build_yolo() {
         let mut d = codex_dialog();
-        d.focused_field = 2; // Mode field (Kind, Agent, Mode)
+        d.focused = DialogField::Mode;
         d.push_char(' ');
         assert_eq!(d.agent_mode, crate::types::AgentMode::Build);
         d.push_char(' ');
@@ -6678,7 +6639,7 @@ mod tests {
     #[test]
     fn dialog_mode_toggle_with_h_and_l_keys() {
         let mut d = claude_dialog();
-        d.focused_field = 2; // Mode field (Kind, Agent, Mode)
+        d.focused = DialogField::Mode;
         d.push_char('l');
         assert_eq!(d.agent_mode, crate::types::AgentMode::Build);
         d.push_char('h');
@@ -6704,7 +6665,7 @@ mod tests {
         // Start on Claude in Yolo, then cycle agents until we land on Pi.
         let mut d = claude_dialog();
         d.agent_mode = crate::types::AgentMode::Yolo;
-        d.focused_field = 1; // Agent field
+        d.focused = DialogField::Agent;
 
         for _ in 0..crate::types::AgentKind::ALL.len() {
             if d.agent_kind == crate::types::AgentKind::Pi {
@@ -6734,14 +6695,8 @@ mod tests {
         let mut issue = test_issue("bork-1", Column::Todo);
         issue.agent_kind = crate::types::AgentKind::Claude;
         issue.agent_mode = crate::types::AgentMode::Yolo;
-        let d = DialogState::from_issue(
-            &issue,
-            0,
-            crate::types::AgentKind::ALL.to_vec(),
-            false,
-            false,
-            &LiveState::default(),
-        );
+        let d =
+            DialogState::from_issue(&issue, crate::types::AgentKind::ALL.to_vec(), false, false);
         assert_eq!(d.agent_kind, crate::types::AgentKind::Claude);
         assert_eq!(d.agent_mode, crate::types::AgentMode::Yolo);
     }
@@ -6756,14 +6711,13 @@ mod tests {
             false,
         );
         assert_eq!(d.kind, IssueKind::Agentic);
-        // Agentic, no linear: Kind(0), Agent(1), Mode(2), Title(3)
-        assert_eq!(d.focused_field, 3);
+        assert_eq!(d.current_field(), DialogField::Title);
     }
 
     #[test]
     fn dialog_kind_h_l_move_and_clamp() {
         let mut d = opencode_dialog();
-        d.focused_field = 0; // Kind field
+        d.focused = DialogField::Kind;
         d.push_char('l');
         assert_eq!(d.kind, IssueKind::Orchestrator);
         d.push_char('l');
@@ -6814,20 +6768,7 @@ mod tests {
             imported: true,
             import_source: Some(PrImportSource::ReviewRequested),
         }];
-        let mut pr = test_pr(106, "linear-api-fallback");
-        pr.is_cross_repository = true;
-        let live = LiveState {
-            review_requested_prs: vec![pr],
-            ..Default::default()
-        };
-        let d = DialogState::from_issue(
-            &issue,
-            0,
-            crate::types::AgentKind::ALL.to_vec(),
-            false,
-            true,
-            &live,
-        );
+        let d = DialogState::from_issue(&issue, crate::types::AgentKind::ALL.to_vec(), false, true);
         assert_eq!(d.github_prs.len(), 1);
         assert_eq!(d.github_prs[0].number, 106);
     }
@@ -6836,15 +6777,8 @@ mod tests {
     fn dialog_from_orchestrator_issue_focuses_title() {
         let mut issue = test_issue("bork-1", Column::Todo);
         issue.kind = IssueKind::Orchestrator;
-        let d = DialogState::from_issue(
-            &issue,
-            0,
-            crate::types::AgentKind::ALL.to_vec(),
-            true,
-            true,
-            &LiveState::default(),
-        );
-        assert_eq!(d.ordered_fields()[d.focused_field], DialogField::Title);
+        let d = DialogState::from_issue(&issue, crate::types::AgentKind::ALL.to_vec(), true, true);
+        assert_eq!(d.current_field(), DialogField::Title);
     }
 
     #[test]
@@ -6856,8 +6790,7 @@ mod tests {
             false,
             false,
         );
-        // Agentic, no linear: Kind(0), Agent(1), Mode(2), Title(3), Prompt(4)
-        d.focused_field = 4;
+        d.focused = DialogField::Prompt;
 
         for c in "todo note".chars() {
             d.push_char(c);
@@ -6888,7 +6821,7 @@ mod tests {
     #[test]
     fn move_issue_right_from_todo_goes_to_in_progress() {
         let mut app = test_app(vec![test_issue("bork-1", Column::Todo)]);
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.lane = Column::Todo.index();
         app.project_mut().move_issue_right("");
         assert_eq!(app.project().issues[0].column, Column::InProgress);
     }
@@ -6896,7 +6829,7 @@ mod tests {
     #[test]
     fn move_issue_right_from_done_stays_in_done() {
         let mut app = test_app(vec![test_issue("bork-1", Column::Done)]);
-        app.project_mut().selected_column = 3;
+        app.project_mut().cursor.lane = Column::Done.index();
         app.project_mut().move_issue_right("");
         assert_eq!(app.project().issues[0].column, Column::Done);
     }
@@ -6904,7 +6837,7 @@ mod tests {
     #[test]
     fn move_issue_left_from_in_progress_goes_to_todo() {
         let mut app = test_app(vec![test_issue("bork-1", Column::InProgress)]);
-        app.project_mut().selected_column = 1;
+        app.project_mut().cursor.lane = Column::InProgress.index();
         app.project_mut().move_issue_left("");
         assert_eq!(app.project().issues[0].column, Column::Todo);
     }
@@ -6912,7 +6845,7 @@ mod tests {
     #[test]
     fn move_issue_to_done_sets_done_at() {
         let mut app = test_app(vec![test_issue("bork-1", Column::CodeReview)]);
-        app.project_mut().selected_column = 2;
+        app.project_mut().cursor.lane = Column::CodeReview.index();
         app.project_mut().move_issue_right("");
         assert_eq!(app.project().issues[0].column, Column::Done);
         assert!(app.project().issues[0].done_at.is_some());
@@ -6923,7 +6856,7 @@ mod tests {
         let mut issue = test_issue("bork-1", Column::Done);
         issue.done_at = Some(1700000000);
         let mut app = test_app(vec![issue]);
-        app.project_mut().selected_column = 3;
+        app.project_mut().cursor.lane = Column::Done.index();
         app.project_mut().move_issue_left("");
         assert_eq!(app.project().issues[0].column, Column::CodeReview);
         assert_eq!(app.project().issues[0].done_at, None);
@@ -6932,10 +6865,10 @@ mod tests {
     #[test]
     fn move_issue_within_non_done_columns_keeps_done_at_none() {
         let mut app = test_app(vec![test_issue("bork-1", Column::Todo)]);
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.lane = Column::Todo.index();
         app.project_mut().move_issue_right(""); // Todo -> InProgress
         assert_eq!(app.project().issues[0].done_at, None);
-        app.project_mut().selected_column = 1;
+        app.project_mut().cursor.lane = Column::InProgress.index();
         app.project_mut().move_issue_right(""); // InProgress -> CodeReview
         assert_eq!(app.project().issues[0].done_at, None);
     }
@@ -6991,7 +6924,7 @@ mod tests {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let mut app = test_app(vec![test_issue("bork-1", Column::CodeReview)]);
-        app.project_mut().selected_column = 2;
+        app.project_mut().cursor.lane = Column::CodeReview.index();
 
         let before = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -7702,22 +7635,14 @@ mod tests {
     // ================================================================
 
     #[test]
-    fn start_search_enters_search_mode() {
-        let mut app = test_app(vec![]);
-        assert_eq!(app.input_mode, InputMode::Normal);
-        app.start_search();
-        assert_eq!(app.input_mode, InputMode::Search);
-    }
-
-    #[test]
     fn start_search_preserves_existing_query() {
         let mut app = test_app(vec![]);
         app.search_query = "fix".to_string();
-        app.confirm_search();
-        assert_eq!(app.input_mode, InputMode::Normal);
+        app.close_overlay();
+        assert_eq!(app.input_mode(), InputMode::Normal);
 
         app.start_search();
-        assert_eq!(app.input_mode, InputMode::Search);
+        assert_eq!(app.input_mode(), InputMode::Search);
         assert_eq!(app.search_query, "fix", "/ should preserve existing query");
     }
 
@@ -7731,8 +7656,8 @@ mod tests {
         let ctx = app.action_context();
         app.start_search();
         app.search_push_char('f', &ctx);
-        app.confirm_search();
-        assert_eq!(app.input_mode, InputMode::Normal);
+        app.close_overlay();
+        assert_eq!(app.input_mode(), InputMode::Normal);
         assert_eq!(app.search_query, "f", "filter should remain after confirm");
     }
 
@@ -7747,8 +7672,8 @@ mod tests {
         app.start_search();
         app.search_push_char('f', &ctx);
         app.search_push_char('i', &ctx);
-        app.cancel_search(&ctx);
-        assert_eq!(app.input_mode, InputMode::Normal);
+        app.cancel_search();
+        assert_eq!(app.input_mode(), InputMode::Normal);
         assert!(app.search_query.is_empty());
     }
 
@@ -7822,18 +7747,18 @@ mod tests {
             test_issue_titled("bork-2", "Fix bug", Column::InProgress),
         ]);
         let ctx = app.action_context();
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.lane = Column::Todo.index();
         app.start_search();
         app.search_push_char('f', &ctx);
         app.search_push_char('i', &ctx);
         app.search_push_char('x', &ctx);
 
         assert_eq!(
-            app.project_mut().selected_column,
+            app.project_mut().cursor.lane,
             1,
             "should focus InProgress where the match is"
         );
-        assert_eq!(app.project().selected_row[1], 0);
+        assert_eq!(app.project().cursor.rows[1], 0);
     }
 
     #[test]
@@ -7843,13 +7768,13 @@ mod tests {
             test_issue_titled("bork-2", "Deploy fix", Column::Done),
         ]);
         let ctx = app.action_context();
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.lane = Column::Todo.index();
         app.start_search();
         app.search_push_char('d', &ctx);
         app.search_push_char('e', &ctx);
 
         assert_eq!(
-            app.project_mut().selected_column,
+            app.project_mut().cursor.lane,
             3,
             "should skip empty columns and focus Done"
         );
@@ -7862,12 +7787,12 @@ mod tests {
             test_issue_titled("bork-2", "Fix crash", Column::InProgress),
         ]);
         let ctx = app.action_context();
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.lane = Column::Todo.index();
         app.start_search();
         app.search_push_char('f', &ctx);
 
         assert_eq!(
-            app.project_mut().selected_column,
+            app.project_mut().cursor.lane,
             0,
             "Todo has a match so focus should be on first column with matches"
         );
@@ -7894,10 +7819,10 @@ mod tests {
         let mut app = test_app(vec![]);
         let ctx = app.action_context();
         app.start_search();
-        assert_eq!(app.input_mode, InputMode::Search);
+        assert_eq!(app.input_mode(), InputMode::Search);
 
         app.search_delete_char(&ctx);
-        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.input_mode(), InputMode::Normal);
         assert!(app.search_query.is_empty());
     }
 
@@ -7909,7 +7834,7 @@ mod tests {
         app.search_push_char('f', &ctx);
         app.search_delete_char(&ctx);
 
-        assert_eq!(app.input_mode, InputMode::Search);
+        assert_eq!(app.input_mode(), InputMode::Search);
         assert!(app.search_query.is_empty());
     }
 
@@ -7925,15 +7850,11 @@ mod tests {
         for c in "add f".chars() {
             app.search_push_char(c, &ctx);
         }
-        assert_eq!(app.project().selected_column, 0);
+        assert_eq!(app.project().cursor.column(), Some(Column::Todo));
 
         // Delete "f" — now "add" matches both columns
         app.search_delete_char(&ctx);
-        assert_eq!(
-            app.project().selected_column,
-            0,
-            "first match is still in Todo"
-        );
+        assert_eq!(app.project().cursor.lane, 0, "first match is still in Todo");
     }
 
     // ================================================================
@@ -7948,8 +7869,8 @@ mod tests {
             test_issue_titled("bork-3", "Add feature", Column::Todo),
         ]);
         let ctx = app.action_context();
-        app.project_mut().selected_column = 0;
-        app.project_mut().selected_row[0] = 2; // selecting "Add feature"
+        app.project_mut().cursor.lane = Column::Todo.index();
+        app.project_mut().cursor.rows[0] = 2; // selecting "Add feature"
 
         app.start_search();
         app.search_push_char('f', &ctx);
@@ -7961,7 +7882,7 @@ mod tests {
         let count = app.project().issues_in_column(Column::Todo, &q).len();
         assert_eq!(count, 2);
         assert!(
-            app.project_mut().selected_row[0] < count,
+            app.project_mut().cursor.rows[0] < count,
             "row should be clamped to valid range"
         );
     }
@@ -7970,8 +7891,8 @@ mod tests {
     fn search_clamps_row_to_zero_when_column_empty() {
         let mut app = test_app(vec![test_issue_titled("bork-1", "Fix login", Column::Todo)]);
         let ctx = app.action_context();
-        app.project_mut().selected_column = 0;
-        app.project_mut().selected_row[0] = 0;
+        app.project_mut().cursor.lane = Column::Todo.index();
+        app.project_mut().cursor.rows[0] = 0;
 
         app.start_search();
         app.search_push_char('z', &ctx);
@@ -7979,7 +7900,7 @@ mod tests {
 
         let q = app.search_query.clone();
         assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 0);
-        assert_eq!(app.project().selected_row[0], 0);
+        assert_eq!(app.project().cursor.rows[0], 0);
     }
 
     // ================================================================
@@ -7996,7 +7917,7 @@ mod tests {
 
         // Start search
         app.start_search();
-        assert_eq!(app.input_mode, InputMode::Search);
+        assert_eq!(app.input_mode(), InputMode::Search);
 
         // Type query
         app.search_push_char('f', &ctx);
@@ -8010,8 +7931,8 @@ mod tests {
         );
 
         // Confirm — filter stays, back to normal
-        app.confirm_search();
-        assert_eq!(app.input_mode, InputMode::Normal);
+        app.close_overlay();
+        assert_eq!(app.input_mode(), InputMode::Normal);
         assert_eq!(app.search_query, "fix");
         let q = app.search_query.clone();
         assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 1);
@@ -8041,8 +7962,8 @@ mod tests {
         assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 1);
 
         // Cancel — clears query, all issues back
-        app.cancel_search(&ctx);
-        assert_eq!(app.input_mode, InputMode::Normal);
+        app.cancel_search();
+        assert_eq!(app.input_mode(), InputMode::Normal);
         assert!(app.search_query.is_empty());
         assert_eq!(app.project().issues_in_column(Column::Todo, "").len(), 2);
     }
@@ -8060,7 +7981,7 @@ mod tests {
         app.search_push_char('f', &ctx);
         app.search_push_char('i', &ctx);
         app.search_push_char('x', &ctx);
-        app.confirm_search();
+        app.close_overlay();
         let q = app.search_query.clone();
         assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 2);
 
@@ -8092,12 +8013,12 @@ mod tests {
             test_issue_titled("bork-2", "Fix bug", Column::Todo),
             test_issue_titled("bork-3", "Fix crash", Column::Todo),
         ]);
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.lane = Column::Todo.index();
 
         app.search_query = "fix".to_string();
         let q = app.search_query.clone();
         app.project_mut().clamp_all_rows(&q);
-        app.project_mut().selected_row[0] = 0;
+        app.project_mut().cursor.rows[0] = 0;
 
         let q = app.search_query.clone();
         let issue = app
@@ -8106,7 +8027,7 @@ mod tests {
             .expect("should have selected issue");
         assert_eq!(issue.id, "bork-2", "first filtered result should be bork-2");
 
-        app.project_mut().selected_row[0] = 1;
+        app.project_mut().cursor.rows[0] = 1;
         let q = app.search_query.clone();
         let issue = app
             .project()
@@ -8124,12 +8045,12 @@ mod tests {
             test_issue_titled("bork-1", "Add feature", Column::Todo),
             test_issue_titled("bork-2", "Fix bug", Column::Todo),
         ]);
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.lane = Column::Todo.index();
 
         app.search_query = "fix".to_string();
         let q = app.search_query.clone();
         app.project_mut().clamp_all_rows(&q);
-        app.project_mut().selected_row[0] = 0;
+        app.project_mut().cursor.rows[0] = 0;
 
         let q = app.search_query.clone();
         let idx = app
@@ -8493,7 +8414,7 @@ mod tests {
         app.search_push_char('f', &ctx);
         app.search_push_char('i', &ctx);
         app.search_push_char('x', &ctx);
-        app.cancel_search(&ctx);
+        app.cancel_search();
 
         assert!(app.search_query.is_empty());
         let alpha = app.find_project(&alpha_id).unwrap();
@@ -8552,8 +8473,8 @@ mod tests {
             test_issue_titled("bork-2", "Add feature", Column::Todo),
             test_issue_titled("bork-3", "Fix crash", Column::Todo),
         ]);
-        app.project_mut().selected_column = 0;
-        app.project_mut().selected_row[0] = 0;
+        app.project_mut().cursor.lane = Column::Todo.index();
+        app.project_mut().cursor.rows[0] = 0;
         app.search_query = "fix".to_string();
         let q = app.search_query.clone();
         app.project_mut().clamp_all_rows(&q);
@@ -8561,12 +8482,12 @@ mod tests {
         // Only 2 "fix" results, move down once
         let q = app.search_query.clone();
         app.project_mut().move_selection_down(&q);
-        assert_eq!(app.project().selected_row[0], 1);
+        assert_eq!(app.project().cursor.rows[0], 1);
 
         // Moving down again should not go past the filtered count
         let q = app.search_query.clone();
         app.project_mut().move_selection_down(&q);
-        assert_eq!(app.project().selected_row[0], 1);
+        assert_eq!(app.project().cursor.rows[0], 1);
     }
 
     #[test]
@@ -8576,38 +8497,14 @@ mod tests {
             test_issue_titled("bork-2", "Add feature", Column::Todo),
             test_issue_titled("bork-3", "Fix crash", Column::Todo),
         ]);
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.lane = Column::Todo.index();
         app.search_query = "fix".to_string();
         let q = app.search_query.clone();
         app.project_mut().scroll_to_bottom(&q);
         assert_eq!(
-            app.project().selected_row[0],
+            app.project().cursor.rows[0],
             1,
             "should scroll to last filtered item (index 1 of 2 fix results)"
-        );
-    }
-
-    #[test]
-    fn focus_right_with_search_skips_empty_columns() {
-        let mut app = test_app(vec![
-            test_issue_titled("bork-1", "Fix login", Column::Todo),
-            test_issue_titled("bork-2", "Add feature", Column::InProgress),
-            test_issue_titled("bork-3", "Fix crash", Column::Done),
-        ]);
-        app.project_mut().selected_column = 0;
-        app.project_mut().selected_row[0] = 0;
-        app.search_query = "fix".to_string();
-        let q = app.search_query.clone();
-        app.project_mut().clamp_all_rows(&q);
-
-        // focus_right from the only "fix" in Todo should skip InProgress (no fix matches)
-        // and land in Done
-        let q = app.search_query.clone();
-        app.project_mut().focus_right(&q);
-        assert_eq!(
-            app.project().selected_column,
-            3,
-            "should skip InProgress (no fix match) and land in Done"
         );
     }
 
@@ -8621,7 +8518,6 @@ mod tests {
             identifier: identifier.to_string(),
             title: title.to_string(),
             url: format!("https://linear.app/test/issue/{}", identifier),
-            branch_name: format!("{}-slug", identifier.to_lowercase()),
             priority: 2,
             state_name: "In Progress".to_string(),
             team_key: "TEST".to_string(),
@@ -8629,42 +8525,55 @@ mod tests {
     }
 
     #[test]
+    fn a_project_added_after_the_tool_check_still_offers_linear() {
+        let mut app = test_app(vec![]);
+        app.tools.linear = true;
+        app.add_background_project(test_config_named("later"), AppState::default());
+        app.focused_project = app.projects[1].id();
+
+        let ctx = app.action_context();
+        app.open_dialog(&ctx);
+
+        assert!(app.dialog().unwrap().linear_available);
+    }
+
+    #[test]
     fn open_linear_picker_requires_issues() {
         let mut app = test_app(vec![]);
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues = vec![];
 
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
-        assert_eq!(app.input_mode, InputMode::Normal);
-        assert!(app.linear_picker.is_none());
+        app.open_import_picker(&ctx);
+        assert_eq!(app.input_mode(), InputMode::Normal);
+        assert!(app.import_picker().is_none());
     }
 
     #[test]
     fn open_linear_picker_with_issues() {
         let mut app = test_app(vec![]);
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues =
             vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
 
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
-        assert_eq!(app.input_mode, InputMode::LinearPicker);
-        assert!(app.linear_picker.is_some());
+        app.open_import_picker(&ctx);
+        assert_eq!(app.input_mode(), InputMode::LinearPicker);
+        assert!(app.import_picker().is_some());
     }
 
     #[test]
     fn close_linear_picker_restores_normal_mode() {
         let mut app = test_app(vec![]);
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues =
             vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
 
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
-        app.close_linear_picker();
-        assert_eq!(app.input_mode, InputMode::Normal);
-        assert!(app.linear_picker.is_none());
+        app.open_import_picker(&ctx);
+        app.close_overlay();
+        assert_eq!(app.input_mode(), InputMode::Normal);
+        assert!(app.import_picker().is_none());
     }
 
     #[test]
@@ -8683,7 +8592,7 @@ mod tests {
             test_linear_issue("uuid-2", "TEST-2", "Not imported"),
         ];
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
 
         let filtered = app.filtered_linear_issues();
         assert_eq!(filtered.len(), 2);
@@ -8698,9 +8607,9 @@ mod tests {
             test_linear_issue("uuid-3", "TEST-3", "Add logout button"),
         ];
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
 
-        if let Some(ref mut picker) = app.linear_picker {
+        if let Some(picker) = app.import_picker_mut() {
             picker.search = "add".to_string();
         }
 
@@ -8718,9 +8627,9 @@ mod tests {
             test_linear_issue("uuid-2", "DOC-99", "Second"),
         ];
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
 
-        if let Some(ref mut picker) = app.linear_picker {
+        if let Some(picker) = app.import_picker_mut() {
             picker.search = "doc".to_string();
         }
 
@@ -8730,43 +8639,6 @@ mod tests {
     }
 
     // --- Multi-project tests ---
-
-    fn test_config_named(name: &str) -> AppConfig {
-        AppConfig {
-            project_name: name.into(),
-            project_root: PathBuf::from(format!("/tmp/test-{}", name)),
-            agent_kind: AgentKind::OpenCode,
-            agent_mode: None,
-            default_prompt: None,
-            review_prompt: None,
-            stack_review_prompt: None,
-            orchestrator_prompt: None,
-            mission_prompt: None,
-            setup_script: None,
-            teardown_script: None,
-            session_kill_script: None,
-            base_branch: "main".to_string(),
-            base_fetch_interval_secs: 900,
-            done_session_ttl: DEFAULT_DONE_SESSION_TTL,
-            done_card_ttl: 0,
-            done_worktree_ttl: 0,
-            show_done_column: true,
-            missions_column: false,
-            debug: false,
-            auto_import_reviews: true,
-            auto_import_draft_prs: false,
-            auto_import_authored_prs: true,
-            trunk_merge_queue: false,
-            agents_allowlist: None,
-            prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
-            auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
-            keep_deleted_days: crate::config::DEFAULT_KEEP_DELETED_DAYS,
-            cloud_agents: false,
-            popup_max_width_cols: crate::config::DEFAULT_POPUP_MAX_WIDTH_COLS,
-            agent_launch: std::collections::HashMap::new(),
-            hooks: std::collections::BTreeMap::new(),
-        }
-    }
 
     fn test_multi_app() -> App {
         let mut app = App::new(
@@ -8918,18 +8790,6 @@ mod tests {
         assert_eq!(app.focused_project, app.projects[0].id());
         app.focused_project = app.projects[2].id();
         assert_eq!(app.project().config.project_name, "gamma");
-    }
-
-    #[test]
-    fn active_project_mut_modifies_correct_project() {
-        let mut app = test_multi_app();
-        app.sidebar.as_mut().unwrap().swimlanes = vec![app.projects[0].id(), app.projects[1].id()];
-        app.focused_swimlane = 1;
-        app.active_project_mut()
-            .issues
-            .push(test_issue("beta-3", Column::Todo));
-        assert_eq!(app.projects[1].issues.len(), 3);
-        assert_eq!(app.projects[0].issues.len(), 1);
     }
 
     // --- High-impact multi-project tests ---
@@ -9528,6 +9388,34 @@ mod tests {
     }
 
     #[test]
+    fn add_issue_selects_the_new_card_and_marks_the_state_dirty() {
+        let mut project = test_project(vec![
+            test_issue("a", Column::Todo),
+            test_issue("b", Column::CodeReview),
+        ]);
+
+        project.add_issue(test_issue("c", Column::CodeReview));
+
+        assert_eq!(project.issues.len(), 3);
+        assert_eq!(project.cursor.column(), Some(Column::CodeReview));
+        assert_eq!(project.cursor.rows[Column::CodeReview.index()], 1);
+        assert_eq!(project.selected_issue("").map(|i| i.id.as_str()), Some("c"));
+        assert!(project.state_dirty);
+    }
+
+    #[test]
+    fn add_issue_keeps_the_cursor_when_a_filter_hides_the_column() {
+        let mut project = test_project(vec![test_issue("a", Column::Todo)]);
+        project.link_filter = Some("a".into());
+
+        project.add_issue(test_issue("b", Column::CodeReview));
+
+        assert_eq!(project.issues.len(), 2);
+        assert_eq!(project.cursor.column(), Some(Column::Todo));
+        assert!(project.state_dirty);
+    }
+
+    #[test]
     fn merge_takes_later_last_prune_at() {
         let mut project = test_project(vec![]);
         project.last_prune_at = Some(100);
@@ -9738,7 +9626,7 @@ mod tests {
             test_issue("b", Column::Todo),
             test_issue("c", Column::Todo),
         ]);
-        project.selected_row[0] = 2; // pointing at 3rd issue
+        project.cursor.rows[0] = 2; // pointing at 3rd issue
 
         // External change removes 2 issues
         let file_state = AppState {
@@ -9750,7 +9638,7 @@ mod tests {
         project.merge_external_state(file_state);
 
         assert_eq!(project.issues.len(), 1);
-        assert_eq!(project.selected_row[0], 0, "row clamped to valid range");
+        assert_eq!(project.cursor.rows[0], 0, "row clamped to valid range");
     }
 
     #[test]
@@ -9829,40 +9717,12 @@ mod tests {
     // ================================================================
 
     #[test]
-    fn set_message_stores_info_kind() {
-        let mut app = test_app(vec![]);
-        app.set_message("hello");
-        let (msg, kind) = app.message.as_ref().unwrap();
-        assert_eq!(msg, "hello");
-        assert_eq!(*kind, MessageKind::Info);
-        assert!(app.message_set_at.is_some());
-    }
-
-    #[test]
-    fn set_warning_stores_warning_kind() {
-        let mut app = test_app(vec![]);
-        app.set_warning("careful");
-        let (msg, kind) = app.message.as_ref().unwrap();
-        assert_eq!(msg, "careful");
-        assert_eq!(*kind, MessageKind::Warning);
-    }
-
-    #[test]
-    fn set_error_stores_error_kind() {
-        let mut app = test_app(vec![]);
-        app.set_error("boom");
-        let (msg, kind) = app.message.as_ref().unwrap();
-        assert_eq!(msg, "boom");
-        assert_eq!(*kind, MessageKind::Error);
-    }
-
-    #[test]
     fn show_message_accepts_kind() {
         let mut app = test_app(vec![]);
         app.show_message("test", MessageKind::Warning);
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert_eq!(msg, "test");
-        assert_eq!(*kind, MessageKind::Warning);
+        assert_eq!(kind, MessageKind::Warning);
     }
 
     #[test]
@@ -9870,9 +9730,9 @@ mod tests {
         let mut app = test_app(vec![]);
         app.set_error("first");
         app.set_message("second");
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert_eq!(msg, "second");
-        assert_eq!(*kind, MessageKind::Info);
+        assert_eq!(kind, MessageKind::Info);
     }
 
     #[test]
@@ -9880,17 +9740,16 @@ mod tests {
         let mut app = test_app(vec![]);
         app.set_message("fresh");
         assert!(!app.clear_expired_message());
-        assert!(app.message.is_some());
+        assert!(app.message().is_some());
     }
 
     #[test]
     fn clear_expired_message_after_timeout() {
         let mut app = test_app(vec![]);
-        app.set_message("old");
-        app.message_set_at = Some(Instant::now() - std::time::Duration::from_secs(4));
+        app.show_message_for("old", MessageKind::Info, Duration::ZERO);
         assert!(app.clear_expired_message());
-        assert!(app.message.is_none());
-        assert!(app.message_set_at.is_none());
+        assert!(app.message().is_none());
+        assert!(!app.clear_expired_message());
     }
 
     #[test]
@@ -10131,7 +9990,7 @@ mod tests {
 
         app.toggle_link_filter(&ctx);
         assert!(app.active_project().link_filter.is_none());
-        assert!(app.message.is_some());
+        assert!(app.message().is_some());
     }
 
     #[test]
@@ -10143,14 +10002,14 @@ mod tests {
             linked_issue("bork-4", &["bork-2"]),
         ]);
         let ctx = app.action_context();
-        app.active_project_mut().selected_row[Column::Todo.index()] = 3;
+        app.context_project_mut(&ctx).cursor.rows[Column::Todo.index()] = 3;
         let selected = |app: &App| app.active_project().selected_issue("").unwrap().id.clone();
         assert_eq!(selected(&app), "bork-4");
 
         app.toggle_link_filter(&ctx);
         assert_eq!(selected(&app), "bork-4");
 
-        app.active_project_mut().move_selection_up();
+        app.context_project_mut(&ctx).move_selection_up();
         assert_eq!(selected(&app), "bork-2");
 
         app.toggle_link_filter(&ctx);
@@ -10187,10 +10046,11 @@ mod tests {
 
         // Simulate the anchor being deleted externally (e.g. `bork issue delete`).
         let remaining = vec![linked_issue("bork-2", &[])];
-        app.active_project_mut().merge_external_state(AppState {
-            issues: remaining,
-            ..Default::default()
-        });
+        app.context_project_mut(&ctx)
+            .merge_external_state(AppState {
+                issues: remaining,
+                ..Default::default()
+            });
 
         assert!(app.active_project().link_filter.is_none());
     }
@@ -10208,10 +10068,11 @@ mod tests {
             linked_issue("bork-1", &["bork-2"]),
             linked_issue("bork-2", &["bork-1"]),
         ];
-        app.active_project_mut().merge_external_state(AppState {
-            issues: same,
-            ..Default::default()
-        });
+        app.context_project_mut(&ctx)
+            .merge_external_state(AppState {
+                issues: same,
+                ..Default::default()
+            });
 
         assert_eq!(app.active_project().link_filter.as_deref(), Some("bork-1"));
     }

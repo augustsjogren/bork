@@ -99,9 +99,9 @@ fn mission_key_on_a_card_without_any_missions_warns() {
 
     act(&mut app, Action::Mission);
 
-    assert_eq!(app.input_mode, InputMode::Normal);
+    assert_eq!(app.input_mode(), InputMode::Normal);
     assert_eq!(
-        app.message.as_ref().map(|(text, _)| text.as_str()),
+        app.message().map(|(text, _)| text),
         Some("No missions yet: create a card with kind Mission first")
     );
 }
@@ -118,14 +118,14 @@ fn mission_key_puts_a_card_in_the_picked_mission_and_again_takes_it_out() {
     let mut app = app_with_mission_bork_3();
 
     act(&mut app, Action::Mission);
-    assert_eq!(app.input_mode, InputMode::LinkPicker);
+    assert_eq!(app.input_mode(), InputMode::LinkPicker);
     act(&mut app, Action::LinkPickerSelect);
 
     assert_eq!(
         app.project().issues[0].mission_id.as_deref(),
         Some("bork-3")
     );
-    assert_eq!(app.input_mode, InputMode::Normal);
+    assert_eq!(app.input_mode(), InputMode::Normal);
 
     act(&mut app, Action::Mission);
     act(&mut app, Action::LinkPickerSelect);
@@ -143,10 +143,8 @@ fn mission_key_with_marks_moves_every_marked_card_but_missions() {
     act(&mut app, Action::Mission);
 
     assert_eq!(
-        app.link_picker
-            .as_ref()
-            .map(|picker| picker.purpose.clone()),
-        Some(PickerPurpose::Mission {
+        app.link_picker().map(|picker| picker.purpose.clone()),
+        Some(LinkPurpose::Mission {
             issue_ids: vec!["bork-1".to_string(), "bork-2".to_string()],
         })
     );
@@ -158,7 +156,7 @@ fn mission_key_with_marks_moves_every_marked_card_but_missions() {
     );
     assert!(app.project().marked_issues.is_empty());
     assert_eq!(
-        app.message.as_ref().map(|(text, _)| text.as_str()),
+        app.message().map(|(text, _)| text),
         Some("Added 2 cards to mission bork-3")
     );
 }
@@ -189,7 +187,7 @@ fn a_marked_set_only_partly_in_the_mission_joins_it_then_leaves_together() {
     act(&mut app, Action::LinkPickerSelect);
     assert_eq!(mission_ids(&app), vec![None, None, None]);
     assert_eq!(
-        app.message.as_ref().map(|(text, _)| text.as_str()),
+        app.message().map(|(text, _)| text),
         Some("Took 2 cards out of mission bork-3")
     );
 }
@@ -211,7 +209,7 @@ fn picking_another_mission_moves_the_card_there() {
         Some("bork-3")
     );
     assert_eq!(
-        app.message.as_ref().map(|(text, _)| text.as_str()),
+        app.message().map(|(text, _)| text),
         Some("Added bork-1 to mission bork-3")
     );
 }
@@ -233,7 +231,7 @@ fn second_mission_handoff_press_offers_the_fresh_restart() {
 
     act(&mut app, Action::Mission);
 
-    assert_eq!(app.input_mode, InputMode::Confirm);
+    assert_eq!(app.input_mode(), InputMode::Confirm);
     assert!(matches!(
         app.take_confirm_action(),
         Some(ConfirmAction::RestartMission { mission_id, .. }) if mission_id == "bork-1"
@@ -254,14 +252,14 @@ fn restarting_a_mission_forgets_its_conversation_and_relaunches() {
     let mission = &app.project().issues[0];
     assert_eq!(mission.current_session_id(), None);
     assert!(app.project().handoffs_requested.is_empty());
-    assert!(app.launches_in_flight.contains("bork-1"));
+    assert!(app.is_launching(&LaunchKey::new(&project_id, "bork-1")));
 }
 
 #[test]
 fn restarting_a_mission_waits_for_an_in_flight_launch() {
     let mut app = app_with_mission_session("s-1");
-    app.launches_in_flight.insert("bork-1".to_string());
     let project_id = app.active_project_id();
+    app.begin_launch(LaunchKey::new(&project_id, "bork-1"), String::new(), false);
     let (tx, _rx) = mpsc::channel();
 
     restart_mission_in_app(&mut app, &tx, &project_id, "bork-1");
@@ -275,11 +273,11 @@ fn test_multi_app_with_mission() -> App {
     let mut app = test_multi_app();
     let mut mission = test_issue("alpha-2", Column::InProgress);
     mission.kind = IssueKind::Mission;
-    let project = app.active_project_mut();
+    let ctx = app.action_context();
+    let project = app.context_project_mut(&ctx);
     project.issues[0].mission_id = Some("alpha-2".into());
     project.issues.push(mission);
-    app.sidebar.as_mut().unwrap().focused = true;
-    app.input_mode = InputMode::Sidebar;
+    app.open_sidebar();
     app
 }
 
@@ -316,7 +314,7 @@ fn sidebar_select_on_a_mission_toggles_its_filter() {
         app.active_project().mission_filter.as_deref(),
         Some("alpha-2")
     );
-    assert_eq!(app.input_mode, InputMode::Normal);
+    assert_eq!(app.input_mode(), InputMode::Normal);
 
     handle_sidebar(&mut app, Action::SidebarSelect);
     assert_eq!(app.active_project().mission_filter, None);
@@ -378,13 +376,13 @@ fn the_selected_mission_row_is_one_even_bar_and_the_box_fits_its_rows() {
 #[test]
 fn a_card_created_while_filtered_to_a_mission_joins_it() {
     let mut app = test_multi_app_with_mission();
-    app.input_mode = InputMode::Normal;
+    app.close_overlays();
     app.set_mission_filter(Some("alpha-2".into()));
     let ctx = app.action_context();
 
     app.open_dialog(&ctx);
-    app.dialog.as_mut().unwrap().title = "Next step".to_string();
-    submit_dialog(&mut app, &ctx);
+    app.dialog_mut().unwrap().title.insert_str("Next step");
+    submit_dialog(&mut app, &ctx, test_channels().action_tx);
 
     let created = app.active_project().issues.last().unwrap();
     assert_eq!(created.title, "Next step");
@@ -423,7 +421,8 @@ fn a_selected_mission_row_survives_a_project_leaving_the_list() {
 fn sidebar_down_from_a_vanished_row_wraps_to_the_top() {
     let mut app = test_multi_app_with_mission();
     app.sidebar.as_mut().unwrap().selected = 3;
-    app.active_project_mut().issues[1].column = Column::Done;
+    let ctx = app.action_context();
+    app.context_project_mut(&ctx).issues[1].column = Column::Done;
 
     handle_sidebar(&mut app, Action::SidebarDown);
 
@@ -455,7 +454,7 @@ fn a_handoff_asked_of_an_earlier_session_asks_again() {
 
     act(&mut app, Action::Mission);
 
-    assert_eq!(app.input_mode, InputMode::Normal);
+    assert_eq!(app.input_mode(), InputMode::Normal);
     assert_eq!(
         app.project().handoffs_requested.get("bork-1"),
         Some(&Some("s-2".to_string()))

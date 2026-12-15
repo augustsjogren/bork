@@ -257,7 +257,7 @@ fn a_card_does_not_move_up_past_a_mission() {
         ..test_issue("bork-1", Column::Todo)
     };
     let mut app = test_app(vec![mission, test_issue("bork-2", Column::Todo)]);
-    app.project_mut().selected_row[0] = 1;
+    app.project_mut().cursor.rows[0] = 1;
 
     app.project_mut().move_issue_up("");
 
@@ -268,7 +268,7 @@ fn a_card_does_not_move_up_past_a_mission() {
         .map(|(_, issue)| issue.id.as_str())
         .collect();
     assert_eq!(ids, vec!["bork-1", "bork-2"]);
-    assert_eq!(app.project().selected_row[0], 1);
+    assert_eq!(app.project().cursor.rows[0], 1);
 }
 
 /// `bork-1` leads a mission with members `bork-2` (Done) and `bork-3`;
@@ -336,7 +336,7 @@ fn toggle_mission_filter_follows_the_selected_card_and_clears_again() {
     app.toggle_mission_filter(&ctx);
     assert_eq!(app.active_project().mission_filter, None);
 
-    app.project_mut().selected_column = 1;
+    app.project_mut().cursor.lane = 1;
     app.toggle_mission_filter(&ctx);
     assert_eq!(
         app.active_project().mission_filter.as_deref(),
@@ -347,13 +347,13 @@ fn toggle_mission_filter_follows_the_selected_card_and_clears_again() {
 #[test]
 fn toggle_mission_filter_warns_on_a_card_outside_any_mission() {
     let mut app = mission_board();
-    app.project_mut().selected_row[0] = 1;
+    app.project_mut().cursor.rows[0] = 1;
     let ctx = app.action_context();
 
     app.toggle_mission_filter(&ctx);
 
     assert_eq!(app.active_project().mission_filter, None);
-    assert!(app.message.is_some());
+    assert!(app.message().is_some());
 }
 
 #[test]
@@ -363,8 +363,12 @@ fn mission_notes_open_for_the_selected_cards_mission() {
 
     app.open_mission_notes(&ctx);
 
-    assert_eq!(app.input_mode, InputMode::DebugInspector);
-    assert_eq!(app.debug_inspector_title, "Notes: Test issue bork-1");
+    assert_eq!(app.input_mode(), InputMode::DebugInspector);
+    assert_eq!(
+        app.debug_inspector()
+            .map(|inspector| inspector.title.as_str()),
+        Some("Notes: Test issue bork-1")
+    );
 }
 
 #[test]
@@ -375,11 +379,11 @@ fn enter_on_a_note_moves_the_cursor_to_its_card() {
         "Notes".into(),
         "[2026-11-12 14:04] bork-1 (#7): PR opened\n[1794328049] bork-9: PR merged".into(),
     );
-    app.debug_inspector_cursor = Some(0);
+    app.debug_inspector_mut().unwrap().cursor = Some(0);
 
     app.open_card_from_note(&ctx);
 
-    assert_eq!(app.input_mode, InputMode::Normal);
+    assert_eq!(app.input_mode(), InputMode::Normal);
     assert_eq!(
         app.active_project()
             .selected_issue("")
@@ -388,9 +392,9 @@ fn enter_on_a_note_moves_the_cursor_to_its_card() {
     );
 
     app.open_text_popup("Notes".into(), "[1794328049] bork-9: PR merged".into());
-    app.debug_inspector_cursor = Some(0);
+    app.debug_inspector_mut().unwrap().cursor = Some(0);
     app.open_card_from_note(&ctx);
-    assert!(app.message.is_some());
+    assert!(app.message().is_some());
 }
 
 #[test]
@@ -409,7 +413,7 @@ fn external_merge_clears_a_mission_filter_whose_mission_is_gone() {
     let mut app = mission_board();
     app.set_mission_filter(Some("bork-1".into()));
 
-    app.active_project_mut().merge_external_state(AppState {
+    app.project_mut().merge_external_state(AppState {
         issues: vec![test_issue("bork-3", Column::Todo)],
         ..Default::default()
     });

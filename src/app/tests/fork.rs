@@ -200,7 +200,7 @@ pub(super) const DAY: u64 = 86_400;
 fn dialog_claude_model_cycles_and_wraps_through_default() {
     let mut d = claude_dialog();
     assert_eq!(d.model, None);
-    d.focused_field = 3; // Model field (Kind, Agent, Mode, Model)
+    d.focused = DialogField::Model;
     d.push_char('l');
     assert_eq!(d.model.as_deref(), Some("haiku"));
     d.push_char('l');
@@ -214,7 +214,7 @@ fn dialog_claude_model_cycles_and_wraps_through_default() {
 #[test]
 fn dialog_kind_space_cycles_four_kinds() {
     let mut d = opencode_dialog();
-    d.focused_field = 0; // Kind field
+    d.focused = DialogField::Kind;
     d.push_char(' ');
     assert_eq!(d.kind, IssueKind::Orchestrator);
     d.push_char(' ');
@@ -234,10 +234,10 @@ fn dialog_opencode_hides_model_field() {
 #[test]
 fn dialog_switching_agent_resets_model() {
     let mut d = claude_dialog();
-    d.focused_field = 3; // Model field
+    d.focused = DialogField::Model;
     d.push_char('l');
     assert_eq!(d.model.as_deref(), Some("haiku"));
-    d.focused_field = 1; // Agent field
+    d.focused = DialogField::Agent;
     d.push_char('l'); // cycle off Claude
     assert_eq!(d.model, None);
 }
@@ -275,16 +275,16 @@ fn filtered_linear_issues_respects_the_picker_filter() {
     app.project_mut().live.linear_unassigned_issues =
         vec![test_linear_issue("uuid-2", "ENG-2", "Up for grabs")];
     let ctx = app.action_context();
-    app.open_linear_picker(&ctx);
+    app.open_import_picker(&ctx);
 
     assert_eq!(app.filtered_linear_issues().len(), 2);
 
-    app.linear_picker.as_mut().unwrap().linear_filter = LinearIssueFilter::Mine;
+    app.import_picker_mut().unwrap().linear_filter = LinearIssueFilter::Mine;
     let mine = app.filtered_linear_issues();
     assert_eq!(mine.len(), 1);
     assert_eq!(mine[0].identifier, "ENG-1");
 
-    app.linear_picker.as_mut().unwrap().linear_filter = LinearIssueFilter::Unassigned;
+    app.import_picker_mut().unwrap().linear_filter = LinearIssueFilter::Unassigned;
     let unassigned = app.filtered_linear_issues();
     assert_eq!(unassigned.len(), 1);
     assert_eq!(unassigned[0].identifier, "ENG-2");

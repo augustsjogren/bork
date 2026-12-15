@@ -28,9 +28,7 @@ fn app_with_pr_cards(prs: &[(&str, ChecksStatus)]) -> App {
 }
 
 fn message(app: &App) -> Option<(&str, MessageKind)> {
-    app.message
-        .as_ref()
-        .map(|(text, kind)| (text.as_str(), *kind))
+    app.message()
 }
 
 #[test]
@@ -52,14 +50,8 @@ fn a_blocked_card_without_a_session_is_started_to_receive_the_prompt() {
 
     let post = handle_action(&mut app, Action::FixPrBlockers, &ctx, &test_channels());
 
-    assert!(matches!(
-        post,
-        PostAction::Launch {
-            open_popup: false,
-            ..
-        }
-    ));
-    assert!(app.launches_in_flight.contains("bork-1"));
+    assert!(matches!(post, PostAction::None));
+    assert!(app.is_launching(&LaunchKey::new(&ctx.project_id, "bork-1")));
     assert_eq!(
         message(&app),
         Some(("Starting bork-1 to send its PR blockers", MessageKind::Info))

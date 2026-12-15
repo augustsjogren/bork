@@ -288,8 +288,9 @@ bork update --check   # force a fresh check without pulling
 | `l` | Focus right (within column, then wrap to next) |
 | `Left` | Jump to previous column |
 | `Right` | Jump to next column |
-| `Tab` | Jump to next column (or switch swimlane if multiple visible) |
-| `Shift+Tab` | Jump to previous column (or switch swimlane if multiple visible) |
+| `Tab` | Jump to next column |
+| `Shift+Tab` | Jump to previous column |
+| `Ctrl+j` / `Ctrl+k` | Focus the swimlane below / above (when several are visible) |
 | `g` | Scroll to top |
 | `G` | Scroll to bottom |
 | `Enter` | Open session (resume or launch if none, attach if running) |
@@ -400,7 +401,7 @@ default_agent = "opencode"
 default_mode = "plan"
 ```
 
-In config files, `default_agent` and `default_mode` are aliases for `agent_kind` and `agent_mode`. The CLI requires `agent_kind` and `agent_mode`. Use one spelling for each setting in a file; if both appear, `agent_kind` and `agent_mode` take precedence.
+`default_agent` and `default_mode` are aliases for `agent_kind` and `agent_mode`, in config files and in `bork config`. Use one spelling for each setting in a file; if both appear, `agent_kind` and `agent_mode` take precedence. `bork config set` updates the spelling the file already uses.
 
 These defaults apply to new issues. Without `agent_mode`, new issues start in yolo for agents that support it (claude, codex) and build for the rest. Existing issues keep their saved agent and mode. Override either when creating an issue, or update an existing one:
 
@@ -417,6 +418,8 @@ Edit `<project>/.bork/config.toml` to offer only Claude and OpenCode in that pro
 agents = ["claude", "opencode"]
 default_agent = "claude"
 ```
+
+Or run `bork config set agents claude,opencode` (add `--global` for the global file).
 
 Use the same keys in the global file to set your usual list. A project's `agents` list replaces the whole global list, so a project can include an agent excluded globally. The list controls picker choices, not a restriction on explicit CLI `--agent` overrides.
 
@@ -451,7 +454,7 @@ Lists replace each other per key; they are not combined. Clearing the general `a
 
 Flags apply when bork launches or resumes an agent process, including sessions for existing issues. They do not change an already-running process. Each argument is shell-escaped individually, so a value containing spaces stays one argument.
 
-Agent lists and launch args must be edited in the config files; `bork config set` supports only the scalar keys shown by `bork config list`. Keep top-level settings such as `default_agent` above any `[agent.*]` section headers. Alternatively, use dotted keys at the top level:
+Launch args must be edited in the config files; `bork config set` supports the keys shown by `bork config list`. Keep top-level settings such as `default_agent` above any `[agent.*]` section headers. Alternatively, use dotted keys at the top level:
 
 ```toml
 agent.claude.args = ["--verbose"]
@@ -462,7 +465,7 @@ agent.claude.mode.plan.args = ["--permission-mode", "plan"]
 
 ```toml
 # All keys are optional. The same schema is accepted in both files.
-project_name     = "myproject"                       # project file only
+project_name     = "myproject"                       # project file; prefixes issue IDs and tmux sessions, so `bork config set` won't change it
 agent_kind       = "opencode"                        # default agent for this project
 agent_mode       = "plan"                            # default mode (plan/build/yolo) for new issues when --mode is omitted
 agents           = ["opencode", "claude", "codex", "pi", "cursor"]   # allowed agent picker entries (order matters)
@@ -481,21 +484,30 @@ done_card_ttl    = 0                                 # seconds before a Done car
 done_worktree_ttl = 0                                # seconds before a Done card's clean worktree is removed once its PR is merged (card stays; its next launch recreates the worktree); 0 keeps them
 show_done_column = true                              # show the Done column (`v` toggles it for the session)
 missions_column  = false                             # open missions get their own lane on the left
+prune_threshold  = 10                                # offer to prune once this many worktrees are on disk
+auto_prune_check_interval = 86400                    # minimum seconds between prune prompts
+keep_deleted_days = 30                               # days a deleted issue stays restorable (0 = purge on the next sweep)
 debug            = false                             # enable debug-only keybindings
+cloud_agents     = false                             # experimental Cursor cloud agents
+multiplexer      = "tmux"                            # global file only: tmux, rex or auto (see below)
 ```
+
+A value bork can't use (a word where a number goes, an unknown agent) is skipped, so the setting keeps the value from the global file or the built-in default.
 
 Set `auto_import_reviews = false` (or `auto_import_authored_prs = false`) on a throwaway clone of a repo where you don't want to be pestered by PRs. Existing imported issues keep their lifecycle (completed reviews still move to Done); only new auto-imports stop. Manual import from the PR picker still works.
 
 Resolution order (later values win): built-in defaults → `~/.config/bork/config.toml` → `<project>/.bork/config.toml` → CLI flags.
 
-You can also read and write scalar settings from the CLI:
+You can also read and write every setting in the reference above from the CLI (all but `project_name` can be set):
 
 ```bash
-bork config list                              # show resolved scalar settings
+bork config list                              # show every resolved setting
 bork config get auto_import_reviews           # print a single resolved value
 bork config set auto_import_reviews false     # write to <project>/.bork/config.toml
-bork config set agent_kind claude --global # write to ~/.config/bork/config.toml
+bork config set agent_kind claude --global    # write to ~/.config/bork/config.toml
 ```
+
+`bork config set` checks the value first and keeps the rest of the file, comments included, as it is.
 
 A running TUI picks up project config changes within ~2 seconds. Restart bork after changing global defaults or the agent picker list.
 
@@ -824,7 +836,7 @@ When you have two or more projects registered, bork enables a project sidebar an
 <p align="center">
   <img src="assets/swimlanes-dark.png" alt="bork swimlane view" width="720">
   <br>
-  <sub>Three projects stacked as swimlanes — Tab switches focus between boards</sub>
+  <sub>Three projects stacked as swimlanes — Ctrl+j/k moves focus between boards</sub>
 </p>
 
 ### Getting Started
@@ -868,7 +880,7 @@ When multiple projects are visible as swimlanes, their kanban boards are stacked
 | 1–2 | Full (5 content lines) | Title, status, up to two PR rows, footer |
 | 3 | Medium (4 content lines) | Title, status, PR summary, footer |
 
-Use **`Tab`** / **`Shift+Tab`** to switch focus between swimlanes. The focused swimlane has a highlighted header and receives all keyboard input (navigation, issue management, etc.).
+Use **`Ctrl+j`** / **`Ctrl+k`** to move focus to the swimlane below / above. The cursor stays in the same column. The focused swimlane has a highlighted header and receives all keyboard input (navigation, issue management, etc.).
 
 The footer shows which swimlane is active and its position (e.g. `legora (2/3)`).
 

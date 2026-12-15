@@ -18,10 +18,10 @@ fn a_force_clear_offer_asks_before_discarding_anything() {
     assert!(show_queued_force_archive(&mut app));
 
     assert_eq!(
-        app.confirm_message.as_deref(),
+        app.confirm().map(|confirm| confirm.message.as_str()),
         Some("bork-1's worktree has uncommitted changes. Clear anyway and discard them? (y/n)")
     );
-    match &app.pending_confirm {
+    match app.pending_confirm() {
         Some(ConfirmAction::ClearDoneColumn {
             issue_ids,
             force: true,
@@ -33,7 +33,7 @@ fn a_force_clear_offer_asks_before_discarding_anything() {
 
 #[test]
 fn a_forced_clear_removes_the_worktree_and_deletes_the_card() {
-    let (root, config) = project_with_dirty_worktree();
+    let (root, config, _) = project_with_dirty_worktree();
     let project_id = root.path().to_path_buf();
     let mut issue = Issue::new("bork-1", "Dirty", Column::Done, config.agent_kind);
     issue.worktree = Some("bork-1-slug".into());
@@ -81,10 +81,10 @@ fn a_merged_pr_stays_in_its_stack_group() {
 #[test]
 fn a_second_review_while_its_worktree_is_provisioning_waits() {
     let mut app = app_with_issues();
-    app.project_mut().tuicr_available = true;
+    app.tools.tuicr = true;
     act(&mut app, Action::OpenReview);
     act(&mut app, Action::OpenReview);
-    let (msg, _) = app.message.as_ref().unwrap();
+    let (msg, _) = app.message().unwrap();
     assert!(
         msg.starts_with("Still provisioning"),
         "expected a wait message, got: {msg}"
@@ -114,10 +114,13 @@ fn bulk_delete_counts_the_worktrees_it_removes() {
 
     act(&mut app, Action::DeleteIssue);
 
-    let message = app.confirm_message.as_deref().expect("confirm open");
+    let message = app
+        .confirm()
+        .map(|confirm| confirm.message.as_str())
+        .expect("confirm open");
     assert!(message.contains("removes 1 worktree"), "got: {message}");
     assert!(matches!(
-        app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmAction::DeleteIssue {
             remove_worktrees: true,
             ..
@@ -131,7 +134,7 @@ fn clear_done_column_confirm_no_cancels() {
     app.project_mut().issues[0].column = Column::Done;
     act(&mut app, Action::ClearDoneColumn);
     act(&mut app, Action::ConfirmNo);
-    assert_eq!(app.input_mode, InputMode::Normal);
+    assert_eq!(app.input_mode(), InputMode::Normal);
     assert_eq!(app.project().issues.len(), 3);
 }
 
@@ -143,9 +146,9 @@ fn clear_done_column_confirm_waits_for_teardown_before_removing_issues() {
     let project_id = app.project().id();
 
     act(&mut app, Action::ClearDoneColumn);
-    assert_eq!(app.input_mode, InputMode::Confirm);
+    assert_eq!(app.input_mode(), InputMode::Confirm);
     act(&mut app, Action::ConfirmYes);
-    assert_eq!(app.input_mode, InputMode::Normal);
+    assert_eq!(app.input_mode(), InputMode::Normal);
     // Nothing removed yet: the spawned thread hasn't reported back.
     assert_eq!(app.project().issues.len(), 3);
 
@@ -165,8 +168,8 @@ fn clear_done_column_includes_cards_that_still_hold_a_worktree() {
 
     act(&mut app, Action::ClearDoneColumn);
 
-    assert_eq!(app.input_mode, InputMode::Confirm);
-    match app.pending_confirm.as_ref().unwrap() {
+    assert_eq!(app.input_mode(), InputMode::Confirm);
+    match app.pending_confirm().unwrap() {
         ConfirmAction::ClearDoneColumn {
             issue_ids, force, ..
         } => {
@@ -176,7 +179,7 @@ fn clear_done_column_includes_cards_that_still_hold_a_worktree() {
         _ => panic!("expected ClearDoneColumn"),
     }
     assert_eq!(
-        app.confirm_message.as_deref(),
+        app.confirm().map(|confirm| confirm.message.as_str()),
         Some("Clear 2 Done cards? (removes 1 worktree) (y/n)")
     );
 }
@@ -200,14 +203,17 @@ fn clear_done_column_skips_cards_whose_pr_is_still_open() {
 
     act(&mut app, Action::ClearDoneColumn);
 
-    assert_eq!(app.input_mode, InputMode::Confirm);
-    match app.pending_confirm.as_ref().unwrap() {
+    assert_eq!(app.input_mode(), InputMode::Confirm);
+    match app.pending_confirm().unwrap() {
         ConfirmAction::ClearDoneColumn { issue_ids, .. } => {
             assert_eq!(issue_ids, &["bork-2"]);
         }
         _ => panic!("expected ClearDoneColumn"),
     }
-    let message = app.confirm_message.as_deref().expect("confirm open");
+    let message = app
+        .confirm()
+        .map(|confirm| confirm.message.as_str())
+        .expect("confirm open");
     assert!(message.contains("1 with an open PR"), "got: {message}");
 }
 
@@ -215,13 +221,13 @@ fn clear_done_column_skips_cards_whose_pr_is_still_open() {
 fn clear_done_column_with_no_done_cards_warns_without_confirm() {
     let mut app = app_with_issues();
     act(&mut app, Action::ClearDoneColumn);
-    assert_eq!(app.input_mode, InputMode::Normal);
-    assert!(app.message.is_some());
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    assert!(app.message().is_some());
 }
 
 #[test]
 fn clearing_a_done_card_with_a_dirty_worktree_offers_to_force_it() {
-    let (root, config) = project_with_dirty_worktree();
+    let (root, config, _) = project_with_dirty_worktree();
     let project_id = root.path().to_path_buf();
     let mut issue = Issue::new("bork-1", "Dirty", Column::Done, config.agent_kind);
     issue.worktree = Some("bork-1-slug".into());
@@ -241,13 +247,16 @@ fn delete_with_a_worktree_removes_it_too() {
 
     act(&mut app, Action::DeleteIssue);
 
-    let message = app.confirm_message.as_deref().expect("confirm open");
+    let message = app
+        .confirm()
+        .map(|confirm| confirm.message.as_str())
+        .expect("confirm open");
     assert!(
         message.contains("removes worktree 'bork-1-fix'"),
         "got: {message}"
     );
     assert!(matches!(
-        app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmAction::DeleteIssue {
             remove_worktrees: true,
             ..
@@ -261,10 +270,13 @@ fn delete_without_a_worktree_stays_a_plain_delete() {
 
     act(&mut app, Action::DeleteIssue);
 
-    let message = app.confirm_message.as_deref().expect("confirm open");
+    let message = app
+        .confirm()
+        .map(|confirm| confirm.message.as_str())
+        .expect("confirm open");
     assert!(!message.contains("worktree"), "got: {message}");
     assert!(matches!(
-        app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmAction::DeleteIssue {
             remove_worktrees: false,
             ..
@@ -307,13 +319,13 @@ fn detach_key_asks_for_confirmation_instead_of_removing() {
 
     handle_normal(&mut app, Action::DetachWorktree, &ctx, &channels);
 
-    assert_eq!(app.input_mode, InputMode::Confirm);
+    assert_eq!(app.input_mode(), InputMode::Confirm);
     assert!(
-        app.confirm_message
-            .as_deref()
+        app.confirm()
+            .map(|confirm| confirm.message.as_str())
             .is_some_and(|m| m.contains("wt-1")),
         "prompt should name the worktree, got: {:?}",
-        app.confirm_message
+        app.confirm().map(|confirm| confirm.message.as_str())
     );
     // Nothing may be dispatched before the user answers.
     assert!(rx.try_recv().is_err());
@@ -328,7 +340,7 @@ fn detach_key_warns_when_no_worktree_is_attached() {
 
     handle_normal(&mut app, Action::DetachWorktree, &ctx, &test_channels());
 
-    assert_eq!(app.input_mode, InputMode::Normal);
+    assert_eq!(app.input_mode(), InputMode::Normal);
 }
 
 #[test]
@@ -370,14 +382,14 @@ fn detach_refuses_while_a_session_is_alive() {
 #[test]
 fn linear_picker_cycle_filter_wraps_around_and_resets_selection() {
     let mut app = test_app();
-    app.project_mut().linear_available = true;
+    app.tools.linear = true;
     app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "Mine")];
     app.project_mut().live.linear_unassigned_issues =
         vec![test_linear_issue("uuid-2", "TEST-2", "Up for grabs")];
 
     let ctx = app.action_context();
-    app.open_linear_picker(&ctx);
-    app.linear_picker.as_mut().unwrap().selected = 1;
+    app.open_import_picker(&ctx);
+    app.import_picker_mut().unwrap().selected = 1;
 
     handle_action(
         &mut app,
@@ -386,10 +398,10 @@ fn linear_picker_cycle_filter_wraps_around_and_resets_selection() {
         &test_channels(),
     );
     assert_eq!(
-        app.linear_picker.as_ref().unwrap().linear_filter,
+        app.import_picker().unwrap().linear_filter,
         crate::app::LinearIssueFilter::Mine
     );
-    assert_eq!(app.linear_picker.as_ref().unwrap().selected, 0);
+    assert_eq!(app.import_picker().unwrap().selected, 0);
 
     handle_action(
         &mut app,
@@ -398,7 +410,7 @@ fn linear_picker_cycle_filter_wraps_around_and_resets_selection() {
         &test_channels(),
     );
     assert_eq!(
-        app.linear_picker.as_ref().unwrap().linear_filter,
+        app.import_picker().unwrap().linear_filter,
         crate::app::LinearIssueFilter::Unassigned
     );
 
@@ -409,7 +421,7 @@ fn linear_picker_cycle_filter_wraps_around_and_resets_selection() {
         &test_channels(),
     );
     assert_eq!(
-        app.linear_picker.as_ref().unwrap().linear_filter,
+        app.import_picker().unwrap().linear_filter,
         crate::app::LinearIssueFilter::All
     );
 }
@@ -470,16 +482,16 @@ fn open_pr_on_a_card_with_several_prs_opens_the_details_popup() {
 
     act(&mut app, Action::OpenPR);
 
-    assert_eq!(app.input_mode, InputMode::StackDetails);
-    assert_eq!(app.stack_details.as_ref().unwrap().issue_id, "bork-1");
+    assert_eq!(app.input_mode(), InputMode::StackDetails);
+    assert_eq!(app.stack_details().unwrap().issue_id, "bork-1");
 }
 
 #[test]
 fn open_review_with_no_worktree_provisions_instead_of_warning() {
     let mut app = app_with_issues();
-    app.project_mut().tuicr_available = true;
+    app.tools.tuicr = true;
     act(&mut app, Action::OpenReview);
-    let (msg, _) = app.message.as_ref().unwrap();
+    let (msg, _) = app.message().unwrap();
     assert!(
         msg.contains("Provisioning"),
         "expected a provisioning message, got: {msg}"
@@ -492,7 +504,7 @@ fn open_review_without_tuicr_does_nothing() {
     let mut app = app_with_issues();
     let post = act(&mut app, Action::OpenReview);
     assert!(matches!(post, PostAction::None));
-    assert!(app.message.is_none());
+    assert!(app.message().is_none());
 }
 
 #[test]
@@ -511,14 +523,14 @@ fn queued_archives_are_offered_before_queued_clears() {
 
     assert!(show_queued_force_archive(&mut app));
     assert!(matches!(
-        &app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmAction::ArchiveIssue { issue_ids, .. }) if issue_ids == &["bork-1"]
     ));
 
-    app.cancel_confirm();
+    app.close_overlay();
     assert!(show_queued_force_archive(&mut app));
     assert!(matches!(
-        &app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmAction::ClearDoneColumn { issue_ids, .. }) if issue_ids == &["bork-2"]
     ));
 }
@@ -592,7 +604,7 @@ fn stack_toggle_after_the_list_shrinks_picks_the_last_row() {
 
     act(&mut app, Action::StackToggle);
 
-    assert_eq!(app.stack_details.as_ref().unwrap().checked, vec![12]);
+    assert_eq!(app.stack_details().unwrap().checked, vec![12]);
 }
 
 #[test]
@@ -607,7 +619,7 @@ fn stack_toggle_picks_and_unpicks_the_highlighted_pr() {
     act(&mut app, Action::StackToggle);
     act(&mut app, Action::StackToggle);
 
-    assert_eq!(app.stack_details.as_ref().unwrap().checked, vec![12]);
+    assert_eq!(app.stack_details().unwrap().checked, vec![12]);
 }
 
 fn stacked_pr(number: u32) -> crate::types::GithubStackPullRequest {
@@ -628,13 +640,13 @@ fn starting_a_review_before_its_pr_loads_warns_instead_of_launching_in_main() {
 
     assert!(matches!(post, PostAction::None));
     assert_eq!(
-        app.message,
+        app.message(),
         Some((
-            "The PR's branch hasn't loaded yet, try again in a moment".to_string(),
+            "The PR's branch hasn't loaded yet, try again in a moment",
             MessageKind::Warning
         ))
     );
-    assert!(app.launches_in_flight.is_empty());
+    assert!(app.launches.is_empty());
 }
 
 #[test]
@@ -648,18 +660,15 @@ fn starting_a_review_provisions_a_worktree_on_the_prs_branch() {
 
     let post = act(&mut app, Action::OpenSession);
 
+    assert!(matches!(post, PostAction::None));
     assert!(matches!(
-        post,
-        PostAction::Launch {
+        app.launches.values().next(),
+        Some(crate::app::Launch::Running {
             open_popup: true,
             ..
-        }
+        })
     ));
-    assert_eq!(
-        app.message.as_ref().unwrap().0,
-        "Starting a review of bork-1..."
-    );
-    assert_eq!(app.busy_count, 1);
+    assert_eq!(app.message().unwrap().0, "Starting a review of bork-1...");
 }
 
 fn test_pr_status(number: u32, state: crate::types::PrState) -> crate::types::PrStatus {

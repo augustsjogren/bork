@@ -79,10 +79,10 @@ impl Project {
     /// Keep the cursor on a lane the board shows: hiding Done or the Missions
     /// lane while it is selected moves it to the nearest status column.
     pub(crate) fn keep_selected_lane_visible(&mut self) {
-        if self.lane_order().contains(&self.selected_column) {
+        if self.lane_order().contains(&self.cursor.lane) {
             return;
         }
-        self.selected_column = if self.selected_column == MISSIONS_LANE {
+        self.cursor.lane = if self.cursor.lane == MISSIONS_LANE {
             Column::Todo.index()
         } else {
             Column::CodeReview.index()
@@ -154,28 +154,28 @@ mod tests {
     #[test]
     fn hiding_done_moves_the_cursor_off_it() {
         let mut project = board(true, true);
-        project.selected_column = Column::Done.index();
+        project.cursor.lane = Column::Done.index();
 
         project.toggle_done_column("");
 
         assert_eq!(project.lane_order(), [MISSIONS_LANE, 0, 1, 2]);
-        assert_eq!(project.selected_column, Column::CodeReview.index());
+        assert_eq!(project.cursor.lane, Column::CodeReview.index());
     }
 
     #[test]
     fn moving_sideways_walks_the_visible_lanes() {
         let mut project = board(true, false);
-        project.selected_column = Column::Todo.index();
+        project.cursor.lane = Column::Todo.index();
 
         project.jump_column_left("");
-        assert_eq!(project.selected_column, MISSIONS_LANE);
+        assert_eq!(project.cursor.lane, MISSIONS_LANE);
         assert_eq!(
             project.selected_issue("").map(|issue| issue.id.as_str()),
             Some("bork-1")
         );
 
-        project.selected_column = Column::CodeReview.index();
+        project.cursor.lane = Column::CodeReview.index();
         project.jump_column_right("");
-        assert_eq!(project.selected_column, Column::CodeReview.index());
+        assert_eq!(project.cursor.lane, Column::CodeReview.index());
     }
 }

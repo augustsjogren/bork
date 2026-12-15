@@ -110,7 +110,7 @@ impl Project {
     /// starting the TUI or joining a mission notes nothing. A move made while
     /// mission control is mid-turn is taken to be its own and not noted back.
     pub fn collect_mission_notes(&mut self) {
-        self.collect_mission_notes_at(crate::app::unix_now());
+        self.collect_mission_notes_at(crate::clock::unix_now());
     }
 
     pub fn collect_mission_notes_at(&mut self, now: u64) {

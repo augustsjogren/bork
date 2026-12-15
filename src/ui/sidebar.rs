@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem};
 use ratatui::Frame;
 
-use crate::app::{App, SidebarState};
+use crate::app::{App, Overlay, SidebarState};
 use crate::ui::styles;
 
 pub const SIDEBAR_WIDTH: u16 = 22;
@@ -18,7 +18,8 @@ pub fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         None => return,
     };
 
-    let border_color = if sidebar.focused {
+    let focused = sidebar_has_keys(app);
+    let border_color = if focused {
         styles::ACCENT
     } else {
         Color::DarkGray
@@ -94,9 +95,7 @@ fn render_projects(
             let display_name = styles::truncate(name, max_name);
 
             let name_style = if is_focused {
-                Style::default()
-                    .fg(styles::ACCENT)
-                    .add_modifier(Modifier::BOLD)
+                styles::accent_bold()
             } else if is_swimlane {
                 Style::default().fg(Color::White)
             } else {
@@ -111,7 +110,7 @@ fn render_projects(
                 spans.push(Span::styled(" \u{1f50c}", Style::default()));
             }
 
-            row_item(spans, is_selected(sidebar, i))
+            row_item(spans, sidebar_has_keys(app) && i == sidebar.selected)
         })
         .collect();
 
@@ -155,15 +154,19 @@ fn render_missions(
                 Span::styled(format!(" {} ", marker), marker_style),
                 Span::styled(title, title_style),
             ];
-            row_item(spans, is_selected(sidebar, first_row + i))
+            row_item(
+                spans,
+                sidebar_has_keys(app) && first_row + i == sidebar.selected,
+            )
         })
         .collect();
 
     frame.render_widget(List::new(items).block(block), area);
 }
 
-fn is_selected(sidebar: &SidebarState, row: usize) -> bool {
-    sidebar.focused && row == sidebar.selected
+/// Whether the sidebar has the keys, so its selected row shows.
+fn sidebar_has_keys(app: &App) -> bool {
+    matches!(app.overlay, Overlay::Sidebar | Overlay::SidebarRename(_))
 }
 
 /// A sidebar row. The selected row drops its per-part colours so the

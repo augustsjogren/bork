@@ -49,9 +49,8 @@ pub(super) fn start_review_session(
     let config = project.config.clone();
     let project_id = ctx.project_id.clone();
     let issue_id = issue.id.clone();
-    let popup_title = issue.popup_title();
-
-    if !app.launches_in_flight.insert(issue_id.clone()) {
+    let key = LaunchKey::new(&project_id, &issue_id);
+    if !app.begin_launch(key.clone(), issue.popup_title(), open_popup) {
         app.set_message("Session launch already in progress");
         return PostAction::None;
     }
@@ -60,21 +59,20 @@ pub(super) fn start_review_session(
             .worktrees_in_flight
             .insert(issue_id.clone());
     }
-    app.begin_busy();
     app.set_message(format!("Starting a review of {issue_id}..."));
 
     let tx = ch.action_tx.clone();
-    let panic_issue_id = issue_id.clone();
+    let panic_key = key.clone();
     let provisioned = Some((project_id.clone(), issue_id.clone()));
     thread::spawn(move || {
-        // A panic must still deliver a result, or the in-flight guard leaks.
+        // A panic must still deliver a result, or the launch never ends.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            provision_and_launch_review(issue, config, branch, project_id)
+            provision_and_launch_review(key, issue, config, branch, project_id)
         }))
         .unwrap_or_else(|_| ActionResult {
             message: "Launch failed unexpectedly (internal panic)".to_string(),
             message_kind: MessageKind::Error,
-            launched_issue_id: Some(panic_issue_id),
+            launch: Some(LaunchReport::failed(panic_key)),
             ..Default::default()
         });
         let _ = tx.send(ActionResult {
@@ -83,16 +81,14 @@ pub(super) fn start_review_session(
         });
     });
 
-    PostAction::Launch {
-        launches: vec![(issue_id, popup_title)],
-        open_popup,
-    }
+    PostAction::None
 }
 
 /// Background half of `start_review_session`: give the card the same cheap,
 /// untargeted worktree `R` would, then launch the agent there without the
 /// setup script.
 pub(super) fn provision_and_launch_review(
+    key: LaunchKey,
     mut issue: Issue,
     config: AppConfig,
     branch: Option<String>,
@@ -115,7 +111,7 @@ pub(super) fn provision_and_launch_review(
                 return ActionResult {
                     message: format!("Failed to provision a worktree for review: {e:#}"),
                     message_kind: MessageKind::Error,
-                    launched_issue_id: Some(issue.id),
+                    launch: Some(LaunchReport::failed(key)),
                     ..Default::default()
                 };
             }
@@ -130,6 +126,6 @@ pub(super) fn provision_and_launch_review(
     };
     ActionResult {
         worktree_attached,
-        ..launch_and_report_with(issue, config, options)
+        ..launch_and_report(key, issue, config, options)
     }
 }

@@ -322,7 +322,7 @@ pub fn run(selection: &Selection) -> anyhow::Result<Option<Outcome>> {
     match write_plan(&plan) {
         Ok((mut outcome, fingerprint)) => {
             let record = ArchiveStatus {
-                last_run_at: crate::app::unix_now(),
+                last_run_at: crate::clock::unix_now(),
                 ok: true,
                 size: outcome.size,
                 projects: outcome.projects.clone(),
@@ -622,7 +622,7 @@ fn write_plan(plan: &Plan) -> anyhow::Result<(Outcome, String)> {
     }
 
     let mut manifest = plan.manifest.clone();
-    manifest.created_at = crate::app::unix_now();
+    manifest.created_at = crate::clock::unix_now();
     let mut json = serde_json::to_vec_pretty(&manifest)?;
     json.push(b'\n');
     let size = archive::write(&plan.file, &json, &contents)?;
@@ -714,7 +714,7 @@ pub fn full_backup_record() -> Option<ArchiveStatus> {
 
 fn record_failure(file: &Path, err: &anyhow::Error) -> anyhow::Result<()> {
     let record = ArchiveStatus {
-        last_run_at: crate::app::unix_now(),
+        last_run_at: crate::clock::unix_now(),
         ok: false,
         error: Some(format!("{err:#}")),
         ..ArchiveStatus::default()
@@ -1085,7 +1085,7 @@ mod tests {
             set_global_path(dest.path());
             let demo = project("demo", true);
             write(&demo.path().join("AGENTS.md"), "a");
-            assert!(is_due(crate::app::unix_now()));
+            assert!(is_due(crate::clock::unix_now()));
             run(&Selection::All).unwrap();
             let success = status::read(&status::status_path()).archives
                 [&resolve_through_existing(&dest.path().join(backup_file_name()))]
