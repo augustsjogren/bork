@@ -1130,10 +1130,6 @@ fn handle_normal(
             }
             PostAction::None
         }
-        Action::TogglePopupWidth => {
-            app.toggle_popup_width_mode();
-            PostAction::None
-        }
         Action::ToggleCollapseDone => {
             app.toggle_collapse_done();
             PostAction::None

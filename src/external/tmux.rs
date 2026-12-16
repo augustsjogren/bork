@@ -490,44 +490,9 @@ pub fn select_window(session: &str, window_name: &str) -> Result<(), AppError> {
     tmux_run(&["select-window", "-t", &exact_target(&target)], &target)
 }
 
-/// How wide the popup opens. `Auto` narrows and centers it on a client wider
-/// than the project's `popup_max_width_cols`; a manual toggle (Ctrl+w) can
-/// pin either extreme for the rest of the session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PopupWidthMode {
-    #[default]
-    Auto,
-    ForceFull,
-    ForceCapped,
-}
-
-impl PopupWidthMode {
-    pub fn cycle(self) -> Self {
-        match self {
-            PopupWidthMode::Auto => PopupWidthMode::ForceCapped,
-            PopupWidthMode::ForceCapped => PopupWidthMode::ForceFull,
-            PopupWidthMode::ForceFull => PopupWidthMode::Auto,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            PopupWidthMode::Auto => "auto (centered on wide displays)",
-            PopupWidthMode::ForceCapped => "capped + centered",
-            PopupWidthMode::ForceFull => "full width",
-        }
-    }
-}
-
-/// Open a session as a tmux popup overlay: 95% of the client, or capped to
-/// `max_width_cols` per `mode` (see `resolve_capped_width`).
+/// Open a session as a tmux popup overlay (95% of the client).
 /// This blocks until the user detaches or the popup closes.
-pub fn open_popup(
-    session: &str,
-    title: &str,
-    mode: PopupWidthMode,
-    max_width_cols: u64,
-) -> Result<(), AppError> {
+pub fn open_popup(session: &str, title: &str) -> Result<(), AppError> {
     let target = exact_target(session);
     if !is_inside_tmux() {
         // Fallback: just attach directly
@@ -535,41 +500,10 @@ pub fn open_popup(
         return Ok(());
     }
 
-    let width = match resolve_capped_width(mode, max_width_cols) {
-        Some(cols) => cols.to_string(),
-        None => "95%".to_string(),
-    };
-    display_popup(session, title, &width)
+    display_popup(session, title)
 }
 
-/// Columns available to the tmux client that will host the popup. `None`
-/// when the query fails (e.g. no attached client yet).
-fn client_width_cols() -> Option<u64> {
-    let output = tmux()
-        .args(["display-message", "-p", "#{client_width}"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
-}
-
-/// Popup width in columns when `mode` calls for a capped popup, or `None`
-/// when it should take the usual 95%. tmux centers a popup narrower than the
-/// client on its own.
-fn resolve_capped_width(mode: PopupWidthMode, max_width_cols: u64) -> Option<u64> {
-    match mode {
-        PopupWidthMode::ForceFull => None,
-        PopupWidthMode::ForceCapped => Some(max_width_cols),
-        PopupWidthMode::Auto => match client_width_cols() {
-            Some(width) if width > max_width_cols => Some(max_width_cols),
-            _ => None,
-        },
-    }
-}
-
-fn display_popup(session: &str, title: &str, width: &str) -> Result<(), AppError> {
+fn display_popup(session: &str, title: &str) -> Result<(), AppError> {
     let target = exact_target(session);
     let attach_cmd = format!("tmux attach -t {}", shell_escape(&target));
     let popup_title = format!(" {} ", title);
@@ -579,7 +513,7 @@ fn display_popup(session: &str, title: &str, width: &str) -> Result<(), AppError
             "display-popup",
             "-E",
             "-w",
-            width,
+            "95%",
             "-h",
             "95%",
             "-T",
@@ -1055,28 +989,5 @@ mod tests {
         assert!(!is_missing_session_error(
             "error connecting to /tmp/tmux/default (Operation not permitted)"
         ));
-    }
-
-    #[test]
-    fn force_full_ignores_the_configured_cap() {
-        assert_eq!(resolve_capped_width(PopupWidthMode::ForceFull, 180), None);
-    }
-
-    #[test]
-    fn force_capped_uses_the_configured_cap() {
-        assert_eq!(
-            resolve_capped_width(PopupWidthMode::ForceCapped, 180),
-            Some(180)
-        );
-    }
-
-    #[test]
-    fn width_mode_cycles_auto_capped_full_auto() {
-        assert_eq!(PopupWidthMode::Auto.cycle(), PopupWidthMode::ForceCapped);
-        assert_eq!(
-            PopupWidthMode::ForceCapped.cycle(),
-            PopupWidthMode::ForceFull
-        );
-        assert_eq!(PopupWidthMode::ForceFull.cycle(), PopupWidthMode::Auto);
     }
 }

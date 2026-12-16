@@ -94,7 +94,6 @@ pub enum Action {
     ToggleAttentionFilter,
     ToggleCollapseDone,
     ToggleAgentPause,
-    TogglePopupWidth,
     OpenLinkPicker,
     LinkPickerDown,
     LinkPickerUp,

@@ -3114,9 +3114,6 @@ pub struct App {
     /// Header warning derived from `backup` and the clock; refreshed by
     /// `refresh_backup_warning` so rendering stays pure.
     pub backup_warning: Option<String>,
-    /// Manual override for the tmux popup width, toggled with Ctrl+w. Session
-    /// scoped only; not persisted.
-    pub popup_width_mode: crate::external::tmux::PopupWidthMode,
 }
 
 impl App {
@@ -3150,7 +3147,6 @@ impl App {
             backup_warning: None,
             backup_local_only: Vec::new(),
             backup_status_warning: None,
-            popup_width_mode: crate::external::tmux::PopupWidthMode::default(),
         }
     }
 
@@ -3962,11 +3958,6 @@ impl App {
         };
         self.context_project_mut(ctx)
             .keep_selected_issue(|project| project.filter.linked_to = Some(anchor));
-    }
-
-    pub fn toggle_popup_width_mode(&mut self) {
-        self.popup_width_mode = self.popup_width_mode.cycle();
-        self.set_message(format!("Popup width: {}", self.popup_width_mode.label()));
     }
 
     /// Cards that need you across the visible swimlanes only.

@@ -88,9 +88,6 @@ pub struct AppConfig {
     /// project's `.bork/config.toml` to try it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cloud_agents: bool,
-    /// Width, in columns, the tmux popup is capped to on a client wider than
-    /// this when popup width mode is `Auto`. Ignored by `ForceFull`.
-    pub popup_max_width_cols: u64,
     /// Per-agent launch overrides. Keyed by `AgentKind`. Use
     /// [`AppConfig::launch_args_for`] to resolve mode-specific args.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -164,9 +161,6 @@ pub const DEFAULT_BASE_FETCH_INTERVAL_SECS: u64 = 900;
 pub const DEFAULT_PRUNE_THRESHOLD: u64 = 10;
 pub const DEFAULT_AUTO_PRUNE_CHECK_INTERVAL: u64 = 86_400;
 pub const DEFAULT_KEEP_DELETED_DAYS: u64 = 30;
-/// A 4K monitor at a small font reports 400+ columns; capping the popup keeps
-/// line length readable instead of stretching one pane edge to edge.
-pub const DEFAULT_POPUP_MAX_WIDTH_COLS: u64 = 220;
 
 pub const DEFAULT_PROMPT_FALLBACK: &str = "The source code is in main/. Use `bork issue start \"Title\" --project <name-or-path> --prompt \"Details...\"` to spin off new issues with their own worktrees and agents.";
 
@@ -224,7 +218,6 @@ impl AppConfig {
             auto_prune_check_interval: DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
             keep_deleted_days: DEFAULT_KEEP_DELETED_DAYS,
             cloud_agents: false,
-            popup_max_width_cols: DEFAULT_POPUP_MAX_WIDTH_COLS,
             agent_launch: HashMap::new(),
             hooks: BTreeMap::new(),
         }
@@ -630,10 +623,6 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ConfigKey::new("done_card_ttl", Field::U64(slot!(done_card_ttl))),
     ConfigKey::new("done_worktree_ttl", Field::U64(slot!(done_worktree_ttl))),
     ConfigKey::new("missions_column", Field::Bool(slot!(missions_column))),
-    ConfigKey::new(
-        "popup_max_width_cols",
-        Field::U64(slot!(popup_max_width_cols)),
-    ),
     ConfigKey::new("prune_threshold", Field::U64(slot!(prune_threshold))),
     ConfigKey::new(
         "auto_prune_check_interval",
@@ -1205,7 +1194,6 @@ mod tests {
             ("done_card_ttl", "86400", "86400"),
             ("done_worktree_ttl", "3600", "3600"),
             ("missions_column", "true", "true"),
-            ("popup_max_width_cols", "160", "160"),
             ("prune_threshold", "15", "15"),
             ("auto_prune_check_interval", "3600", "3600"),
             ("keep_deleted_days", "0", "0"),
@@ -1858,18 +1846,6 @@ auto_prune_check_interval = 3600
         assert!(old.deleted_issues.is_empty());
         let empty = serde_json::to_string(&old).unwrap();
         assert!(!empty.contains("deleted_issues"));
-    }
-
-    #[test]
-    fn project_config_popup_max_width_cols() {
-        let cfg = project_config("popup_max_width_cols = 160");
-        assert_eq!(cfg.popup_max_width_cols, 160);
-    }
-
-    #[test]
-    fn popup_max_width_cols_defaults_when_unset() {
-        let cfg = project_config("");
-        assert_eq!(cfg.popup_max_width_cols, DEFAULT_POPUP_MAX_WIDTH_COLS);
     }
 
     #[test]
