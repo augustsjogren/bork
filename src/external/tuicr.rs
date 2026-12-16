@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::error::AppError;
-use crate::external::{mux, process, run};
+use crate::external::{mux, process, rex, run};
 
 pub fn check_available() -> bool {
     run::stdout(tuicr_command().arg("--help")).is_ok()
@@ -23,8 +23,13 @@ const MODE_OPTION: &str = "@bork-tuicr-mode";
 const PANE_SETTLE: Duration = Duration::from_secs(5);
 const PANE_SETTLE_POLL: Duration = Duration::from_millis(100);
 
-/// Show tuicr in `session`, reusing its tuicr window when there is one.
+/// Show tuicr in `session`: under Rex in a pane beside the agent, under tmux
+/// in its tuicr window, reusing either when there is one.
 pub fn open_in_session(session: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppError> {
+    if mux::backend() == mux::Backend::Rex {
+        return rex::show_beside_agent(session, TUICR_WINDOW, &pane_label(pr), cwd, &tuicr_cmd(pr));
+    }
+
     let Some(window) = mux::window_ids(session, TUICR_WINDOW)?.into_iter().next() else {
         mux::create_window(session, TUICR_WINDOW, cwd)?;
         start_tuicr(&format!("{session}:{TUICR_WINDOW}"), pr)?;
@@ -93,6 +98,13 @@ fn mode(pr: Option<u32>) -> String {
     }
 }
 
+fn pane_label(pr: Option<u32>) -> String {
+    match pr {
+        Some(number) => format!("{TUICR_WINDOW} #{number}"),
+        None => TUICR_WINDOW.to_string(),
+    }
+}
+
 /// Falls back to the local review when tuicr can't load the PR.
 fn tuicr_cmd(pr: Option<u32>) -> String {
     let cmd = match pr {
@@ -105,10 +117,24 @@ fn tuicr_cmd(pr: Option<u32>) -> String {
 }
 
 pub fn open_stack(session: &str, cwd: &Path, numbers: &[u32], alive: bool) -> Result<(), AppError> {
+    if alive && mux::backend() == mux::Backend::Rex {
+        return rex::show_beside_agent(
+            session,
+            TUICR_WINDOW,
+            &stack_label(numbers),
+            cwd,
+            &stack_command(numbers),
+        );
+    }
     if !alive {
         mux::create_session(session, cwd)?;
     }
     mux::create_command_window(session, "stack-review", cwd, &stack_command(numbers))
+}
+
+fn stack_label(numbers: &[u32]) -> String {
+    let numbers: Vec<String> = numbers.iter().map(|number| format!("#{number}")).collect();
+    format!("{TUICR_WINDOW} {}", numbers.join(" "))
 }
 
 fn stack_command(numbers: &[u32]) -> String {

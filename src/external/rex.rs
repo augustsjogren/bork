@@ -723,6 +723,92 @@ pub fn respawn_pane(target: &str, cwd: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
+const SIDE_PANE_WIDTH_PERCENT: &str = "75";
+
+/// Run `command` in a pane labelled `label` to the right of the session's
+/// agent pane. A pane whose label starts with `kind` is one of these: the one
+/// already labelled `label` is focused, and any other is closed and replaced.
+pub fn show_beside_agent(
+    session: &str,
+    kind: &str,
+    label: &str,
+    cwd: &Path,
+    command: &str,
+) -> Result<(), AppError> {
+    let agent = resolve_pane(session)?;
+    let listed = rex(&["block", "ls", "-s", agent.session_id.as_str(), "--json"])?;
+    let blocks = parse_block_list(&listed)?;
+
+    match side_pane_step(&blocks, kind, label) {
+        SidePaneStep::Focus(block) => {
+            rex(&["focus", "-s", agent.session_id.as_str(), block.as_str()])?;
+        }
+        SidePaneStep::Replace(stale) => {
+            if !stale.is_empty() {
+                let mut close = vec!["block", "close", "-s", agent.session_id.as_str()];
+                close.extend(stale.iter().map(String::as_str));
+                rex(&close)?;
+            }
+            let cwd = cwd.to_str().unwrap_or(".");
+            agent.run(
+                &["split"],
+                &[
+                    "--label",
+                    label,
+                    "--ratio",
+                    SIDE_PANE_WIDTH_PERCENT,
+                    "-c",
+                    cwd,
+                    "--",
+                    "sh",
+                    "-c",
+                    command,
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BlockList {
+    #[serde(default, deserialize_with = "list_or_empty_object")]
+    blocks: Vec<ListedBlock>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListedBlock {
+    block_id: String,
+    #[serde(default)]
+    label: String,
+}
+
+fn parse_block_list(output: &str) -> Result<Vec<ListedBlock>, AppError> {
+    serde_json::from_str::<BlockList>(output)
+        .map(|list| list.blocks)
+        .map_err(|e| AppError::Rex(format!("unexpected rex block list output: {e}")))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SidePaneStep {
+    Focus(String),
+    Replace(Vec<String>),
+}
+
+fn side_pane_step(blocks: &[ListedBlock], kind: &str, label: &str) -> SidePaneStep {
+    if let Some(block) = blocks.iter().find(|block| block.label == label) {
+        return SidePaneStep::Focus(block.block_id.clone());
+    }
+
+    SidePaneStep::Replace(
+        blocks
+            .iter()
+            .filter(|block| block.label.starts_with(kind))
+            .map(|block| block.block_id.clone())
+            .collect(),
+    )
+}
+
 /// Show `session` in the Rex app that shows the board. The board keeps
 /// running in its own session; the user comes back with the `bork_board`
 /// action from their Rex config.
@@ -1409,6 +1495,29 @@ mod tests {
 
     fn snapshot() -> Snapshot {
         parse_snapshot(SNAPSHOT).unwrap()
+    }
+
+    #[test]
+    fn a_side_pane_is_focused_when_it_shows_the_same_thing_and_replaced_otherwise() {
+        let blocks = parse_block_list(
+            r#"{"blocks":[
+                {"block_id":"block:agent","label":"shell"},
+                {"block_id":"block:old","label":"tuicr #4"}]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            side_pane_step(&blocks, "tuicr", "tuicr #4"),
+            SidePaneStep::Focus("block:old".into())
+        );
+        assert_eq!(
+            side_pane_step(&blocks, "tuicr", "tuicr #5"),
+            SidePaneStep::Replace(vec!["block:old".into()])
+        );
+        assert_eq!(
+            side_pane_step(&blocks[..1], "tuicr", "tuicr #5"),
+            SidePaneStep::Replace(vec![])
+        );
     }
 
     #[test]
