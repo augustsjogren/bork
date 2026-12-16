@@ -1365,6 +1365,10 @@ pub struct PrStatus {
     /// lookup hasn't run or failed.
     #[serde(default)]
     pub unresolved_threads_by_you: u32,
+    /// Of `unresolved_threads`, those not yours that are outdated or where a
+    /// bot spoke last. Filled with `unresolved_threads_by_you`.
+    #[serde(default)]
+    pub unresolved_threads_quiet: u32,
     /// GitHub's `updatedAt`, which moves on every new comment.
     #[serde(default)]
     pub updated_at: String,
@@ -1384,6 +1388,13 @@ impl PrStatus {
     pub fn threads_awaiting_you(&self) -> u32 {
         self.unresolved_threads
             .saturating_sub(self.unresolved_threads_by_you)
+    }
+
+    /// Like `threads_awaiting_you`, but leaves out outdated threads and
+    /// threads where a bot spoke last: the card's agent handles those.
+    pub fn threads_needing_you(&self) -> u32 {
+        self.threads_awaiting_you()
+            .saturating_sub(self.unresolved_threads_quiet)
     }
 }
 

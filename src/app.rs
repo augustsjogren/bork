@@ -1614,9 +1614,9 @@ impl Project {
     }
 
     /// Like `unresolved_comments`, but leaves out threads where you spoke
-    /// last (`PrStatus::threads_awaiting_you`).
+    /// last, outdated threads and bot threads (`PrStatus::threads_needing_you`).
     fn comments_awaiting_you(&self, issue: &Issue) -> u32 {
-        self.comment_count(issue, PrStatus::threads_awaiting_you)
+        self.comment_count(issue, PrStatus::threads_needing_you)
     }
 
     fn comment_count(&self, issue: &Issue, threads: impl Fn(&PrStatus) -> u32) -> u32 {
@@ -5258,6 +5258,26 @@ mod tests {
 
         // The author replied on one of them.
         app.project_mut().live.review_requested_prs[0].unresolved_threads_by_you = 1;
+        assert_eq!(app.project().attention_count(), 1);
+    }
+
+    #[test]
+    fn bot_and_outdated_threads_show_but_do_not_need_you() {
+        let mut app = test_app(vec![issue_linked_to_pr(
+            "bork-1",
+            7,
+            Some(PrImportSource::ReviewRequested),
+        )]);
+        let mut pr = test_pr(7, "feature");
+        pr.unresolved_threads = 3;
+        pr.unresolved_threads_by_you = 1;
+        pr.unresolved_threads_quiet = 2;
+        app.project_mut().live.review_requested_prs = vec![pr];
+
+        assert_eq!(comments_of(&app), 3);
+        assert_eq!(app.project().attention_count(), 0);
+
+        app.project_mut().live.review_requested_prs[0].unresolved_threads = 4;
         assert_eq!(app.project().attention_count(), 1);
     }
 

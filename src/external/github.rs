@@ -618,6 +618,7 @@ fn parse_pr_node(node: &serde_json::Value) -> Option<PrStatus> {
         merge_queue,
         unresolved_threads,
         unresolved_threads_by_you: 0,
+        unresolved_threads_quiet: 0,
         updated_at,
         requested_reviewers,
         stack,
@@ -658,7 +659,13 @@ static THREADS_BY_YOU: Mutex<Option<HashMap<(String, u32), ThreadsByYou>>> = Mut
 struct ThreadsByYou {
     updated_at: String,
     unresolved: u32,
+    counts: ThreadCounts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThreadCounts {
     by_you: u32,
+    quiet: u32,
 }
 
 impl ThreadsByYou {
@@ -667,9 +674,9 @@ impl ThreadsByYou {
     }
 }
 
-/// Sets `unresolved_threads_by_you` on the open PRs in `prs` that have
-/// unresolved threads. A failed lookup leaves it at 0, so every thread keeps
-/// counting as waiting on you.
+/// Sets `unresolved_threads_by_you` and `unresolved_threads_quiet` on the
+/// open PRs in `prs` that have unresolved threads. A failed lookup leaves
+/// both at 0, so every thread keeps counting as waiting on you.
 pub fn fill_threads_by_you(main_worktree: &Path, prs: &mut [PrStatus]) {
     let Ok(repo) = get_repo_identity(main_worktree) else {
         return;
@@ -704,11 +711,11 @@ pub fn fill_threads_by_you(main_worktree: &Path, prs: &mut [PrStatus]) {
     let mut guard = THREADS_BY_YOU.lock().unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(HashMap::new);
     for pr in prs.iter_mut().filter(|pr| candidates(pr)) {
-        if let Some(&by_you) = fetched.get(&pr.number) {
+        if let Some(&counts) = fetched.get(&pr.number) {
             let entry = ThreadsByYou {
                 updated_at: pr.updated_at.clone(),
                 unresolved: pr.unresolved_threads,
-                by_you,
+                counts,
             };
             cache.insert(cache_key(pr), entry);
         }
@@ -716,7 +723,8 @@ pub fn fill_threads_by_you(main_worktree: &Path, prs: &mut [PrStatus]) {
             .get(&cache_key(pr))
             .filter(|cached| cached.is_fresh_for(pr))
         {
-            pr.unresolved_threads_by_you = cached.by_you;
+            pr.unresolved_threads_by_you = cached.counts.by_you;
+            pr.unresolved_threads_quiet = cached.counts.quiet;
         }
     }
 }
@@ -725,12 +733,12 @@ fn fetch_threads_by_you(
     main_worktree: &Path,
     repo: &RepoIdentity,
     numbers: &[u32],
-) -> Result<HashMap<u32, u32>, String> {
+) -> Result<HashMap<u32, ThreadCounts>, String> {
     let fields = numbers
         .iter()
         .map(|number| {
             format!(
-                "pr{number}: pullRequest(number: {number}) {{ number reviewThreads(first: 100) {{ nodes {{ isResolved comments(last: 1) {{ nodes {{ viewerDidAuthor }} }} }} }} }}"
+                "pr{number}: pullRequest(number: {number}) {{ number reviewThreads(first: 100) {{ nodes {{ isResolved isOutdated comments(last: 1) {{ nodes {{ viewerDidAuthor author {{ __typename }} }} }} }} }} }}"
             )
         })
         .collect::<Vec<_>>()
@@ -742,7 +750,7 @@ fn fetch_threads_by_you(
     parse_threads_by_you(&stdout)
 }
 
-fn parse_threads_by_you(stdout: &str) -> Result<HashMap<u32, u32>, String> {
+fn parse_threads_by_you(stdout: &str) -> Result<HashMap<u32, ThreadCounts>, String> {
     let value: serde_json::Value =
         serde_json::from_str(stdout).map_err(|_| "Invalid GitHub thread response".to_string())?;
     let repository = value
@@ -753,13 +761,28 @@ fn parse_threads_by_you(stdout: &str) -> Result<HashMap<u32, u32>, String> {
         .values()
         .filter_map(|node| {
             let number = node.get("number")?.as_u64()? as u32;
-            let by_you = count_unresolved_threads(node, |thread| {
-                thread.pointer("/comments/nodes/0/viewerDidAuthor")
-                    == Some(&serde_json::Value::Bool(true))
+            let by_you = count_unresolved_threads(node, is_yours);
+            let quiet = count_unresolved_threads(node, |thread| {
+                !is_yours(thread) && (is_outdated(thread) || ends_with_a_bot(thread))
             });
-            Some((number, by_you))
+            Some((number, ThreadCounts { by_you, quiet }))
         })
         .collect())
+}
+
+fn is_yours(thread: &serde_json::Value) -> bool {
+    thread.pointer("/comments/nodes/0/viewerDidAuthor") == Some(&serde_json::Value::Bool(true))
+}
+
+fn is_outdated(thread: &serde_json::Value) -> bool {
+    thread.get("isOutdated").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn ends_with_a_bot(thread: &serde_json::Value) -> bool {
+    thread
+        .pointer("/comments/nodes/0/author/__typename")
+        .and_then(|v| v.as_str())
+        == Some("Bot")
 }
 
 /// GitHub's native merge queue. An entry without a known state still means
@@ -1758,7 +1781,37 @@ mod tests {
 
         let counts = parse_threads_by_you(&response).unwrap();
 
-        assert_eq!(counts, HashMap::from([(7, 2), (8, 0)]));
+        assert_eq!(counts[&7].by_you, 2);
+        assert_eq!(counts[&8].by_you, 0);
+    }
+
+    #[test]
+    fn counts_unresolved_outdated_and_bot_threads_as_quiet() {
+        let thread = |outdated: bool, mine: bool, author: &str| {
+            format!(
+                r#"{{"isResolved": false, "isOutdated": {outdated}, "comments": {{"nodes": [{{"viewerDidAuthor": {mine}, "author": {{"__typename": "{author}"}}}}]}}}}"#
+            )
+        };
+        let response = format!(
+            r#"{{"data": {{"repository": {{
+                "pr7": {{"number": 7, "reviewThreads": {{"nodes": [{}, {}, {}, {}, {}]}}}}
+            }}}}}}"#,
+            thread(false, false, "Bot"),
+            thread(true, false, "User"),
+            thread(true, true, "User"),
+            thread(false, false, "User"),
+            r#"{"isResolved": true, "isOutdated": true, "comments": {"nodes": []}}"#,
+        );
+
+        let counts = parse_threads_by_you(&response).unwrap();
+
+        assert_eq!(
+            counts[&7],
+            ThreadCounts {
+                by_you: 1,
+                quiet: 2
+            }
+        );
     }
 
     #[test]
